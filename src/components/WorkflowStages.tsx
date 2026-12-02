@@ -1,0 +1,1043 @@
+import { useState } from 'react'
+import {
+  Activity,
+  ArrowRight,
+  ArrowUpRight,
+  Boxes,
+  Braces,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  CircleAlert,
+  CircleCheck,
+  ClipboardCheck,
+  Code2,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  Folder,
+  GitBranch,
+  GitPullRequest,
+  FolderGit2 as Github,
+  Globe2,
+  Layers2,
+  ListChecks,
+  LoaderCircle,
+  Pencil,
+  Play,
+  RefreshCw,
+  Rocket,
+  Settings2,
+  ShieldCheck,
+  Sparkles,
+  SquareTerminal,
+} from 'lucide-react'
+import {
+  initialScreens,
+  nowTime,
+  useStored,
+  type DesignSettings,
+  type ProjectTemplate,
+  type Screen,
+  type ScreenKind,
+} from '../model'
+import { BrowserChrome, IconButton, Modal, SelectField } from './UI'
+import { ScreenPreview } from './ClinicPreview'
+
+type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
+export const taskNames = [
+  'Set up project and dependencies',
+  'Build the public clinic screens',
+  'Implement patient dashboard',
+  'Implement admin dashboard',
+  'Set up the service layer',
+  'Connect appointment services',
+  'Connect patient and treatment records',
+  'Configure local data storage',
+  'Connect frontend and data services',
+  'Verify the end-to-end booking flow',
+]
+const blankTaskNames = [
+  'Set up project and dependencies',
+  'Build the approved screens',
+  'Add shared layout and navigation',
+  'Check responsive layouts',
+  'Set up the service layer',
+  'Handle user input',
+  'Handle empty and error states',
+  'Configure local data storage',
+  'Connect frontend and data services',
+  'Verify the main user flows',
+]
+const clinicArtifactContent: Record<string, string> = {
+  'frontend/':
+    'Application screens\n\n  Landing / Home\n  Book Appointment\n  Booking Success\n  Login / Register\n  Patient Dashboard\n  Admin Dashboard\n  Patient Details\n  Treatment Record',
+  'services/':
+    'Service layer\n\n  appointments.ts   Booking and scheduling\n  patients.ts       Patient directory\n  treatments.ts     Treatment history\n  storage.ts        Local persistence',
+  'schema.sql':
+    'Schema overview\n\npatients\n  id, full_name, email, created_at\n\nappointments\n  id, patient_id, service, date, time, status\n\ntreatments\n  id, patient_id, notes, recorded_at',
+  'README.md':
+    '# Klinik Gigi\n\nA frontend prototype for a modern dental clinic.\n\n## Preview\nExplore the patient booking flow, admin dashboard,\nand treatment records in the Design workspace.\n\n## Storage\nPrototype data is saved on this device.',
+  'api-spec.yaml':
+    'openapi: 3.1.0\ninfo:\n  title: Klinik Gigi service contract\n  version: 0.3.0\nresources:\n  - appointments\n  - patients\n  - treatments\nmode: local-prototype',
+}
+export function DevelopmentWorkspace({
+  project,
+  template = 'clinic',
+  tasks,
+  setTasks,
+  running,
+  run,
+  branch,
+  notify,
+}: Common & {
+  tasks: boolean[]
+  setTasks: (tasks: boolean[]) => void
+  running: boolean
+  run: () => void
+  branch: string
+}) {
+  const [agent, setAgent] = useStored('coding-agent', 'Claude Code')
+  const [tab, setTab] = useState('Implementation')
+  const [artifact, setArtifact] = useState<string | null>(null)
+  const [stackOpen, setStackOpen] = useState(false)
+  const [stack, setStack] = useStored('tech-stack', [
+    'React + Vite',
+    'Local services',
+    'Browser storage',
+    'Tailwind CSS',
+  ])
+  const count = tasks.filter(Boolean).length
+  const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
+  const artifactContent = template === 'clinic' ? clinicArtifactContent : {
+    'frontend/': 'Application screens\n\nSee the Design workspace for the current screen list.',
+    'services/': 'Service layer\n\nSimulated local app logic. No live service is connected.',
+    'schema.sql': 'Schema overview\n\nNo database schema is defined in this browser-only workspace.',
+    'README.md': `# ${project}\n\nAn interactive local prototype. Open Design to preview the project screens.`,
+    'api-spec.yaml': 'No external API is configured for this prototype.',
+  }
+  return (
+    <div className="workspace-grid development-grid">
+      <aside className="panel repo-panel">
+        <div className="panel-heading">
+          <Github size={16} />
+          <h2>Agent & repository</h2>
+        </div>
+        <div className="workflow-padding">
+          <div className="section-eyebrow">CODING AGENT</div>
+          <div className="agent-options">
+            {(
+              [
+                ['Claude Code', Sparkles],
+                ['Codex', Boxes],
+                ['OpenCode', Code2],
+              ] as const
+            ).map(([name, Icon]) => (
+              <button
+                key={name}
+                className={name === agent ? 'selected' : ''}
+                onClick={() => setAgent(name)}
+              >
+                <Icon size={16} />
+                {name}
+                <i className="radio-dot" />
+              </button>
+            ))}
+          </div>
+          <div className="section-eyebrow section-gap">REPOSITORY</div>
+          <div className="repo-link">
+            <Github size={16} />
+            <strong>studio/{project.toLowerCase().replace(/\s/g, '-')}</strong>
+          </div>
+          <div className="repo-branch">
+            <GitBranch size={14} />
+            {branch}
+          </div>
+          <div className="section-eyebrow section-gap">TECH STACK</div>
+          <dl className="stack-list">
+            {stack.map((s, i) => (
+              <div key={i}>
+                <dt>{['Frontend', 'Services', 'Database', 'Styling'][i]}</dt>
+                <dd>{s}</dd>
+              </div>
+            ))}
+          </dl>
+          <button
+            className="secondary-btn full-width"
+            onClick={() => setStackOpen(true)}
+          >
+            <Settings2 size={13} />
+            Manage stack
+          </button>
+        </div>
+      </aside>
+      <section className="panel implementation-panel">
+        <div className="work-tabs">
+          {['Implementation', 'Changes', 'Artifacts'].map((t) => (
+            <button
+              className={t === tab ? 'active' : ''}
+              key={t}
+              onClick={() => setTab(t)}
+            >
+              {t}
+              {t === 'Changes' && <span>{count}</span>}
+              {t === 'Artifacts' && <span>5</span>}
+            </button>
+          ))}
+        </div>
+        <div className="workflow-padding scroll-pane">
+          {tab === 'Implementation' ? (
+            <>
+              <div className="section-title-row">
+                <h3>Implementation plan</h3>
+                <span>
+                  {count} / {tasks.length} tasks
+                </span>
+              </div>
+              <div className="progress-track">
+                <i style={{ width: `${count * 10}%` }} />
+              </div>
+              {[
+                ['Frontend', 0, 4],
+                ['Service layer', 4, 8],
+                ['Integration', 8, 10],
+              ].map(([label, start, end], n) => {
+                const from = Number(start)
+                const to = Number(end)
+                const done = tasks.slice(from, to).every(Boolean)
+                const active = !done && (from === 0 || tasks[from - 1])
+                return (
+                  <div
+                    className={`implementation-phase ${active ? 'current' : ''}`}
+                    key={label}
+                  >
+                    <div className="phase-heading">
+                      {done ? (
+                        <CheckCircle2 size={18} className="green-text" />
+                      ) : active ? (
+                        <CircleDotIndicator />
+                      ) : (
+                        <Circle size={17} className="muted" />
+                      )}
+                      <h3>
+                        {n + 1}. {label}
+                      </h3>
+                      <span
+                        className={`small-tag ${done ? 'green' : active ? 'purple' : 'gray'}`}
+                      >
+                        {done ? 'Complete' : active ? 'In progress' : 'Pending'}
+                      </span>
+                    </div>
+                    <p>
+                      {
+                        [
+                          'Build the approved screens and responsive components.',
+                          template === 'clinic' ? 'Connect the clinic data and application logic.' : 'Connect local data and application logic.',
+                          template === 'clinic' ? 'Connect each part and verify the patient journey.' : 'Connect each part and verify the main user flows.',
+                        ][n]
+                      }
+                    </p>
+                    <div className="phase-tasks">
+                      {implementationTasks.slice(from, to).map((task, i) => (
+                        <label key={task}>
+                          <input
+                            type="checkbox"
+                            checked={tasks[from + i]}
+                            onChange={() =>
+                              setTasks(
+                                tasks.map((v, index) =>
+                                  index === from + i ? !v : v,
+                                ),
+                              )
+                            }
+                          />
+                          {task}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )
+              })}
+            </>
+          ) : tab === 'Changes' ? (
+            <>
+              <div className="section-title-row">
+                <h3>Workspace changes</h3>
+                <GitPullRequest size={16} />
+              </div>
+              <div className="change-list">
+                {implementationTasks
+                  .filter((_, i) => tasks[i])
+                  .map((t, i) => (
+                    <div key={t}>
+                      <span className="small-tag green">Added</span>
+                      <div>
+                        <strong>{t}</strong>
+                        <small>
+                          Change #{String(i + 1).padStart(3, '0')} · {agent}
+                        </small>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="section-title-row">
+                <h3>Project artifacts</h3>
+                <span>5 files & folders</span>
+              </div>
+              {Object.keys(artifactContent).map((f) => (
+                <button
+                  className="artifact-detail-row"
+                  key={f}
+                  onClick={() => setArtifact(f)}
+                >
+                  {f.endsWith('/') ? (
+                    <Folder size={17} />
+                  ) : (
+                    <FileText size={17} />
+                  )}
+                  <span>{f}</span>
+                  <ChevronRight size={14} />
+                </button>
+              ))}
+            </>
+          )}
+        </div>
+      </section>
+      <aside className="panel activity-panel">
+        <div className="panel-heading">
+          <Activity size={16} />
+          <h2>Agent activity</h2>
+          <span className="online-label">
+            <i />
+            Live
+          </span>
+        </div>
+        <div className="workflow-padding">
+          <div className="activity-feed">
+            {implementationTasks
+              .map((t, i) =>
+                tasks[i] ? (
+                  <div key={t}>
+                    <i />
+                    <time>14:{String(20 + i).padStart(2, '0')}</time>
+                    <span>{t}</span>
+                  </div>
+                ) : null,
+              )
+              .filter(Boolean)
+              .slice(-5)}
+            {running && (
+              <div>
+                <LoaderCircle size={12} className="spin" />
+                <span>Applying next task...</span>
+              </div>
+            )}
+          </div>
+          <div className="section-eyebrow section-gap">PROJECT ARTIFACTS</div>
+          <div className="artifact-list">
+            {Object.keys(artifactContent).map((f) => (
+              <button key={f} onClick={() => setArtifact(f)}>
+                {f.endsWith('/') ? (
+                  <Folder size={14} />
+                ) : (
+                  <FileCode2 size={14} />
+                )}
+                <span>{f}</span>
+                <ArrowUpRight size={11} />
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="panel-bottom-action">
+          <button
+            className="primary-btn full-width"
+            disabled={running || count === tasks.length}
+            onClick={run}
+          >
+            {running ? (
+              <LoaderCircle size={14} className="spin" />
+            ) : count === tasks.length ? (
+              <Check size={14} />
+            ) : (
+              <Play size={14} />
+            )}
+            {running
+              ? 'Agent is working...'
+              : count === tasks.length
+                ? 'Implementation complete'
+                : 'Run agent'}
+          </button>
+        </div>
+      </aside>
+      {artifact && (
+        <Modal
+          title={artifact}
+          subtitle="Project artifact preview"
+          onClose={() => setArtifact(null)}
+        >
+          <pre className="code-preview">{artifactContent[artifact]}</pre>
+        </Modal>
+      )}
+      {stackOpen && (
+        <Modal
+          title="Project technology stack"
+          subtitle="Choose the technologies documented in this prototype."
+          onClose={() => setStackOpen(false)}
+        >
+          <form
+            className="modal-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setStackOpen(false)
+              notify('Technology stack updated')
+            }}
+          >
+            {[
+              ['Frontend', ['React + Vite', 'Next.js', 'Vue']],
+              ['Services', ['Local services', 'Node.js', 'Python']],
+              ['Database', ['Browser storage', 'PostgreSQL', 'SQLite']],
+              ['Styling', ['Tailwind CSS', 'CSS modules', 'Styled components']],
+            ].map(([label, options], i) => (
+              <SelectField
+                key={String(label)}
+                label={String(label)}
+                value={stack[i]}
+                options={options as string[]}
+                onChange={(v) =>
+                  setStack((old) => old.map((s, j) => (i === j ? v : s)))
+                }
+              />
+            ))}
+            <div className="modal-actions">
+              <button className="primary-btn">Save stack</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+    </div>
+  )
+}
+function CircleDotIndicator() {
+  return (
+    <span className="phase-indicator">
+      <i />
+    </span>
+  )
+}
+
+export const testNames = [
+  'Book an appointment as a guest',
+  'View a patient appointment',
+  'Sign in to the admin portal',
+  'Manage clinic appointments',
+  'Add a treatment record',
+  'View patient profile and history',
+  'Verify role-based access',
+  'Check mobile and tablet layouts',
+]
+const blankTestNames = [
+  'Open the application preview',
+  'Navigate between screens',
+  'Check keyboard access',
+  'Check the main user flow',
+  'Validate required input',
+  'Check empty states',
+  'Check feedback and error states',
+  'Check mobile and tablet layouts',
+]
+export function TestingWorkspace({
+  project,
+  template = 'clinic',
+  screens = [],
+  settings,
+  results,
+  running,
+  run,
+  fix,
+}: Common & {
+  screens?: Screen[]
+  settings: DesignSettings
+  results: (boolean | null)[]
+  running: boolean
+  run: () => void
+  fix: () => void
+}) {
+  const [kind, setKind] = useState<ScreenKind>('booking')
+  const [screenId, setScreenId] = useState('')
+  const [tab, setTab] = useState('Test cases')
+  const [selected, setSelected] = useState(4)
+  const [log, setLog] = useState(false)
+  const [replay, setReplay] = useState(false)
+  const [refresh, setRefresh] = useState(0)
+  const failed = results.filter((r) => r === false).length
+  const result = results[selected]
+  const isClinic = template === 'clinic'
+  const checks = isClinic ? testNames : blankTestNames
+  const screen = isClinic
+    ? initialScreens.find((s) => s.kind === kind) || initialScreens[1]
+    : screens.find((s) => s.id === screenId) || screens[0]
+  const replaySteps = isClinic ? [
+    { id: 'home', name: 'Open the clinic landing page' },
+    { id: 'booking', name: 'Choose an appointment service' },
+    { id: 'patient', name: 'Review the patient dashboard' },
+    { id: 'success', name: 'Check the appointment confirmation' },
+  ] : screens.map((s) => ({ id: s.id, name: `Open ${s.name}` }))
+  return (
+    <div className="workspace-grid testing-grid">
+      <section className="panel test-preview-panel">
+        <div className="panel-heading">
+          <MonitorIcon />
+          <h2>App preview</h2>
+          {screen && <span className="small-tag green">
+            <i className="status-dot" />
+            Running
+          </span>}
+          <IconButton
+            icon={RefreshCw}
+            label="Restart app preview"
+            disabled={!screen}
+            className="push-right"
+            size={14}
+            onClick={() => {
+              setRefresh((r) => r + 1)
+              setKind('booking')
+              setScreenId('')
+            }}
+          />
+        </div>
+        <div className="test-canvas">
+          <div className="preview-browser">
+            <BrowserChrome address="localhost:3000" />
+            <div className="preview-scroll">
+              {screen ? (
+                <ScreenPreview
+                  key={`${screen.id}-${refresh}`}
+                  template={template}
+                  screen={screen}
+                  project={project}
+                  settings={settings}
+                  navigate={setKind}
+                />
+              ) : <NoPreviewScreens />}
+            </div>
+          </div>
+        </div>
+      </section>
+      <section className="panel test-cases-panel">
+        <div className="work-tabs">
+          {['Test cases', 'Issues', 'Replay'].map((t) => (
+            <button
+              key={t}
+              className={t === tab ? 'active' : ''}
+              onClick={() => setTab(t)}
+            >
+              {t}
+              {t !== 'Replay' && <span>{t === 'Test cases' ? checks.length : failed}</span>}
+            </button>
+          ))}
+        </div>
+        <div className="workflow-padding scroll-pane">
+          {tab === 'Test cases' ? (
+            <div className="test-list">
+              {checks.map((t, i) => (
+                <button
+                  key={t}
+                  className={selected === i ? 'selected' : ''}
+                  onClick={() => setSelected(i)}
+                >
+                  {results[i] === true ? (
+                    <CheckCircle2 size={15} className="green-text" />
+                  ) : results[i] === false ? (
+                    <CircleAlert size={15} className="red-text" />
+                  ) : (
+                    <Circle size={15} className="muted" />
+                  )}
+                  <span className="test-id">
+                    TC-{String(i + 1).padStart(2, '0')}
+                  </span>
+                  <span>{t}</span>
+                  <span
+                    className={`small-tag ${results[i] === true ? 'green' : results[i] === false ? 'red' : 'gray'}`}
+                  >
+                    {results[i] === true
+                      ? 'Pass'
+                      : results[i] === false
+                        ? 'Fail'
+                        : 'Queued'}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : tab === 'Issues' ? (
+            failed ? (
+              <div className="issue-overview">
+                <CircleAlert size={28} className="red-text" />
+                <h3>1 issue needs attention</h3>
+                <p>{isClinic
+                  ? 'A treatment date is missing when a new record is saved.'
+                  : 'The simulated required-input check failed.'}</p>
+                <button
+                  className="secondary-btn"
+                  onClick={() => {
+                    setSelected(4)
+                    setTab('Test cases')
+                  }}
+                >
+                  Inspect test case <ArrowRight size={13} />
+                </button>
+              </div>
+            ) : (
+              <div className="issue-overview">
+                <ShieldCheck size={32} className="green-text" />
+                <h3>No open issues</h3>
+                <p>{!isClinic && results.includes(null) ? 'Run checks to see the results.' : 'All test cases are passing.'}</p>
+              </div>
+            )
+          ) : (
+            <div className="replay-panel">
+              <div className="section-eyebrow">BROWSER REPLAY</div>
+              <h3>{isClinic ? 'Appointment booking flow' : 'Project screen walkthrough'}</h3>
+              <p>{replaySteps.length
+                ? isClinic ? 'Review the recorded steps in the preview.' : 'Select a screen to open it in the preview.'
+                : 'Add a screen in Design to start a walkthrough.'}</p>
+              {replaySteps.map(({ id, name }, i) => (
+                <button
+                  key={id}
+                  onClick={() => {
+                    if (isClinic) setKind(id as ScreenKind)
+                    else setScreenId(id)
+                    setReplay(true)
+                  }}
+                >
+                  <Play size={12} />
+                  {isClinic && <time>00:0{i * 2}</time>}
+                  {name}
+                </button>
+              ))}
+              {replay && (
+                <small>Selected step is shown in the app preview.</small>
+              )}
+            </div>
+          )}
+          {tab === 'Test cases' && (
+            <div className={`test-detail ${result === false ? 'error' : ''}`}>
+              <div className="section-title-row">
+                <h3>
+                  {result === false ? (
+                    <CircleAlert size={15} />
+                  ) : (
+                    <ClipboardCheck size={15} />
+                  )}
+                  {result === false ? 'Issue details' : 'Test details'}
+                </h3>
+                <span
+                  className={`small-tag ${result === false ? 'red' : 'gray'}`}
+                >
+                  {result === false
+                    ? 'High priority'
+                    : result === null
+                      ? 'Not run'
+                      : 'Verified'}
+                </span>
+              </div>
+              <strong>
+                TC-{String(selected + 1).padStart(2, '0')} ·{' '}
+                {checks[selected]}
+              </strong>
+              <p>
+                {result === false
+                  ? isClinic
+                    ? 'The treatment date is required even when a date is selected. Apply the field-mapping fix and run the checks again.'
+                    : 'The simulated validation did not pass. Apply the suggested fix and run the checks again.'
+                  : result === true
+                    ? 'The expected interface and state changes were verified in the prototype.'
+                    : 'This check is ready to run with the next test suite.'}
+              </p>
+              <div className="inline-actions">
+                <button
+                  className="secondary-btn small-btn"
+                  onClick={() => setTab('Replay')}
+                >
+                  <Play size={11} />
+                  Browser replay
+                </button>
+                <button
+                  className="secondary-btn small-btn"
+                  onClick={() => setLog(true)}
+                >
+                  <FileText size={11} />
+                  View log
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="panel-bottom-action flex-actions">
+          <button className="secondary-btn" disabled={running} onClick={run}>
+            <RefreshCw size={13} className={running ? 'spin' : ''} />
+            Run checks
+          </button>
+          {failed > 0 && (
+            <button className="primary-btn" disabled={running} onClick={fix}>
+              <Sparkles size={13} />
+              {running ? 'Working...' : 'Apply suggested fix'}
+            </button>
+          )}
+        </div>
+      </section>
+      {log && (
+        <Modal
+          title={`Test log: TC-${String(selected + 1).padStart(2, '0')}`}
+          subtitle={checks[selected]}
+          onClose={() => setLog(false)}
+        >
+          <pre className="code-preview">{`[14:32:00] Test environment initialized\n[14:32:01] Opened the target screen\n[14:32:02] Executed the user flow\n${result === false ? `[14:32:03] Validation: ${isClinic ? 'treatment_date is required' : 'required input check failed'}\n[14:32:03] Result: FAILED` : result === null ? '[pending] Awaiting the next run' : '[14:32:03] Assertions passed\n[14:32:03] Result: PASSED'}`}</pre>
+        </Modal>
+      )}
+    </div>
+  )
+}
+function NoPreviewScreens() {
+  return (
+    <div className="empty-state">
+      <h3>No screens to preview</h3>
+      <p>Add a screen in the Design workspace first.</p>
+    </div>
+  )
+}
+function MonitorIcon() {
+  return <SquareTerminal size={16} />
+}
+
+export type Release = { version: string; env: string; date: string }
+export const initialReleases: Release[] = [
+  { version: 'v0.4.0', env: 'Production', date: 'Today' },
+  { version: 'v0.3.0', env: 'Staging', date: '2 hours ago' },
+  { version: 'v0.2.0', env: 'Staging', date: 'Yesterday' },
+  { version: 'v0.1.0', env: 'Local', date: '2 days ago' },
+]
+export function DeployWorkspace({
+  project,
+  template = 'clinic',
+  screens = [],
+  settings,
+  branch,
+  environment,
+  setEnvironment,
+  releases,
+  publishing,
+  published,
+  checks,
+  setChecks,
+  notify,
+}: Common & {
+  screens?: Screen[]
+  settings: DesignSettings
+  branch: string
+  environment: string
+  setEnvironment: (v: string) => void
+  releases: Release[]
+  publishing: boolean
+  published: boolean
+  checks: boolean[]
+  setChecks: (v: boolean[]) => void
+}) {
+  const [kind, setKind] = useState<ScreenKind>('home')
+  const isClinic = template === 'clinic'
+  const [vars, setVars] = useStored(isClinic ? 'environment-vars' : `environment-vars-${project}`, [
+    { key: 'APP_NAME', value: project },
+    ...(isClinic ? [{
+      key: 'APP_URL',
+      value: `https://${project.toLowerCase().replace(/\s/g, '')}.app`,
+    }] : []),
+    { key: 'NODE_ENV', value: 'production' },
+  ])
+  const [editing, setEditing] = useState(false)
+  const [draftVars, setDraftVars] = useState(vars)
+  const [release, setRelease] = useState<Release | null>(null)
+  const [expand, setExpand] = useState(false)
+  const logs = publishing
+    ? [
+        'Preparing local release...',
+        'Checking workspace configuration...',
+        'Packaging preview screens...',
+      ]
+    : published
+      ? [
+          'Release preparation complete',
+          'Application screens validated',
+          'Configuration saved',
+          'Local preview published successfully',
+        ]
+      : [
+          'Workspace connected',
+          'Preview build is ready',
+          'All environment checks passed',
+          'Awaiting release approval',
+        ]
+  const [screenId, setScreenId] = useState('')
+  const screen = isClinic
+    ? initialScreens.find((s) => s.kind === kind) || initialScreens[0]
+    : screens.find((s) => s.id === screenId) || screens[0]
+  const preview = screen ? (
+    <>
+      {!isClinic && screens.length > 1 && (
+        <select aria-label="Preview screen" value={screen.id} onChange={(e) => setScreenId(e.target.value)}>
+          {screens.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+      )}
+      <ScreenPreview
+        template={template}
+        screen={screen}
+        project={project}
+        settings={settings}
+        navigate={setKind}
+      />
+    </>
+  ) : <NoPreviewScreens />
+  return (
+    <div className="workspace-grid deploy-grid">
+      <div className="deploy-column">
+        <section className="panel">
+          <div className="panel-heading">
+            <Globe2 size={15} />
+            <h2>Environment</h2>
+          </div>
+          <div className="workflow-padding">
+            <div className="environment-select">
+              <i className="status-dot" />
+              <select
+                aria-label="Deployment environment"
+                value={environment}
+                onChange={(e) => setEnvironment(e.target.value)}
+              >
+                <option>Production</option>
+                <option>Staging</option>
+              </select>
+              <ChevronDown size={13} />
+            </div>
+          </div>
+        </section>
+        <section className="panel">
+          <div className="panel-heading">
+            <GitBranch size={15} />
+            <h2>Connected repository</h2>
+          </div>
+          <div className="workflow-padding">
+            <div className="repo-link">
+              <Github size={16} />
+              <strong>
+                studio/{project.toLowerCase().replace(/\s/g, '-')}
+              </strong>
+            </div>
+            <div className="repo-branch">
+              <GitBranch size={13} />
+              {branch}
+            </div>
+          </div>
+        </section>
+        <section className="panel checklist-panel">
+          <div className="panel-heading">
+            <ListChecks size={15} />
+            <h2>Preflight checklist</h2>
+          </div>
+          <div className="workflow-padding scope-list">
+            {[
+              'Production build is ready',
+              'UI test cases passed',
+              'Environment configured',
+              'Local storage initialized',
+              'Release settings reviewed',
+            ].map((s, i) => (
+              <label key={s}>
+                <input
+                  type="checkbox"
+                  checked={checks[i]}
+                  onChange={() =>
+                    setChecks(checks.map((v, n) => (n === i ? !v : v)))
+                  }
+                />
+                {s}
+              </label>
+            ))}
+          </div>
+        </section>
+      </div>
+      <div className="deploy-column">
+        <section className="panel deploy-preview">
+          <div className="panel-heading">
+            <h2>Deployment preview</h2>
+            <IconButton
+              icon={ExternalLink}
+              label="Open deployment preview"
+              disabled={!screen}
+              size={14}
+              className="push-right"
+              onClick={() => setExpand(true)}
+            />
+          </div>
+          <div className="deploy-preview-bed">
+            <div className="preview-browser">
+              <BrowserChrome />
+              {preview}
+            </div>
+          </div>
+        </section>
+        <section className="panel deploy-log">
+          <div className="panel-heading">
+            <SquareTerminal size={15} />
+            <h2>Deployment log</h2>
+          </div>
+          <div className="workflow-padding">
+            {logs.map((l, i) => (
+              <div className="log-line" key={l}>
+                <Check size={12} />
+                <time>
+                  {published ? nowTime() : `14:${36 + Math.floor(i / 2)}`}
+                </time>
+                <span>{l}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+      </div>
+      <div className="deploy-column">
+        <section className="panel">
+          <div className="panel-heading">
+            <Braces size={15} />
+            <h2>Environment variables</h2>
+            <IconButton
+              icon={Pencil}
+              label="Edit environment variables"
+              size={13}
+              className="push-right"
+              onClick={() => {
+                setDraftVars(vars.map((v) => ({ ...v })))
+                setEditing(true)
+              }}
+            />
+          </div>
+          <div className="env-table">
+            {vars.map((v) => (
+              <div key={v.key}>
+                <code>{v.key}</code>
+                <span title={v.value}>{v.value}</span>
+              </div>
+            ))}
+          </div>
+        </section>
+        <section className="panel release-panel">
+          <div className="panel-heading">
+            <Layers2 size={15} />
+            <h2>Release history</h2>
+          </div>
+          {!releases.length && <p className="dp-empty">No releases yet.</p>}
+          <div className="release-list">
+            {releases.map((r, i) => (
+              <button key={`${i}-${r.version}`} onClick={() => setRelease(r)}>
+                <CircleCheck size={14} />
+                <strong>{r.version}</strong>
+                <span
+                  className={`small-tag ${r.env === 'Production' ? 'green' : 'purple'}`}
+                >
+                  {r.env}
+                </span>
+                <small>{r.date}</small>
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
+      {editing && (
+        <Modal
+          title="Environment variables"
+          subtitle="Configuration values for this local prototype. Do not enter production secrets."
+          onClose={() => setEditing(false)}
+        >
+          <form
+            className="modal-form"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setVars(draftVars)
+              setEditing(false)
+              notify('Environment configuration saved')
+            }}
+          >
+            {draftVars.map((v, i) => (
+              <label key={i} className="field">
+                <span>{v.key}</span>
+                <input
+                  required
+                  value={v.value}
+                  onChange={(e) =>
+                    setDraftVars((old) =>
+                      old.map((x, n) =>
+                        n === i ? { ...x, value: e.target.value } : x,
+                      ),
+                    )
+                  }
+                />
+              </label>
+            ))}
+            <div className="modal-actions">
+              <button className="primary-btn">Save variables</button>
+            </div>
+          </form>
+        </Modal>
+      )}
+      {release && (
+        <Modal
+          title={`Release ${release.version}`}
+          subtitle={`${release.env} environment · ${release.date}`}
+          onClose={() => setRelease(null)}
+        >
+          <div className="release-details">
+            <span className="soft-icon green-icon">
+              <Rocket size={24} />
+            </span>
+            <h3>Release snapshot</h3>
+            <p>
+              {isClinic
+                ? 'This release contains the clinic screens, booking journey, and workspace configuration.'
+                : 'This release contains the project screens and workspace configuration.'}
+            </p>
+            <div className="review-details">
+              <div>
+                <span>Branch</span>
+                <strong>{branch}</strong>
+              </div>
+              <div>
+                <span>Environment</span>
+                <strong>{release.env}</strong>
+              </div>
+              <div>
+                <span>Version</span>
+                <strong>{release.version}</strong>
+              </div>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {expand && (
+        <Modal
+          wide
+          title="Deployment preview"
+          subtitle={`${project} / ${environment}`}
+          onClose={() => setExpand(false)}
+        >
+          <div className="expanded-canvas">
+            <div className="preview-browser">
+              <BrowserChrome />
+              {preview}
+            </div>
+          </div>
+        </Modal>
+      )}
+    </div>
+  )
+}

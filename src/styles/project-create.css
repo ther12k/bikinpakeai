@@ -1,0 +1,201 @@
+.project-create {
+  min-height: 100dvh;
+  background: #f7f7fa;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}
+.project-create-header {
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px clamp(16px, 3vw, 36px);
+  border-bottom: 1px solid var(--line);
+  background: #fff;
+}
+.project-create-header .brand-lockup > span {
+  display: inline;
+}
+.project-create-back {
+  min-height: 36px;
+}
+.project-create-main {
+  width: min(100% - 32px, 600px);
+  margin: 0 auto;
+  padding: clamp(30px, 8vh, 78px) 0 40px;
+}
+.project-create-intro {
+  margin-bottom: 24px;
+}
+.project-create-intro h1 {
+  color: var(--ink);
+  font-size: clamp(28px, 5vw, 39px);
+  font-weight: 700;
+  letter-spacing: -0.045em;
+  line-height: 1.15;
+}
+.project-create-intro h1:focus {
+  outline: none;
+}
+.project-create-intro p {
+  margin-top: 8px;
+  color: #646273;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.project-create-form {
+  padding: clamp(16px, 4vw, 28px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 2px 12px #26203506;
+}
+.project-create-form .field > span:first-child,
+.project-create-options legend {
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+}
+.project-create-form .field input {
+  min-height: 42px;
+  font-size: 14px;
+}
+.project-create-form .field input::placeholder {
+  color: #706d7f;
+}
+.project-create-form .field input[aria-invalid='true'] {
+  border-color: #a63450;
+}
+.project-create-error {
+  margin-top: 6px;
+  color: #a02d49;
+  font-size: 12px;
+}
+.project-create-options {
+  display: grid;
+  min-width: 0;
+  gap: 9px;
+  margin-top: 21px;
+  padding: 0;
+  border: 0;
+}
+.project-create-options legend {
+  margin-bottom: 9px;
+}
+.project-create-option {
+  position: relative;
+  cursor: pointer;
+}
+.project-create-option input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+.project-create-option-content {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 68px;
+  padding: 10px 13px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  transition: border-color 0.16s, background-color 0.16s;
+}
+.project-create-option:hover .project-create-option-content {
+  border-color: #b7a2e8;
+}
+.project-create-option input:checked + .project-create-option-content {
+  border-color: #9472df;
+  background: #f7f3ff;
+}
+.project-create-option input:focus-visible + .project-create-option-content {
+  outline: 2px solid var(--purple);
+  outline-offset: 2px;
+}
+.project-create-option-icon {
+  display: grid;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 8px;
+  background: var(--lavender);
+  color: var(--purple-deep);
+}
+.project-create-option-copy {
+  color: #646273;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.project-create-option-copy strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 650;
+}
+.project-create-option-copy > span:last-child {
+  display: block;
+  margin-top: 2px;
+}
+.project-create-sample {
+  margin-left: 8px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #eeedf3;
+  color: #565268;
+  font-size: 12px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.project-create-indicator {
+  display: grid;
+  width: 18px;
+  height: 18px;
+  place-items: center;
+  border: 1px solid #a39aaf;
+  border-radius: 50%;
+}
+.project-create-indicator svg {
+  display: none;
+}
+.project-create-option input:checked + .project-create-option-content .project-create-indicator {
+  border-color: var(--purple-deep);
+  background: var(--purple-deep);
+  color: #fff;
+}
+.project-create-option input:checked + .project-create-option-content .project-create-indicator svg {
+  display: block;
+}
+.project-create-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+.project-create-actions button {
+  min-height: 40px;
+}
+.project-create-storage {
+  margin-top: 12px;
+  color: #646273;
+  font-size: 12px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .project-create-option-content {
+    transition: none;
+  }
+}
+@media (forced-colors: active) {
+  .project-create-option input:checked + .project-create-option-content {
+    outline: 1px solid Highlight;
+  }
+  .project-create-option input:focus-visible + .project-create-option-content {
+    outline: 2px solid Highlight;
+  }
+}

@@ -1,0 +1,64 @@
+# bikinpakeai
+
+A workspace for taking a software project from Planning through Deploy. New projects start blank by default. Choose **Klinik Gigi** on the creation page to explore the optional sample project. Project state lives in the browser; there is no backend, database, or real agent execution or deployment.
+
+After the MVP, trace the six working stages against their stored data and review the schema before deciding whether to redesign it.
+
+## Run locally
+
+With a local Docker Engine and the Compose plugin:
+
+```sh
+docker compose up --build --wait dev
+```
+
+Open [http://localhost:5173](http://localhost:5173). The Vite server watches `src/`, `public/` and the mounted frontend configuration. These mounts are read-only in the container; edit on the host. Rebuild after changing `package.json` or `bun.lock`. No host Bun, Node, database, or credentials are required.
+
+Use the **same browser profile, scheme, hostname and port** as before to see existing projects. `localhost` and `127.0.0.1` are different origins, as are ports 5173 and 4173. Switching origins does not migrate or erase projects. Shared preview URLs also point to the origin that generated them.
+
+### Check and serve the packaged build
+
+```sh
+./scripts/verify.sh
+docker compose --profile packaged up --build --wait web
+```
+
+The first command requires a POSIX shell, curl and a local Docker socket. It uses a unique Compose project and an ephemeral loopback port, runs the TypeScript and Bun regression tests, builds the site and verifies the actual HTTP responses for the app, favicon and a missing asset. It checks the serving process is non-root and removes its own containers, network and image tags afterward. It is not a browser test or a deployment.
+
+The second command serves the static build at [http://localhost:4173](http://localhost:4173), read-only and without `node_modules` or application source files. `DEV_PORT` and `WEB_PORT` can override the local ports; optional settings are in `env.template`. Use `docker compose --profile packaged down` to stop the local services. There are no database volumes. The first build needs access to Docker Hub and the npm registry.
+
+### Native alternative
+
+Use Bun 1.4.4 (the version pinned in Docker) or retain the previous npm workflow for this dependency baseline:
+
+```sh
+# Bun
+bun install --frozen-lockfile --ignore-scripts
+bun run --bun check
+bun run --bun dev
+
+# Alternatively, npm on a compatible Node version (verified with 22.23.5)
+npm ci --ignore-scripts --no-audit --no-fund
+npm run dev
+```
+
+`bun.lock` is the Docker build input. `package-lock.json` retains the same dependency versions and integrity hashes for the npm workflow. The two font files `dm-sans.ttf` and `editorial-italic.ttf` were missing from the original checkout; both builds use fallback fonts until the assets are supplied.
+
+## Explore the prototype
+
+- On a fresh browser, create a project from the start page. From an open project, choose **Switch project → Create project**. Select **Blank project** for an empty workspace or **Klinik Gigi** for the sample.
+- Follow the six-stage workflow: Planning, Tasks, Design, Development, Testing, and Deploy.
+- Explore Planning as a mind map, product document, or detailed plan. All three views share the same data. Select a requirement or add one from a branch to open its contextual editor without leaving the plan.
+- Collapse branches, pan and zoom the canvas, or use the detailed plan to review requirements, user flows, and diagrams.
+- Generate tasks from your current plan, then review the Kanban board before approving the handoff to Design.
+- Drag tasks between columns, use the move menu, or switch to List view. Search, filter, edit priorities, assign owners, and add acceptance checks.
+- A saved plan change invalidates the dependent stage approvals. In Tasks, sync the plan to add new work and identify affected tasks without replacing edits or statuses. Review changed links before approving the board again; when a source is removed, you can keep its task as standalone work. Previous releases stay in history.
+- Select any of the eight clinic screens, try a device size, or expand the preview.
+- Complete the appointment form to see its confirmation and patient dashboard state.
+- Add screens, change project colors and typography, or create a design branch.
+- Try a design request such as "Use a blue palette". Other feedback is saved in Review notes.
+- Select Share to create a self-contained design snapshot. Shared links include the screen definitions and styles, not chat messages or appointment data.
+
+Project edits, plan changes, and task boards are stored in the browser. Task generation is a local, deterministic breakdown of your plan, not an external AI service. Agent replies, implementation progress, test results, and releases are also local prototype interactions. The app does not authenticate real patients or deploy to a hosting provider. Use sample data only.
+
+The application entry point is `src/App.tsx`. Workspace components are in `src/components/`, and responsive styles are in `src/styles/`.

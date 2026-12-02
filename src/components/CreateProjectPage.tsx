@@ -1,0 +1,146 @@
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { ArrowLeft, ArrowRight, Check, FolderPlus } from 'lucide-react'
+import type { ProjectTemplate } from '../model'
+import { BrandMark, Tooth } from './UI'
+
+const sampleName = 'Klinik Gigi'
+const startingPoints = [
+  {
+    id: 'blank',
+    label: 'Blank project',
+    description: 'Start with an empty plan, task board, and design workspace.',
+    icon: FolderPlus,
+  },
+  {
+    id: 'clinic',
+    label: sampleName,
+    description: 'Explore a sample project with a clinic plan and eight design screens.',
+    icon: Tooth,
+  },
+] as const
+
+export function CreateProjectPage({
+  projects,
+  onCancel,
+  onCreate,
+}: {
+  projects: string[]
+  onCancel?: () => void
+  onCreate: (name: string, template: ProjectTemplate) => void
+}) {
+  const [name, setName] = useState('')
+  const [template, setTemplate] = useState<ProjectTemplate>('blank')
+  const [touched, setTouched] = useState(false)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const nameInput = useRef<HTMLInputElement>(null)
+  const trimmedName = name.trim()
+  const hasProject = (candidate: string) =>
+    projects.some((project) => project.trim().toLowerCase() === candidate.toLowerCase())
+  const nameError = !trimmedName
+    ? 'Enter a project name.'
+    : trimmedName.length > 50
+      ? 'Use 50 characters or fewer.'
+      : hasProject(trimmedName)
+        ? 'A project with this name already exists.'
+        : ''
+  const error = touched ? nameError : ''
+
+  useEffect(() => {
+    document.title = 'Create a project | bikinpakeai'
+    heading.current?.focus()
+  }, [])
+
+  const chooseTemplate = (next: ProjectTemplate) => {
+    if (next === template) return
+    if (next === 'clinic' && !trimmedName) {
+      if (!hasProject(sampleName)) setName(sampleName)
+    } else if (next === 'blank' && name === sampleName) {
+      setName('')
+    }
+    setTemplate(next)
+  }
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    setTouched(true)
+    if (nameError) {
+      nameInput.current?.focus()
+      return
+    }
+    onCreate(trimmedName, template)
+  }
+
+  return (
+    <div className="project-create">
+      <header className="project-create-header">
+        <div className="brand-lockup">
+          <BrandMark />
+          <span>bikinpake<b>ai</b></span>
+        </div>
+        {onCancel && (
+          <button className="secondary-btn project-create-back" onClick={onCancel}>
+            <ArrowLeft size={15} /> Back to workspace
+          </button>
+        )}
+      </header>
+      <main className="project-create-main">
+        <div className="project-create-intro">
+          <h1 ref={heading} tabIndex={-1}>Create a project</h1>
+          <p>Give your project a name and choose what to start with.</p>
+        </div>
+        <form className="project-create-form" onSubmit={submit} noValidate>
+          <label className="field" htmlFor="new-project-name">
+            <span>Project name</span>
+            <input
+              ref={nameInput}
+              id="new-project-name"
+              name="project-name"
+              type="text"
+              placeholder="e.g. Inventory workspace"
+              required
+              autoComplete="off"
+              aria-invalid={Boolean(error)}
+              aria-describedby={error ? 'new-project-error' : undefined}
+              value={name}
+              onBlur={() => {
+                if (trimmedName) setTouched(true)
+              }}
+              onChange={(event) => setName(event.target.value)}
+            />
+          </label>
+          {error && <p id="new-project-error" className="project-create-error" role="alert">{error}</p>}
+          <fieldset className="project-create-options">
+            <legend>Starting point</legend>
+            {startingPoints.map(({ id, label, description, icon: Icon }) => (
+              <label className="project-create-option" key={id}>
+                <input
+                  type="radio"
+                  name="project-template"
+                  value={id}
+                  checked={template === id}
+                  onChange={() => chooseTemplate(id)}
+                  aria-labelledby={`project-template-${id}`}
+                  aria-describedby={`project-template-${id}-help`}
+                />
+                <span className="project-create-option-content">
+                  <span className="project-create-option-icon" aria-hidden="true"><Icon size={19} /></span>
+                  <span className="project-create-option-copy">
+                    <strong id={`project-template-${id}`}>{label}</strong>
+                    {id === 'clinic' && <span className="project-create-sample">Sample</span>}
+                    <span id={`project-template-${id}-help`}>{description}</span>
+                  </span>
+                  <span className="project-create-indicator" aria-hidden="true"><Check size={12} strokeWidth={2.5} /></span>
+                </span>
+              </label>
+            ))}
+          </fieldset>
+          <div className="project-create-actions">
+            {onCancel && <button type="button" className="secondary-btn" onClick={onCancel}>Cancel</button>}
+            <button type="submit" className="primary-btn">Create project <ArrowRight size={15} /></button>
+          </div>
+        </form>
+        <p className="project-create-storage">Projects are saved in this browser.</p>
+      </main>
+    </div>
+  )
+}

@@ -1,0 +1,123 @@
+import { useCallback, useRef, useState, type SetStateAction } from 'react'
+import {
+  House,
+  CalendarDays,
+  CircleCheck,
+  UserRound,
+  PanelsTopLeft,
+  LayoutDashboard,
+  ContactRound,
+  ClipboardList,
+  PanelTop,
+} from 'lucide-react'
+
+export const stages = [
+  'Planning',
+  'Tasks',
+  'Design',
+  'Development',
+  'Testing',
+  'Deploy',
+] as const
+export type Stage = (typeof stages)[number]
+export type Device = 'Desktop' | 'Tablet' | 'Mobile'
+export type ProjectTemplate = 'blank' | 'clinic'
+export type ScreenKind =
+  | 'home'
+  | 'booking'
+  | 'success'
+  | 'login'
+  | 'patient'
+  | 'admin'
+  | 'detail'
+  | 'treatment'
+  | 'custom'
+export type Screen = { id: string; name: string; kind: ScreenKind }
+export const initialScreens: Screen[] = [
+  { id: 'home', name: 'Landing / Home', kind: 'home' },
+  { id: 'booking', name: 'Book Appointment', kind: 'booking' },
+  { id: 'success', name: 'Booking Success', kind: 'success' },
+  { id: 'login', name: 'Login / Register', kind: 'login' },
+  { id: 'patient', name: 'Patient Dashboard', kind: 'patient' },
+  { id: 'admin', name: 'Admin Dashboard', kind: 'admin' },
+  { id: 'detail', name: 'Patient Details', kind: 'detail' },
+  { id: 'treatment', name: 'Treatment Record', kind: 'treatment' },
+]
+export function createInitialScreens(template: ProjectTemplate): Screen[] {
+  return template === 'clinic' ? initialScreens.map((screen) => ({ ...screen })) : []
+}
+export const screenIcons = {
+  home: House,
+  booking: CalendarDays,
+  success: CircleCheck,
+  login: UserRound,
+  patient: PanelsTopLeft,
+  admin: LayoutDashboard,
+  detail: ContactRound,
+  treatment: ClipboardList,
+  custom: PanelTop,
+}
+export const themes = [
+  { name: 'Iris', value: '#7250d5' },
+  { name: 'Ocean', value: '#3778bd' },
+  { name: 'Sage', value: '#487c68' },
+  { name: 'Terracotta', value: '#b66a4b' },
+]
+export type DesignSettings = {
+  accent: string
+  typography: 'Editorial' | 'Modern'
+  headline: string
+}
+export function createInitialDesignSettings(template: ProjectTemplate): DesignSettings {
+  return template === 'clinic'
+    ? { accent: themes[0].value, typography: 'Editorial', headline: 'Expert care.' }
+    : { accent: themes[0].value, typography: 'Modern', headline: '' }
+}
+export type Booking = {
+  name: string
+  email: string
+  service: string
+  date: string
+  time: string
+}
+export type Message = {
+  id: string
+  role: 'user' | 'agent'
+  text: string
+  list?: string[]
+  followup?: string
+  time: string
+}
+export type Note = { id: string; text: string; time: string }
+export const makeId = () => Math.random().toString(36).slice(2, 10)
+export const nowTime = () =>
+  new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+export function useStored<T>(key: string, initial: T) {
+  const [value, setState] = useState<T>(() => {
+    try {
+      const old = localStorage.getItem(`studio-v1:${key}`)
+      return old ? (JSON.parse(old) as T) : initial
+    } catch {
+      return initial
+    }
+  })
+  const latest = useRef(value)
+  const setValue = useCallback(
+    (update: SetStateAction<T>) => {
+      const next =
+        typeof update === 'function'
+          ? (update as (previous: T) => T)(latest.current)
+          : update
+      latest.current = next
+      // Commit before navigating: a preview screen may unmount in the same event.
+      try {
+        localStorage.setItem(`studio-v1:${key}`, JSON.stringify(next))
+      } catch {
+        /* Storage is optional in private browsing. */
+      }
+      setState(next)
+    },
+    [key],
+  )
+  return [value, setValue] as const
+}

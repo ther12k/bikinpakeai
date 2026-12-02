@@ -1,0 +1,11 @@
+@import 'tailwindcss';
+@import './styles/base.css';
+@import './styles/workspace.css';
+@import './styles/clinic.css';
+@import './styles/workflow.css';
+@import './styles/dialogs.css';
+@import './styles/refinements.css';
+@import './styles/planning.css';
+@import './styles/tasks.css';
+@import './styles/detailed-plan.css';
+@import './styles/project-create.css';

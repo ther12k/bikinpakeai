@@ -1,0 +1,1150 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  BookOpen,
+  Check,
+  ChevronDown,
+  CircleCheck,
+  CloudCheck,
+  Code2,
+  FlaskConical,
+  Folder,
+  GitBranch,
+  LoaderCircle,
+  MessageSquareText,
+  Kanban,
+  GitFork,
+  PanelsTopLeft,
+  Plus,
+  Rocket,
+  Settings2,
+  Settings,
+  Share2,
+  ShieldCheck,
+  X,
+} from 'lucide-react'
+import {
+  createInitialDesignSettings,
+  createInitialScreens,
+  makeId,
+  nowTime,
+  stages,
+  themes,
+  useStored,
+  type DesignSettings,
+  type Note,
+  type ProjectTemplate,
+  type Screen,
+  type ScreenKind,
+} from './model'
+import {
+  BrandMark,
+  Dropdown,
+  IconButton,
+  MenuItem,
+  Modal,
+  Tooth,
+} from './components/UI'
+import { ScreenPreview } from './components/ClinicPreview'
+import { CreateProjectPage } from './components/CreateProjectPage'
+import { DesignWorkspace } from './components/DesignWorkspace'
+import { PlanningWorkspace } from './components/PlanningWorkspace'
+import { TaskWorkspace } from './components/TaskWorkspace'
+import {
+  acceptanceCriteria,
+  acknowledgeTaskSource,
+  createInitialPlan,
+  planFingerprint,
+  reconcilePlanTasks,
+  type BoardTask,
+  type ProjectPlan,
+} from './planning'
+import {
+  DeployWorkspace,
+  DevelopmentWorkspace,
+  TestingWorkspace,
+  initialReleases,
+  taskNames,
+} from './components/WorkflowStages'
+import {
+  AddScreenDialog,
+  NameDialog,
+  PreferencesDialog,
+  PreviewBanner,
+  ShareDialog,
+  StylesDialog,
+  readSharedPreview,
+  type Preferences,
+  type SharedPreview,
+} from './components/WorkspaceDialogs'
+
+const stageIcons = [GitFork, Kanban, PanelsTopLeft, Code2, FlaskConical, Rocket]
+const versions = ['v0.1', 'v0.1.1', 'v0.2', 'v0.3', 'v0.4', 'v0.4.0']
+type DialogName =
+  | 'share'
+  | 'styles'
+  | 'screen'
+  | 'preferences'
+  | 'branch'
+  | 'notes'
+  | 'publish'
+  | 'preview'
+  | null
+
+const sampleProject = 'Klinik Gigi'
+const createProjectView = 'new-project'
+
+function legacyProjects() {
+  // The original sample did not write a project list until another project was added.
+  // Keep the sample visible when that browser already saved something in it.
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key?.startsWith('studio-v1:') && key.endsWith(`-${sampleProject}`)) {
+        return [sampleProject]
+      }
+    }
+    if (localStorage.getItem('studio-v1:active-project') === JSON.stringify(sampleProject)) {
+      return [sampleProject]
+    }
+  } catch {
+    // The workspace can also run without browser storage.
+  }
+  return []
+}
+
+function isCreateProjectPage() {
+  return new URLSearchParams(window.location.search).get('view') === createProjectView
+}
+
+export default function App() {
+  const [shared] = useState(readSharedPreview)
+  const [fallbackProjects] = useState(legacyProjects)
+  const [projects, setProjects] = useStored('projects', fallbackProjects)
+  const [activeProject, setProject] = useStored('active-project', '')
+  const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
+  const [creating, setCreating] = useState(isCreateProjectPage)
+  const project = projects.includes(activeProject) ? activeProject : projects[0]
+
+  useEffect(() => {
+    const onPopState = () => setCreating(isCreateProjectPage())
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  const openCreatePage = () => {
+    const url = new URL(window.location.href)
+    url.searchParams.set('view', createProjectView)
+    window.history.pushState({ fromWorkspace: true }, '', url)
+    setCreating(true)
+  }
+  const showWorkspace = () => {
+    const url = new URL(window.location.href)
+    if (url.searchParams.get('view') === createProjectView) {
+      url.searchParams.delete('view')
+      window.history.replaceState(null, '', url)
+    }
+    setCreating(false)
+  }
+  if (shared && shared.screens.length) return <SharedView data={shared} />
+  if (creating || !project) {
+    return (
+      <CreateProjectPage
+        projects={projects}
+        onCancel={project ? () => {
+          if (window.history.state?.fromWorkspace) window.history.back()
+          else showWorkspace()
+        } : undefined}
+        onCreate={(name, template) => {
+          setTemplates((old) => ({ ...old, [name]: template }))
+          setProjects((old) => [...old, name])
+          setProject(name)
+          showWorkspace()
+        }}
+      />
+    )
+  }
+  return (
+    <Workspace
+      key={project}
+      project={project}
+      projects={projects}
+      template={templates?.[project] === 'blank' ? 'blank' : 'clinic'}
+      switchProject={setProject}
+      openCreatePage={openCreatePage}
+    />
+  )
+}
+function SharedView({ data }: { data: SharedPreview }) {
+  const [id, setId] = useState(data.current)
+  const screen = data.screens.find((s) => s.id === id) || data.screens[0]
+  return (
+    <div className="shared-view">
+      <PreviewBanner project={data.project} />
+      <ScreenPreview
+        key={id}
+        template={data.template}
+        project={data.project}
+        settings={data.settings}
+        screen={screen}
+        navigate={(kind) =>
+          setId((data.screens.find((s) => s.kind === kind) || screen).id)
+        }
+      />
+      <div className="shared-footer">
+        <BrandMark size={18} />
+        <span>
+          Prototype by <strong>bikinpakeai</strong>
+        </span>
+        <select
+          aria-label="Preview screen"
+          value={id}
+          onChange={(e) => setId(e.target.value)}
+        >
+          {data.screens.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+      </div>
+    </div>
+  )
+}
+
+function Workspace({
+  project,
+  projects,
+  template,
+  switchProject,
+  openCreatePage,
+}: {
+  project: string
+  projects: string[]
+  template: ProjectTemplate
+  switchProject: (name: string) => void
+  openCreatePage: () => void
+}) {
+  const isSample = template === 'clinic'
+  const [stage, setStage] = useStored(`stage-v2-${project}`, 0)
+  const [approved, setApproved] = useStored<number[]>(
+    `approved-v2-${project}`,
+    [],
+  )
+  const [rawPlan, setPlan] = useStored<ProjectPlan>(
+    `product-plan-${project}`,
+    createInitialPlan(project, template),
+  )
+  const plan: ProjectPlan = {
+    ...rawPlan,
+    criteria: rawPlan.criteria ?? (isSample ? [...acceptanceCriteria] : []),
+  }
+  const [boardTasks, setBoardTasks] = useStored<BoardTask[]>(
+    `task-board-${project}`,
+    [],
+  )
+  const [generatedFingerprint, setGeneratedFingerprint] = useStored(
+    `task-plan-version-${project}`,
+    '',
+  )
+  const [generating, setGenerating] = useState(false)
+  const hasBoard = Boolean(generatedFingerprint)
+  const currentPlanFingerprint = planFingerprint(plan)
+  const boardStale = hasBoard && generatedFingerprint !== currentPlanFingerprint
+  const pendingTaskReviews = boardTasks.filter((task) => task.sourceReview).length
+  const [staleStages, setStaleStages] = useStored<number[]>(`plan-stage-review-${project}`, [])
+  const [screens, setScreens] = useStored<Screen[]>(
+    `screens-${project}`,
+    createInitialScreens(template),
+  )
+  const [current, setCurrent] = useStored(`screen-${project}`, isSample ? 'home' : '')
+  const [settings, setSettings] = useStored<DesignSettings>(
+    `design-${project}`,
+    createInitialDesignSettings(template),
+  )
+  const [preferences, setPreferences] = useStored<Preferences>('preferences', {
+    name: 'Alex Morgan',
+    grid: true,
+    reduceMotion: false,
+  })
+  const [branches, setBranches] = useStored(`branches-${project}`, ['main'])
+  const [branch, setBranch] = useStored(`branch-${project}`, 'main')
+  const [snapshots, setSnapshots] = useStored<
+    Record<string, { settings: DesignSettings; screens: Screen[] }>
+  >(`branch-snapshots-${project}`, {})
+  const [notes, setNotes] = useStored<Note[]>(`notes-${project}`, [])
+  const [dialog, setDialog] = useState<DialogName>(null)
+  const [toast, setToast] = useState('')
+  const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const [tasks, setTasks] = useStored(
+    `tasks-${project}`,
+    taskNames.map((_, i) => isSample && i < 5),
+  )
+  const [building, setBuilding] = useState(false)
+  const [results, setResults] = useStored<(boolean | null)[]>(
+    `tests-${project}`,
+    isSample ? [true, true, true, true, false, null, null, null] : Array<boolean | null>(8).fill(null),
+  )
+  const [testing, setTesting] = useState(false)
+  const [fixed, setFixed] = useStored(`test-fix-${project}`, false)
+  const [environment, setEnvironment] = useStored(
+    `environment-${project}`,
+    'Production',
+  )
+  const [releases, setReleases] = useStored(
+    `releases-${project}`,
+    isSample ? initialReleases : [],
+  )
+  const [checks, setChecks] = useStored(`preflight-${project}`, Array<boolean>(5).fill(isSample))
+  const [publishing, setPublishing] = useState(false)
+  const [published, setPublished] = useStored(`published-${project}`, false)
+  const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
+  const releaseScreen = isSample
+    ? screens.find((s) => s.kind === previewKind) ?? screens[0]
+    : screens.find((s) => s.id === current) ?? screens[0]
+  const [saveLabel, setSaveLabel] = useState('All changes saved')
+  const saveSignature = JSON.stringify([
+    settings,
+    screens,
+    notes,
+    tasks,
+    results,
+    plan,
+    boardTasks,
+  ])
+  const previousSave = useRef(saveSignature)
+  const activeStage = Math.max(0, Math.min(stages.length - 1, stage))
+  const StageIcon = stageIcons[activeStage]
+  const buildDone = !staleStages.includes(3) && tasks.every(Boolean)
+  const testsDone = !staleStages.includes(4) && results.every((r) => r === true)
+  const releaseCurrent = published && !staleStages.includes(5)
+  const stageName = stages[activeStage]
+  const missingApproval = (target: number) =>
+    staleStages.includes(target)
+      ? stages.findIndex((_, i) => i >= 2 && i < target && !approved.includes(i))
+      : -1
+  const priorStage = missingApproval(activeStage)
+  const notify = useCallback((message: string) => {
+    if (toastTimer.current) clearTimeout(toastTimer.current)
+    setToast(message)
+    toastTimer.current = setTimeout(() => setToast(''), 3400)
+  }, [])
+  useEffect(
+    () => () => {
+      if (toastTimer.current) clearTimeout(toastTimer.current)
+    },
+    [],
+  )
+  useEffect(() => {
+    document.title = `${stageName} workspace · ${project} | bikinpakeai`
+  }, [project, stageName])
+  useEffect(() => {
+    if (!generating) return
+    const timer = setTimeout(() => {
+      const next = reconcilePlanTasks(plan, generatedFingerprint, boardTasks, project, template)
+      setBoardTasks(next)
+      setGeneratedFingerprint(currentPlanFingerprint)
+      setGenerating(false)
+      const pending = next.filter((task) => task.sourceReview).length
+      notify(pending ? 'Linked tasks need review before approval' : 'Task board is up to date')
+    }, 1350)
+    return () => clearTimeout(timer)
+  }, [
+    generating,
+    plan,
+    boardTasks,
+    project,
+    currentPlanFingerprint,
+    generatedFingerprint,
+    template,
+    setBoardTasks,
+    setGeneratedFingerprint,
+    notify,
+  ])
+  useEffect(() => {
+    if (previousSave.current === saveSignature) return
+    previousSave.current = saveSignature
+    setSaveLabel('Saving changes...')
+    const t = setTimeout(() => setSaveLabel('All changes saved'), 600)
+    return () => clearTimeout(t)
+  }, [saveSignature])
+  useEffect(() => {
+    if (!building) return
+    const next = tasks.findIndex((t) => !t)
+    if (next < 0) {
+      setBuilding(false)
+      setStaleStages((old) => old.filter((step) => step !== 3))
+      return
+    }
+    const t = setTimeout(
+      () => setTasks((old) => old.map((v, i) => (i === next ? true : v))),
+      420,
+    )
+    return () => clearTimeout(t)
+  }, [building, tasks, setTasks, setStaleStages])
+  useEffect(() => {
+    if (!testing) return
+    const t = setTimeout(() => {
+      setResults(Array.from({ length: 8 }, (_, i) => i !== 4 || fixed))
+      setTesting(false)
+      setStaleStages((old) => old.filter((step) => step !== 4))
+    }, 1100)
+    return () => clearTimeout(t)
+  }, [testing, fixed, setResults, setStaleStages])
+  useEffect(() => {
+    if (!publishing) return
+    const t = setTimeout(() => {
+      setReleases((old) => [
+        {
+          version: `v0.4.${old.length - (isSample ? initialReleases.length : 0) + 1}`,
+          env: environment,
+          date: 'Just now',
+        },
+        ...old,
+      ])
+      setPublished(true)
+      setPublishing(false)
+      setStaleStages((old) => old.filter((step) => step !== 5))
+      setApproved((a) => [...new Set([...a, 5])])
+      notify('Your local release is ready to preview')
+    }, 1600)
+    return () => clearTimeout(t)
+  }, [publishing, environment, isSample, setReleases, setPublished, setStaleStages, setApproved, notify])
+  const navigateStage = (n: number) => {
+    if (n >= 2 && (!hasBoard || boardStale || pendingTaskReviews > 0 || !approved.includes(1))) {
+      setStage(1)
+      setDialog(null)
+      notify(
+        !hasBoard
+          ? 'Generate a task board from your plan before starting design'
+          : boardStale
+            ? 'Sync your latest plan changes before continuing to design'
+            : pendingTaskReviews
+              ? 'Review the affected tasks before continuing to design'
+              : 'Review and approve your task board to start design',
+      )
+      return
+    }
+    setStage(n)
+    setDialog(null)
+  }
+  const updatePlan = (next: ProjectPlan) => {
+    if (planFingerprint(next) === currentPlanFingerprint) return
+    setPlan(next)
+    setApproved([])
+    if (hasBoard) {
+      setStaleStages([2, 3, 4, 5])
+      setBuilding(false)
+      setTesting(false)
+      setPublishing(false)
+      setFixed(false)
+      setChecks((old) => old.map(() => false))
+    }
+  }
+  const reviewSource = (id: string) => {
+    if (boardStale || generating) return
+    setBoardTasks((old) => old.map((task) => task.id === id ? acknowledgeTaskSource(task) : task))
+  }
+  const checkPriorApproval = (target: number) => {
+    const prior = missingApproval(target)
+    if (prior < 0) return true
+    navigateStage(prior)
+    notify(`Approve ${stages[prior]} for the updated plan first`)
+    return false
+  }
+  const runImplementation = () => {
+    if (building || !checkPriorApproval(3)) return
+    if (staleStages.includes(3)) setTasks((old) => old.map(() => false))
+    setBuilding(true)
+  }
+  const runVerification = (repair = false) => {
+    if (testing || !checkPriorApproval(4)) return
+    if (repair) setFixed(true)
+    setTesting(true)
+  }
+  const switchBranch = (name: string) => {
+    if (name === branch) return
+    setSnapshots((s) => ({ ...s, [branch]: { settings, screens } }))
+    if (snapshots[name]) {
+      setSettings(snapshots[name].settings)
+      setScreens(snapshots[name].screens)
+      setCurrent(snapshots[name].screens[0]?.id ?? '')
+    }
+    setBranch(name)
+    notify(`Switched to ${name}`)
+  }
+  const addScreen = (name: string, kind: ScreenKind) => {
+    const id = `${kind}-${makeId()}`
+    setScreens((s) => [...s, { id, name, kind }])
+    setCurrent(id)
+    setStage(2)
+    notify(`Screen added: ${name}`)
+  }
+  const handleRequest = (text: string) => {
+    const lower = text.toLowerCase()
+    if (activeStage === 2) {
+      const color = themes.find((t, i) =>
+        new RegExp(
+          `\\b(${t.name}|${['purple', 'blue', 'green', 'orange'][i]})\\b`,
+          'i',
+        ).test(text),
+      )
+      if (color) {
+        setSettings((s) => ({ ...s, accent: color.value }))
+        return `I've applied the ${color.name.toLowerCase()} palette to your project screens.`
+      }
+      if (/modern (type|font)|sans.serif/.test(lower)) {
+        setSettings((s) => ({ ...s, typography: 'Modern' }))
+        return 'The headline typography is now modern sans serif. You can compare both styles in Project styles.'
+      }
+      if (/editorial|serif/.test(lower)) {
+        setSettings((s) => ({ ...s, typography: 'Editorial' }))
+        return 'Your project now uses an editorial serif accent for headlines.'
+      }
+      if (/add.*screen|new screen|create.*page/.test(lower)) {
+        setDialog('screen')
+        return 'Choose a name and a template in the Add a screen dialog. Your new screen will appear in the canvas and screen library.'
+      }
+      if (/color|colour|font|typography|style/.test(lower)) {
+        setDialog('styles')
+        return 'I opened Project styles. Choose a color palette and type style, then apply them to all your screens.'
+      }
+    }
+    setNotes((n) => [...n, { id: makeId(), text, time: nowTime() }])
+    return `I've saved this ${activeStage === 0 ? 'planning' : 'design'} feedback to your project notes. You can find it under your profile menu, in Review notes.`
+  }
+  const advance = () => {
+    if (activeStage === 0) {
+      setApproved((old) => [...new Set([...old, 0])])
+      setStage(1)
+      if (!hasBoard || boardStale) setGenerating(true)
+      else notify('Product plan approved. Review your task board next.')
+      return
+    }
+    if (activeStage === 1) {
+      if (!hasBoard || boardStale) {
+        setGenerating(true)
+        return
+      }
+      if (pendingTaskReviews) {
+        document.getElementById('linked-task-reviews')?.focus()
+        return
+      }
+      setApproved((old) => [...new Set([...old, 0, 1])])
+      setStage(2)
+      notify('Task board approved. Your design workspace is ready.')
+      return
+    }
+    if (!checkPriorApproval(activeStage)) return
+    if (activeStage === 3 && !buildDone) {
+      runImplementation()
+      return
+    }
+    if (activeStage === 4 && !testsDone) {
+      runVerification(!staleStages.includes(4))
+      return
+    }
+    if (activeStage === 5) {
+      setDialog(releaseCurrent ? 'preview' : 'publish')
+      return
+    }
+    if (activeStage === 2) setStaleStages((old) => old.filter((step) => step !== 2))
+    setApproved((a) => [...new Set([...a, activeStage])])
+    setStage(activeStage + 1)
+    notify(`${stageName} approved. ${stages[activeStage + 1]} is ready.`)
+  }
+  const footerTitle = [
+    'A clear plan. A confident next step.',
+    generating
+      ? 'Turning ideas into action'
+      : !hasBoard
+        ? 'Every idea deserves a next step'
+        : boardStale
+          ? 'Plan changes need to be synced'
+          : pendingTaskReviews
+            ? 'Review the affected tasks'
+            : 'Task board ready for design',
+    screens.length ? 'Design ready for approval' : 'No designs to review yet',
+    buildDone
+      ? 'Implementation ready for review'
+      : 'Implementation in progress',
+    testsDone ? 'All test cases passed' : 'Test review in progress',
+    releaseCurrent
+      ? 'Release published'
+      : checks.every(Boolean)
+        ? 'Ready to deploy'
+        : 'Review the preflight checklist',
+  ][activeStage]
+  const footerDescription = [
+    'Review your ideas, then turn the product plan into an actionable task board.',
+    generating
+      ? 'Breaking down your requirements and connecting the work ahead.'
+      : !hasBoard
+        ? 'Generate your task breakdown before moving into the design workspace.'
+        : boardStale
+          ? 'Sync the latest requirements without losing your existing task edits.'
+          : pendingTaskReviews
+            ? 'Confirm each changed or removed source before approving the handoff to Design.'
+            : `${boardTasks.length} tasks, one shared direction. Review the priorities and approve your handoff.`,
+    screens.length
+      ? `Review your ${screens.length === 1 ? 'screen' : `${screens.length} screens`} before starting development.`
+      : 'Add a screen to design your product, or continue without a preview.',
+    buildDone
+      ? 'All tasks are complete. Continue to the testing workspace.'
+      : `${tasks.filter(Boolean).length} of ${tasks.length} tasks complete. Run the agent to finish the implementation.`,
+    testsDone
+      ? 'The application is ready for a release.'
+      : 'Review the test results and resolve any outstanding issues.',
+    releaseCurrent
+      ? `Your ${environment.toLowerCase()} release record is available.`
+      : 'Review your configuration and publish the current version.',
+  ][activeStage]
+  const actionLabel = [
+    hasBoard && !boardStale ? 'Review task board' : 'Generate tasks & continue',
+    generating
+      ? 'Generating tasks...'
+      : !hasBoard
+        ? 'Generate task board'
+        : boardStale
+          ? 'Sync plan changes'
+          : pendingTaskReviews
+            ? 'Review linked tasks'
+            : 'Approve tasks & start design',
+    screens.length ? 'Approve design & continue' : 'Continue without screens',
+    building
+      ? 'Implementing...'
+      : buildDone
+        ? 'Continue to testing'
+        : staleStages.includes(3) ? 'Rerun implementation' : 'Continue implementation',
+    testing
+      ? 'Running checks...'
+      : testsDone
+        ? 'Approve tests & continue'
+        : staleStages.includes(4) ? 'Rerun checks' : 'Resolve & run checks',
+    publishing
+      ? 'Publishing release...'
+      : releaseCurrent
+        ? 'Open release preview'
+        : `Publish to ${environment.toLowerCase()}`,
+  ][activeStage]
+  const busy =
+    (activeStage === 1 && generating) ||
+    (activeStage === 3 && building) ||
+    (activeStage === 4 && testing) ||
+    (activeStage === 5 && publishing)
+  const descriptions = [
+    `Connect the ideas, journeys, and possibilities for ${project}.`,
+    'Turn your product plan into a clear, connected path to design.',
+    `Create and refine the product experience for ${project}.`,
+    `Bring the approved design for ${project} to life.`,
+    'Verify the key flows and fine-tune every interaction.',
+    'Review your release and publish the application preview.',
+  ]
+  return (
+    <div
+      className={`app-shell ${!preferences.grid ? 'no-grid' : ''} ${preferences.reduceMotion ? 'reduce-motion' : ''}`}
+    >
+      <header className="topbar">
+        <div className="brand-lockup">
+          <BrandMark />
+          <span>
+            bikinpake<b>ai</b>
+          </span>
+        </div>
+        <span className="header-divider" />
+        <div className="project-tools">
+          <Dropdown
+            label="Switch project"
+            className="project-select"
+            trigger={
+              <>
+                {isSample ? <Tooth size={19} /> : <Folder size={18} />}
+                <strong>{project}</strong>
+                <ChevronDown size={13} />
+              </>
+            }
+          >
+            {(close) => (
+              <>
+                <div className="menu-label">YOUR PROJECTS</div>
+                {projects.map((p) => (
+                  <MenuItem
+                    key={p}
+                    icon={Folder}
+                    selected={p === project}
+                    onClick={() => {
+                      switchProject(p)
+                      close()
+                    }}
+                  >
+                    {p}
+                  </MenuItem>
+                ))}
+                <div className="menu-divider" />
+                <MenuItem
+                  icon={Plus}
+                  onClick={() => {
+                    close()
+                    openCreatePage()
+                  }}
+                >
+                  Create project
+                </MenuItem>
+              </>
+            )}
+          </Dropdown>
+          <Dropdown
+            label="Switch branch"
+            className="branch-select"
+            trigger={
+              <>
+                <GitBranch size={14} />
+                <span>{branch}</span>
+                <span className="branch-version">v0.1.0</span>
+                <ChevronDown size={12} />
+              </>
+            }
+          >
+            {(close) => (
+              <>
+                <div className="menu-label">DESIGN BRANCHES</div>
+                {branches.map((b) => (
+                  <MenuItem
+                    key={b}
+                    icon={GitBranch}
+                    selected={b === branch}
+                    onClick={() => {
+                      switchBranch(b)
+                      close()
+                    }}
+                  >
+                    {b}
+                  </MenuItem>
+                ))}
+                <div className="menu-divider" />
+                <MenuItem
+                  icon={Plus}
+                  onClick={() => {
+                    setDialog('branch')
+                    close()
+                  }}
+                >
+                  Create branch
+                </MenuItem>
+              </>
+            )}
+          </Dropdown>
+        </div>
+        <div className="header-actions">
+          <button className="share-btn" onClick={() => setDialog('share')}>
+            <Share2 size={14} />
+            <span>Share</span>
+          </button>
+          <IconButton
+            icon={Settings}
+            label="Workspace settings"
+            className="settings-button"
+            size={18}
+            onClick={() => setDialog('preferences')}
+          />
+          <span className="small-header-divider" />
+          <Dropdown
+            label="Open profile menu"
+            align="right"
+            className="avatar-button"
+            trigger={<img src="/images/avatar.jpg" alt={preferences.name} />}
+          >
+            {(close) => (
+              <>
+                <div className="profile-menu-title">
+                  <strong>{preferences.name}</strong>
+                  <small>Workspace owner</small>
+                </div>
+                <div className="menu-divider" />
+                <MenuItem
+                  icon={Settings2}
+                  onClick={() => {
+                    setDialog('preferences')
+                    close()
+                  }}
+                >
+                  Preferences
+                </MenuItem>
+                <MenuItem
+                  icon={MessageSquareText}
+                  onClick={() => {
+                    setDialog('notes')
+                    close()
+                  }}
+                >
+                  Review notes <span className="count-tag">{notes.length}</span>
+                </MenuItem>
+                <MenuItem
+                  icon={BookOpen}
+                  onClick={() => {
+                    setDialog('styles')
+                    close()
+                  }}
+                >
+                  Project styles
+                </MenuItem>
+              </>
+            )}
+          </Dropdown>
+        </div>
+      </header>
+      <nav className="stage-nav" aria-label="Project stages">
+        <div className="stepper">
+          {stages.map((s, i) => (
+            <div className="step-group" key={s}>
+              <button
+                onClick={() => navigateStage(i)}
+                aria-current={i === activeStage ? 'step' : undefined}
+                title={staleStages.includes(i) ? `${s} needs review for the updated plan` : undefined}
+                className={`stage-step ${i === activeStage ? 'active' : ''} ${approved.includes(i) && i !== activeStage ? 'complete' : ''}`}
+              >
+                <span className="step-circle">
+                  {approved.includes(i) && i !== activeStage ? (
+                    <Check size={11} strokeWidth={2.8} />
+                  ) : (
+                    i + 1
+                  )}
+                </span>
+                <span>{s}</span>
+              </button>
+              {i < stages.length - 1 && (
+                <i
+                  className={`step-connector ${i < activeStage ? 'complete' : ''}`}
+                />
+              )}
+            </div>
+          ))}
+        </div>
+      </nav>
+      <main className="workspace-main">
+        <div className="workspace-titlebar">
+          <div className="stage-title-icon">
+            <StageIcon size={22} strokeWidth={1.65} />
+          </div>
+          <div className="workspace-title">
+            <div>
+              <h1>
+                {stageName}
+                {activeStage === 2 ? ' workspace' : ''}
+              </h1>
+              <span className="version-tag">{versions[activeStage]}</span>
+            </div>
+            <p>{descriptions[activeStage]}</p>
+          </div>
+          <div className="save-state">
+            <CloudCheck size={15} />
+            <span>{saveLabel}</span>
+          </div>
+        </div>
+        {((activeStage === 0 && boardStale) || staleStages.includes(activeStage)) && (
+          <div className="plan-sync-notice">
+            <span role="status">
+              <span className="status-dot" />
+              {activeStage === 0
+                ? 'Plan changed. Sync and review affected tasks before approving downstream work.'
+                : activeStage === 2
+                  ? 'Review the existing design against the updated plan before approving it again.'
+                  : activeStage === 3
+                    ? 'Implementation progress is from the previous plan. Run the simulation again to verify the update.'
+                    : activeStage === 4
+                      ? 'These results are from the previous plan. Run checks again for the updated plan.'
+                      : 'Previous releases remain in history. Verify this revision before recording a new release.'}
+            </span>
+            {activeStage === 0 && <button onClick={() => navigateStage(1)}>Open Tasks <ArrowRight size={13} /></button>}
+          </div>
+        )}
+        <div className="workspace-body" key={`${project}-${activeStage}`}>
+          {activeStage === 0 && (
+            <PlanningWorkspace
+              project={project}
+              plan={plan}
+              template={template}
+              onChange={updatePlan}
+              onTasks={() => {
+                setStage(1)
+                if (!hasBoard || boardStale) setGenerating(true)
+              }}
+              taskCount={boardTasks.length}
+              screens={screens}
+              notify={notify}
+            />
+          )}
+          {activeStage === 1 && (
+            <TaskWorkspace
+              project={project}
+              tasks={boardTasks}
+              onChange={setBoardTasks}
+              onGenerate={() => setGenerating(true)}
+              onSourceReviewed={reviewSource}
+              generating={generating}
+              generated={hasBoard}
+              stale={boardStale}
+              onPlan={() => setStage(0)}
+              name={preferences.name}
+              notify={notify}
+              requirementCount={plan.requirements.length}
+            />
+          )}
+          {activeStage === 2 && (
+            <DesignWorkspace
+              project={project}
+              template={template}
+              screens={screens}
+              current={current}
+              onSelect={setCurrent}
+              settings={settings}
+              onAdd={() => setDialog('screen')}
+              onStyles={() => setDialog('styles')}
+              onRequest={handleRequest}
+            />
+          )}
+          {activeStage === 3 && (
+            <DevelopmentWorkspace
+              project={project}
+              template={template}
+              tasks={tasks}
+              setTasks={setTasks}
+              running={building}
+              run={runImplementation}
+              branch={branch}
+              notify={notify}
+            />
+          )}
+          {activeStage === 4 && (
+            <TestingWorkspace
+              project={project}
+              template={template}
+              screens={screens}
+              settings={settings}
+              results={results}
+              running={testing}
+              run={() => runVerification()}
+              fix={() => runVerification(true)}
+              notify={notify}
+            />
+          )}
+          {activeStage === 5 && (
+            <DeployWorkspace
+              project={project}
+              template={template}
+              screens={screens}
+              settings={settings}
+              branch={branch}
+              environment={environment}
+              setEnvironment={setEnvironment}
+              releases={releases}
+              publishing={publishing}
+              published={releaseCurrent}
+              checks={checks}
+              setChecks={setChecks}
+              notify={notify}
+            />
+          )}
+        </div>
+        <div className={`approval-bar ${busy ? 'working' : ''}`}>
+          <span className="approval-icon">
+            {busy ? (
+              <LoaderCircle size={22} className="spin" />
+            ) : (
+              <Check size={23} strokeWidth={2} />
+            )}
+          </span>
+          <div className="approval-copy">
+            <h2>{footerTitle}</h2>
+            <p>{footerDescription}</p>
+          </div>
+          <button
+            className="primary-btn approval-button"
+            disabled={busy || (activeStage === 5 && priorStage < 0 && !checks.every(Boolean))}
+            onClick={advance}
+          >
+            {activeStage === 5 && priorStage < 0 && !releaseCurrent && <Rocket size={14} />}
+            {priorStage < 0 ? actionLabel : `Review ${stages[priorStage]} first`}
+            {busy ? (
+              <LoaderCircle size={14} className="spin" />
+            ) : (
+              <ArrowRight size={15} />
+            )}
+          </button>
+        </div>
+      </main>
+      {dialog === 'share' && (
+        <ShareDialog
+          data={{ project, screens, current, settings, template }}
+          name={preferences.name}
+          notify={notify}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === 'preferences' && (
+        <PreferencesDialog
+          preferences={preferences}
+          onSave={(p) => {
+            setPreferences(p)
+            notify('Workspace preferences saved')
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === 'styles' && (
+        <StylesDialog
+          settings={settings}
+          template={template}
+          onSave={(s) => {
+            setSettings(s)
+            notify('Project styles applied to every screen')
+          }}
+          onClose={() => setDialog(null)}
+        />
+      )}
+      {dialog === 'screen' && (
+        <AddScreenDialog
+          existing={screens}
+          template={template}
+          onClose={() => setDialog(null)}
+          onAdd={addScreen}
+        />
+      )}
+      {dialog === 'branch' && (
+        <NameDialog
+          type="branch"
+          existing={branches}
+          onClose={() => setDialog(null)}
+          onSave={(n) => {
+            setBranches((b) => [...b, n])
+            switchBranch(n)
+          }}
+        />
+      )}
+      {dialog === 'notes' && (
+        <Modal
+          title="Review notes"
+          subtitle="Feedback saved from your planning and design conversations."
+          onClose={() => setDialog(null)}
+        >
+          <div className="modal-body">
+            {notes.length ? (
+              <div className="review-notes">
+                {notes.map((n) => (
+                  <div key={n.id}>
+                    <MessageSquareText size={15} />
+                    <div>
+                      <small>{n.time}</small>
+                      <p>{n.text}</p>
+                    </div>
+                    <IconButton
+                      icon={X}
+                      label="Delete note"
+                      size={12}
+                      onClick={() =>
+                        setNotes((a) => a.filter((note) => note.id !== n.id))
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-state">
+                <MessageSquareText size={29} />
+                <h3>No review notes yet</h3>
+                <p>
+                  Send feedback to a workspace agent to keep it here for your
+                  next review.
+                </p>
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
+      {dialog === 'publish' && (
+        <Modal
+          title={`Publish to ${environment.toLowerCase()}?`}
+          subtitle="Create a release of your current workspace."
+          onClose={() => setDialog(null)}
+        >
+          <div className="modal-body">
+            <div className="release-summary">
+              <span className="soft-icon">
+                <Rocket size={24} />
+              </span>
+              <div>
+                <h3>{project}</h3>
+                <p>
+                  {branch} <span className="middot">·</span> {screens.length}{' '}
+                  application screens
+                </p>
+              </div>
+            </div>
+            <div className="release-notice">
+              <ShieldCheck size={17} />
+              <span>
+                All preflight checks are complete. This frontend prototype
+                creates a local release, not a hosted deployment.
+              </span>
+            </div>
+            <div className="modal-actions">
+              <button className="secondary-btn" onClick={() => setDialog(null)}>
+                Cancel
+              </button>
+              <button
+                className="primary-btn"
+                onClick={() => {
+                  setDialog(null)
+                  setPublishing(true)
+                }}
+              >
+                <Rocket size={14} />
+                Publish release
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
+      {dialog === 'preview' && (
+        <Modal
+          wide
+          title={`${project} release preview`}
+          subtitle={releases[0] ? `${releases[0].version} / ${environment}` : environment}
+          onClose={() => setDialog(null)}
+        >
+          <div className="expanded-canvas">
+            <div className="preview-browser">
+              {releaseScreen ? (
+                <ScreenPreview
+                  screen={releaseScreen}
+                  template={template}
+                  settings={settings}
+                  project={project}
+                  navigate={setPreviewKind}
+                />
+              ) : (
+                <div className="empty-state">
+                  <PanelsTopLeft size={29} />
+                  <h3>No screens to preview</h3>
+                  <p>Add a screen in Design to preview it here.</p>
+                </div>
+              )}
+            </div>
+          </div>
+        </Modal>
+      )}
+      {toast && (
+        <div className="toast" role="status">
+          <CircleCheck size={16} />
+          <span>{toast}</span>
+          <button
+            aria-label="Dismiss notification"
+            onClick={() => setToast('')}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
