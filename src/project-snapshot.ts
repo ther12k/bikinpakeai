@@ -381,14 +381,15 @@ export function applyProjectSnapshot(
     )
     storage.setItem(`${PREFIX}active-project`, JSON.stringify(name))
   } catch (error) {
-    for (const [full, value] of backup) {
-      try {
-        if (value === null) storage.removeItem(full)
-        else storage.setItem(full, value)
-      } catch {
-        /* Best-effort rollback; surface the original failure. */
+    // Remove newly added keys first to free quota, then restore values.
+    for (const [full, value] of backup)
+      if (value === null) {
+        try { storage.removeItem(full) } catch { /* best effort */ }
       }
-    }
+    for (const [full, value] of backup)
+      if (value !== null) {
+        try { storage.setItem(full, value) } catch { /* best effort */ }
+      }
     throw new SnapshotError(
       `Import failed while writing to browser storage (${error instanceof Error ? error.message : 'unknown error'}); existing project data was restored.`,
     )

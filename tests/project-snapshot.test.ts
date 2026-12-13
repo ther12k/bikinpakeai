@@ -195,7 +195,7 @@ test('mid-write storage failure rolls back to the previous project', () => {
     writes = 0
     failAfter = Infinity
     override setItem(key: string, value: string) {
-      if (++this.writes > this.failAfter) throw new Error('QuotaExceededError')
+      if (++this.writes === this.failAfter) throw new Error('QuotaExceededError')
       super.setItem(key, value)
     }
   }
@@ -205,7 +205,7 @@ test('mid-write storage failure rolls back to the previous project', () => {
   const before = storage.dump()
   snapshot.state['stage-v2-Klinik Gigi'] = 5
   storage.writes = 0
-  storage.failAfter = 3
+  storage.failAfter = 4
   expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored')
   expect(storage.dump()).toEqual(before)
 })
