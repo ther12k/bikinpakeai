@@ -152,6 +152,12 @@
   justify-content: center;
   background: #fff;
   border-bottom: 1px solid var(--line);
+  /* Keep the 1-6 stepper visible when a short viewport makes the page
+     scroll (e.g. clicking a bottom approval button). Topbar (z 30)
+     still layers above it for dropdowns. */
+  position: sticky;
+  top: 0;
+  z-index: 25;
 }
 .stepper,
 .step-group {
