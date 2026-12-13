@@ -139,13 +139,21 @@ export function buildHandoff(input: HandoffInput): HandoffV1 {
     tasks,
     implementation,
     design: {
-      settings: { ...input.settings },
+      // Explicit field order: hash must not depend on JSON.parse key order.
+      settings: {
+        accent: input.settings.accent,
+        typography: input.settings.typography,
+        headline: input.settings.headline,
+      },
       screens: input.screens.map((s) => ({ id: s.id, name: s.name, kind: s.kind })),
     },
   }
-  // ctxId is a content hash: identical project state exports the same id,
-  // so a result file can be matched to the exact handoff it answers.
-  const ctxId = `ctx-${fnv1a(JSON.stringify(body))}`
+  // ctxId is a content hash of the spec: identical project state exports
+  // the same id, so a result file can be matched to the exact handoff it
+  // answers. Agent preference is excluded — switching Pi/Claude Code does
+  // not change the spec.
+  const { agent: _agent, ...spec } = body
+  const ctxId = `ctx-${fnv1a(JSON.stringify(spec))}`
   return {
     kind: HANDOFF_KIND,
     schemaVersion: HANDOFF_SCHEMA_VERSION,
@@ -304,6 +312,12 @@ export function validateResult(value: unknown): Validation<ResultV1> {
     root.artifacts.forEach((a, i) => {
       if (!isRecord(a) || !isNonEmptyString(a.name))
         errors.push(`artifacts[${i}].name must be a non-empty string`)
+      else {
+        if (a.path !== undefined && typeof a.path !== 'string')
+          errors.push(`artifacts[${i}].path must be a string`)
+        if (a.description !== undefined && typeof a.description !== 'string')
+          errors.push(`artifacts[${i}].description must be a string`)
+      }
     })
 
   if (!Array.isArray(root.notes) || root.notes.some((n) => typeof n !== 'string'))
@@ -314,7 +328,14 @@ export function validateResult(value: unknown): Validation<ResultV1> {
     : { ok: true, value: root as unknown as ResultV1 }
 }
 
+export const MAX_RESULT_BYTES = 2 * 1024 * 1024
+
 export function parseResultJson(text: string): Validation<ResultV1> {
+  if (new TextEncoder().encode(text).length > MAX_RESULT_BYTES)
+    return {
+      ok: false,
+      errors: [`result file exceeds ${MAX_RESULT_BYTES} bytes; trim verification output`],
+    }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)

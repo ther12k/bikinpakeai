@@ -158,7 +158,8 @@ export function DevelopmentWorkspace({
     link.href = URL.createObjectURL(blob)
     link.download = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
     link.click()
-    URL.revokeObjectURL(link.href)
+    // Deferred revoke: Safari/Firefox may cancel the download otherwise.
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
     notify(`Exported ${link.download} (${handoff.ctxId})`)
   }
   return (

@@ -22,7 +22,7 @@ Working examples live in [`examples/`](../examples/).
 {
   "kind": "bikinpakeai-handoff",   // exact
   "schemaVersion": 1,              // exact
-  "ctxId": "ctx-781a12a1",         // content hash of the spec below
+  "ctxId": "ctx-09511932",         // content hash of the spec below
   "exportedAt": "2026-12-14T00:00:00.000Z",
   "project": { "id": "klinik-gigi", "name": "Klinik Gigi", "template": "clinic" },
   "agent": { "preferred": "Pi", "supported": ["Pi", "Claude Code", "Codex", "OpenCode"] },
@@ -62,7 +62,7 @@ The agent writes this in the repository root when done (or when blocked).
 {
   "kind": "bikinpakeai-result",    // exact
   "schemaVersion": 1,              // exact
-  "ctxId": "ctx-781a12a1",         // must match the handoff
+  "ctxId": "ctx-09511932",         // must match the handoff
   "project": { "name": "Klinik Gigi" },
   "agent": { "name": "Pi" },
   "status": "completed",           // completed | partial | failed

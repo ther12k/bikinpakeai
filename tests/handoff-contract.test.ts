@@ -45,6 +45,7 @@ test('handoff generation is deterministic and ctxId tracks content', () => {
   const b = buildHandoff({ ...input, exportedAt: new Date('2027-01-01T00:00:00.000Z') })
   expect(a.ctxId).toMatch(/^ctx-[0-9a-f]{8}$/)
   expect(b.ctxId).toBe(a.ctxId) // export time does not change identity
+  expect(buildHandoff({ ...input, agent: 'Codex' }).ctxId).toBe(a.ctxId)
   const changed = buildHandoff({
     ...input,
     boardTasks: [{ ...input.boardTasks[0], title: 'Different' }],
@@ -88,7 +89,7 @@ test('shipped example fixtures validate and round-trip', () => {
 const validResult = () => ({
   kind: 'bikinpakeai-result',
   schemaVersion: 1,
-  ctxId: 'ctx-781a12a1',
+  ctxId: 'ctx-09511932',
   project: { name: 'Klinik Gigi' },
   agent: { name: 'Pi' },
   status: 'completed',
@@ -105,6 +106,7 @@ test('result validator accepts a valid result and null commit', () => {
   expect(validateResult(validResult()).ok).toBe(true)
   expect(validateResult({ ...validResult(), commit: null }).ok).toBe(true)
   expect(parseResultJson(JSON.stringify(validResult())).ok).toBe(true)
+  expect(parseResultJson(' '.repeat(2 * 1024 * 1024 + 1)).ok).toBe(false)
 })
 
 test('result validator rejects malformed input with field errors', () => {
@@ -127,6 +129,7 @@ test('result validator rejects malformed input with field errors', () => {
       'verification[0].status',
     ],
     [{ ...validResult(), notes: [42] }, 'notes'],
+    [{ ...validResult(), artifacts: [{ name: 'x', path: 42 }] }, 'artifacts[0].path'],
     [null, 'root'],
   ]
   for (const [value, fragment] of cases) {

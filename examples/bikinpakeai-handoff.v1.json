@@ -1,7 +1,7 @@
 {
   "kind": "bikinpakeai-handoff",
   "schemaVersion": 1,
-  "ctxId": "ctx-781a12a1",
+  "ctxId": "ctx-09511932",
   "exportedAt": "2026-12-14T00:00:00.000Z",
   "project": {
     "id": "klinik-gigi",
@@ -84,11 +84,11 @@
     ]
   },
   "instructions": [
-    "You are implementing \"Klinik Gigi\" from a bikinpakeai handoff (ctx-781a12a1).",
+    "You are implementing \"Klinik Gigi\" from a bikinpakeai handoff (ctx-09511932).",
     "Read bikinpakeai-handoff.v1.json for the machine-readable task list; task ids are stable — report results against them.",
     "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
     "Run the project verification (typecheck, tests, build) and record every command with its real result.",
-    "Write bikinpakeai-result.v1.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 1, and ctxId \"ctx-781a12a1\".",
+    "Write bikinpakeai-result.v1.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 1, and ctxId \"ctx-09511932\".",
     "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
     "Never claim a task or check passed without having run it; report partial/failed honestly."
   ],

@@ -1,4 +1,4 @@
-# Handoff: Klinik Gigi (ctx-781a12a1)
+# Handoff: Klinik Gigi (ctx-09511932)
 
 Exported 2026-12-14T00:00:00.000Z from bikinpakeai. Preferred agent: Pi (supported: Pi, Claude Code, Codex, OpenCode).
 
@@ -30,11 +30,11 @@ Acceptance criteria:
 - Screen `booking`: Book Appointment (booking)
 
 ## Instructions
-1. You are implementing "Klinik Gigi" from a bikinpakeai handoff (ctx-781a12a1).
+1. You are implementing "Klinik Gigi" from a bikinpakeai handoff (ctx-09511932).
 2. Read bikinpakeai-handoff.v1.json for the machine-readable task list; task ids are stable — report results against them.
 3. Implement the tasks in order, keeping changes scoped to the approved plan and design screens.
 4. Run the project verification (typecheck, tests, build) and record every command with its real result.
-5. Write bikinpakeai-result.v1.json in the repository root with kind "bikinpakeai-result", schemaVersion 1, and ctxId "ctx-781a12a1".
+5. Write bikinpakeai-result.v1.json in the repository root with kind "bikinpakeai-result", schemaVersion 1, and ctxId "ctx-09511932".
 6. In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.
 7. Never claim a task or check passed without having run it; report partial/failed honestly.
 
