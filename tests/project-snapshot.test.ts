@@ -209,3 +209,20 @@ test('mid-write storage failure rolls back to the previous project', () => {
   expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored')
   expect(storage.dump()).toEqual(before)
 })
+
+test('global keys survive suffix collision and are never pruned on import', () => {
+  const snapshot = parseProjectSnapshot(JSON.stringify({
+    app: 'bikinpakeai', schemaVersion: 1,
+    exportedAt: '2026-12-14T00:00:00.000Z',
+    project: { name: 'vars', template: 'blank' },
+    state: { 'environment-vars': [{ key: 'A', value: '1' }] },
+  }))
+  expect(snapshot.project.name).toBe('vars')
+
+  const storage = new MemoryStorage()
+  seedProject(storage)
+  const other = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
+  delete other.state['coding-agent']
+  applyProjectSnapshot(storage, other)
+  expect(JSON.parse(storage.getItem('studio-v1:coding-agent')!)).toBe('Claude Code')
+})

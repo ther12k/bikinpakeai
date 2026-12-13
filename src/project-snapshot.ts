@@ -311,9 +311,13 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
   for (const [key, value] of Object.entries(data.state)) {
     if (!isProjectKey(key, name))
       fail(`Snapshot contains an unexpected state key "${key}" for project "${name}".`)
-    const base = key.endsWith(`-${name}`)
-      ? key.slice(0, key.length - name.length - 1)
-      : key
+    // Global keys win over suffix stripping: a project named "vars" must
+    // not turn the global "environment-vars" into base "environment".
+    const base = (GLOBAL_KEYS as readonly string[]).includes(key)
+      ? key
+      : key.endsWith(`-${name}`)
+        ? key.slice(0, key.length - name.length - 1)
+        : key
     checkEntry(base, key, value)
   }
   return {
@@ -349,7 +353,10 @@ export function applyProjectSnapshot(
     const key = full.slice(PREFIX.length)
     if (isProjectKey(key, name)) {
       remember(full)
-      if (!(key in snapshot.state)) stale.push(full)
+      // Workspace-global keys are never pruned by an import; only this
+      // project's own stale entries are replaced wholesale.
+      const isGlobal = (GLOBAL_KEYS as readonly string[]).includes(key)
+      if (!isGlobal && !Object.prototype.hasOwnProperty.call(snapshot.state, key)) stale.push(full)
     }
   }
   for (const key of Object.keys(snapshot.state)) remember(`${PREFIX}${key}`)

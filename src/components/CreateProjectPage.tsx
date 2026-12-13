@@ -167,7 +167,9 @@ export function CreateProjectPage({
               event.target.value = ''
               if (!file) return
               try {
-                const snapshot = parseProjectSnapshot(await file.text())
+                if (file.size > 5 * 1024 * 1024)
+        throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
+      const snapshot = parseProjectSnapshot(await file.text())
                 if (
                   snapshotOverwritesProject(localStorage, snapshot) &&
                   !window.confirm(

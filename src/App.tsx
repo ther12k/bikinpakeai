@@ -400,13 +400,15 @@ function Workspace({
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.bikinpakeai.json`
+    link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'}.bikinpakeai.json`
     link.click()
-    URL.revokeObjectURL(url)
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
     notify(`Exported ${project} as JSON (schema v${snapshot.schemaVersion})`)
   }
   const importProject = async (file: File) => {
     try {
+      if (file.size > 5 * 1024 * 1024)
+        throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
       const snapshot = parseProjectSnapshot(await file.text())
       if (
         snapshotOverwritesProject(localStorage, snapshot) &&
