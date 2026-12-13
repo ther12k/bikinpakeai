@@ -4,11 +4,15 @@ import {
   assertStoredSchemaVersion,
   collectProjectSnapshot,
   composeProjectSnapshot,
+  exportableSessionState,
+  MAX_SNAPSHOT_BYTES,
+  serializeProjectSnapshot,
   migrateStoredProject,
   parseProjectSnapshot,
   SnapshotError,
   type StorageLike,
 } from '../src/project-snapshot'
+import { getStoredSessionState, registerStoredValue } from '../src/model'
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>()
@@ -408,4 +412,59 @@ test('unsupported version is rejected before export materializes anything', () =
   ).toThrow('unsupported schema version 99')
   // Nothing was written or materialized.
   expect(storage.dump()).toEqual(before)
+})
+
+test('child-component session changes export despite quota-full storage', () => {
+  const storage = new MemoryStorage()
+  seedProject(storage)
+  storage.setItem('studio-v1:schema-version-Klinik Gigi', '1')
+  storage.setItem('studio-v1:tech-stack', JSON.stringify(['Old stack']))
+  storage.setItem('studio-v1:environment-vars',
+    JSON.stringify([{ key: 'APP_NAME', value: 'Old' }]))
+  // WorkflowStages edits these in its own useStored; setItem fails (quota),
+  // so only the shared session store holds the new values.
+  registerStoredValue('tech-stack', ['New stack', 'Bun'])
+  registerStoredValue('environment-vars', [{ key: 'APP_NAME', value: 'New' }])
+  registerStoredValue('preferences', { name: 'Private' })
+
+  const snapshot = composeProjectSnapshot(
+    storage, 'Klinik Gigi', 'clinic',
+    exportableSessionState(getStoredSessionState(), 'Klinik Gigi'),
+  )
+  expect(snapshot.state['tech-stack']).toEqual(['New stack', 'Bun'])
+  expect(snapshot.state['environment-vars']).toEqual([{ key: 'APP_NAME', value: 'New' }])
+  expect(snapshot.state['preferences']).toBeUndefined()
+
+  // And the exported file re-imports with the latest values.
+  const restored = new MemoryStorage()
+  applyProjectSnapshot(restored, parseProjectSnapshot(serializeProjectSnapshot(snapshot)))
+  expect(JSON.parse(restored.getItem('studio-v1:tech-stack')!)).toEqual(['New stack', 'Bun'])
+})
+
+test('export serialization enforces the 5 MiB byte limit incl. UTF-8', () => {
+  const makeSnapshot = (noteText: string) =>
+    parseProjectSnapshot(snapshotText('X', {
+      ...completeState('X'),
+      'notes-X': [{ id: 'n', text: noteText, time: '1' }],
+    }))
+  const byteLength = (text: string) => new TextEncoder().encode(text).length
+
+  // Find the padding that lands the indented JSON exactly on the limit.
+  const probe = serializeProjectSnapshot(makeSnapshot(''))
+  const room = MAX_SNAPSHOT_BYTES - byteLength(probe)
+  const exact = serializeProjectSnapshot(makeSnapshot('x'.repeat(room)))
+  expect(byteLength(exact)).toBe(MAX_SNAPSHOT_BYTES)
+  // One more byte cannot be exported (and could not be re-imported).
+  expect(() => serializeProjectSnapshot(makeSnapshot('x'.repeat(room + 1))))
+    .toThrow('larger than 5 MB')
+  // UTF-8: 'é' is 2 bytes. room-1 ASCII + one é = exactly the limit;
+  // room ASCII + one é exceeds it by one byte despite equal char count
+  // growth of one.
+  const utf8Exact = serializeProjectSnapshot(
+    makeSnapshot('x'.repeat(room - 2) + 'é'),
+  )
+  expect(byteLength(utf8Exact)).toBe(MAX_SNAPSHOT_BYTES)
+  expect(() =>
+    serializeProjectSnapshot(makeSnapshot('x'.repeat(room - 1) + 'é')),
+  ).toThrow('larger than 5 MB')
 })

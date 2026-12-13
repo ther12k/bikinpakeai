@@ -8,7 +8,7 @@ import type { ProjectTemplate } from './model'
 export const SCHEMA_VERSION = 1
 export const SNAPSHOT_APP = 'bikinpakeai'
 const PREFIX = 'studio-v1:'
-const MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
+export const MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
 export type ProjectSnapshot = {
   app: typeof SNAPSHOT_APP
@@ -238,6 +238,34 @@ export function composeProjectSnapshot(
     project: { name: project, template },
     state,
   }
+}
+
+/**
+ * Filter the shared useStored session store down to entries exportable
+ * for this project (its own keys + workspace globals). This is how
+ * child-component state (tech-stack, environment-vars, coding-agent,
+ * chat, diagrams, appointments...) reaches the export even when its
+ * storage write failed and only the in-memory value is current.
+ */
+export function exportableSessionState(
+  session: Record<string, unknown>,
+  project: string,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(session).filter(([key]) => isProjectKey(key, project)),
+  )
+}
+
+/**
+ * Serialize a snapshot to the exact file text, validated by the same
+ * parser import uses — including the 5 MiB byte limit on the final
+ * indented UTF-8 JSON. Export must never report success for a file
+ * that cannot be re-imported; this throws SnapshotError instead.
+ */
+export function serializeProjectSnapshot(snapshot: ProjectSnapshot): string {
+  const text = JSON.stringify(snapshot, null, 2)
+  parseProjectSnapshot(text)
+  return text
 }
 
 // --- validation -----------------------------------------------------------

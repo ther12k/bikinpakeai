@@ -29,6 +29,7 @@ import {
 import {
   createInitialDesignSettings,
   createInitialScreens,
+  getStoredSessionState,
   makeId,
   nowTime,
   stages,
@@ -53,7 +54,9 @@ import { completedStages, deployReadiness } from './stage-readiness'
 import {
   applyProjectSnapshot,
   composeProjectSnapshot,
+  exportableSessionState,
   migrateStoredProject,
+  serializeProjectSnapshot,
   parseProjectSnapshot,
   snapshotOverwritesProject,
   SnapshotError,
@@ -402,8 +405,13 @@ function Workspace({
     // data. composeProjectSnapshot checks the stored schema version
     // first and writes nothing to storage.
     let snapshot
+    let text
     try {
       snapshot = composeProjectSnapshot(localStorage, project, template, {
+        // Child-component state first (tech-stack, environment-vars,
+        // coding-agent, chat...): latest session values win over stale
+        // persisted ones when their storage writes failed.
+        ...exportableSessionState(getStoredSessionState(), project),
         [`stage-v2-${project}`]: activeStage,
         [`approved-v2-${project}`]: approved,
         [`product-plan-${project}`]: plan,
@@ -425,6 +433,9 @@ function Workspace({
         [`preflight-${project}`]: checks,
         [`published-${project}`]: published,
       })
+      // Validate the exact file bytes with the import parser (incl. the
+      // 5 MiB limit) before downloading or claiming success.
+      text = serializeProjectSnapshot(snapshot)
     } catch (error) {
       notify(
         error instanceof SnapshotError
@@ -433,7 +444,7 @@ function Workspace({
       )
       return
     }
-    const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+    const blob = new Blob([text], {
       type: 'application/json',
     })
     const url = URL.createObjectURL(blob)
