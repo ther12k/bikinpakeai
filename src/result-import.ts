@@ -95,6 +95,24 @@ export function applyResultImport(input: {
   }
 }
 
+/** A result only counts for the exact spec ctx it answered. Any spec
+ * change after import (branch switch, stack/design/plan edit, snapshot
+ * reload onto a different spec) expires it: it must not pass Build or
+ * Testing, and simulation must not clear that block (Dot PR#5 P1). */
+export const isResultExpired = (
+  imported: ImportedResult | null,
+  currentCtxId: string,
+) => Boolean(imported) && imported!.ctxId !== currentCtxId
+
+export const realTestsPassed = (
+  imported: ImportedResult | null,
+  currentCtxId: string,
+) =>
+  Boolean(imported) &&
+  !isResultExpired(imported, currentCtxId) &&
+  (imported!.verification?.length ?? 0) > 0 &&
+  imported!.verification.every((v) => v.status === 'passed')
+
 /** Honest-labeling rule: mock surfaces are "Simulated" until a real
  * result is attached; with one, they show the real run instead. */
 export const runBadge = (imported: ImportedResult | null) =>

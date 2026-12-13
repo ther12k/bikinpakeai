@@ -52,7 +52,8 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
-import type { AppliedResult, ImportedResult } from './result-import'
+import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
+import { buildHandoff } from './handoff-contract'
 import {
   applyProjectSnapshot,
   composeProjectSnapshot,
@@ -83,6 +84,7 @@ import {
   DevelopmentWorkspace,
   TestingWorkspace,
   initialReleases,
+  blankTaskNames,
   taskNames,
 } from './components/WorkflowStages'
 import {
@@ -352,6 +354,16 @@ function Workspace({
     null,
   )
   const [handoffCtx, setHandoffCtx] = useStored(`handoff-ctx-${project}`, '')
+  // Lifted from DevelopmentWorkspace so the Workspace can compute the
+  // current spec ctx and expire an imported result after any spec
+  // change (branch/stack/design/plan), not just at import time.
+  const [agent, setAgent] = useStored('coding-agent', 'Claude Code')
+  const [stack, setStack] = useStored('tech-stack', [
+    'React + Vite',
+    'Local services',
+    'Browser storage',
+    'Tailwind CSS',
+  ])
   const [results, setResults] = useStored<(boolean | null)[]>(
     `tests-${project}`,
     isSample ? [true, true, true, true, false, null, null, null] : Array<boolean | null>(8).fill(null),
@@ -386,12 +398,27 @@ function Workspace({
   const previousSave = useRef(saveSignature)
   const activeStage = Math.max(0, Math.min(stages.length - 1, stage))
   const StageIcon = stageIcons[activeStage]
-  const buildDone = !staleStages.includes(3) && tasks.every(Boolean)
+  const currentCtxId = buildHandoff({
+    project,
+    template,
+    agent,
+    branch,
+    stack,
+    plan,
+    boardTasks,
+    implementationTasks: (isSample ? taskNames : blankTaskNames).map(
+      (name, i) => ({ name, done: Boolean(tasks[i]) }),
+    ),
+    screens,
+    settings,
+  }).ctxId
+  const resultExpired = isResultExpired(importedResult, currentCtxId)
+  const buildDone =
+    !staleStages.includes(3) && !resultExpired && tasks.every(Boolean)
   const testsDone =
     !staleStages.includes(4) &&
     (importedResult
-      ? (importedResult.verification?.length ?? 0) > 0 &&
-        importedResult.verification.every((v) => v.status === 'passed')
+      ? realTestsPassed(importedResult, currentCtxId)
       : results.every((r) => r === true))
   const releaseCurrent = published && !staleStages.includes(5)
   const doneStages = completedStages({
@@ -715,6 +742,10 @@ function Workspace({
     }
     if (!checkPriorApproval(activeStage)) return
     if (activeStage === 3 && !buildDone) {
+      if (resultExpired) {
+        notify('Imported result is expired for the current spec — export a fresh handoff and import its result.')
+        return
+      }
       runImplementation()
       return
     }
@@ -1153,6 +1184,10 @@ function Workspace({
               settings={settings}
               importedResult={importedResult}
               handoffCtx={handoffCtx}
+              agent={agent}
+              setAgent={setAgent}
+              stack={stack}
+              setStack={setStack}
               onExportHandoff={setHandoffCtx}
               onImportResult={(applied: AppliedResult) => {
                 setImportedResult(applied.result)
@@ -1173,6 +1208,7 @@ function Workspace({
               run={() => runVerification()}
               fix={() => runVerification(true)}
               onImportNewest={() => setStage(3)}
+              resultExpired={resultExpired}
               notify={notify}
             />
           )}

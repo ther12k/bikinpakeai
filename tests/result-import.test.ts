@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
-import { applyResultImport, runBadge } from '../src/result-import'
+import { applyResultImport, isResultExpired, realTestsPassed, runBadge } from '../src/result-import'
 import { buildHandoff, isIsoDateTime, validateHandoff } from '../src/handoff-contract'
 import { parseProjectSnapshot } from '../src/project-snapshot'
 import {
@@ -150,5 +150,53 @@ describe('Dot PR#5 regressions', () => {
     const before = buildHandoff(specInput('Plan A'))
     const after = buildHandoff(specInput('Plan A', true, 'done'))
     expect(after.ctxId).toBe(before.ctxId)
+  })
+})
+
+describe('expired result after spec change (Dot PR#5 round 2)', () => {
+  const input = (patch: Record<string, unknown> = {}) => ({
+    project: 'Klinik Gigi', template: 'clinic' as const, agent: 'Pi', branch: 'main',
+    stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
+    plan: { overview: 'Plan A', criteria: ['Book online'] },
+    boardTasks: [{ id: 'task-1', number: 1, title: 'Booking', description: 'd', status: 'todo' as const, priority: 'High' as const, area: 'Frontend', assignee: 'agent', checklist: [] }],
+    implementationTasks: [{ name: 'Frontend', done: true }],
+    screens: [{ id: 'home', name: 'Home', kind: 'home' as const }],
+    settings: { accent: '#7250d5', typography: 'Editorial' as const, headline: 'Expert care.' },
+    ...patch,
+  })
+  const importedFor = (ctxId: string) => {
+    const applied = applyResultImport({ ...base, text: JSON.stringify({ ...JSON.parse(fixture), ctxId }), expectedCtxId: ctxId })
+    if (!applied.ok) throw new Error('fixture must apply')
+    return applied.value.result
+  }
+  test('matching result still passes; branch switch expires it', () => {
+    const main = buildHandoff(input())
+    const result = importedFor(main.ctxId)
+    expect(isResultExpired(result, main.ctxId)).toBe(false)
+    expect(realTestsPassed(result, main.ctxId)).toBe(true)
+    const feature = buildHandoff(input({ branch: 'feature/x' }))
+    expect(feature.ctxId).not.toBe(main.ctxId)
+    expect(isResultExpired(result, feature.ctxId)).toBe(true)
+    expect(realTestsPassed(result, feature.ctxId)).toBe(false)
+  })
+  test('stack or design change expires it', () => {
+    const main = buildHandoff(input())
+    const result = importedFor(main.ctxId)
+    const stackChanged = buildHandoff(input({ stack: ['React + Vite', 'PostgreSQL', 'Browser storage', 'Tailwind CSS'] }))
+    const designChanged = buildHandoff(input({ settings: { accent: '#3778bd', typography: 'Editorial', headline: 'Expert care.' } }))
+    expect(realTestsPassed(result, stackChanged.ctxId)).toBe(false)
+    expect(realTestsPassed(result, designChanged.ctxId)).toBe(false)
+  })
+  test('snapshot reload onto different branch: restored result is expired', () => {
+    const main = buildHandoff(input())
+    const result = importedFor(main.ctxId)
+    // Snapshot carries the result + feature branch; after reload the
+    // Workspace recomputes ctx from restored state and must expire it.
+    const restoredCtx = buildHandoff(input({ branch: 'feature/x' })).ctxId
+    const restoredResult = JSON.parse(JSON.stringify(result))
+    expect(isResultExpired(restoredResult, restoredCtx)).toBe(true)
+    expect(realTestsPassed(restoredResult, restoredCtx)).toBe(false)
+    // Reload onto the SAME spec keeps it passing.
+    expect(realTestsPassed(restoredResult, main.ctxId)).toBe(true)
   })
 })

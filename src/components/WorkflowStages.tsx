@@ -74,7 +74,7 @@ export const taskNames = [
   'Connect frontend and data services',
   'Verify the end-to-end booking flow',
 ]
-const blankTaskNames = [
+export const blankTaskNames = [
   'Set up project and dependencies',
   'Build the approved screens',
   'Add shared layout and navigation',
@@ -113,9 +113,17 @@ export function DevelopmentWorkspace({
   settings,
   importedResult,
   handoffCtx,
+  agent,
+  setAgent,
+  stack,
+  setStack,
   onExportHandoff,
   onImportResult,
 }: Common & {
+  agent: string
+  setAgent: React.Dispatch<React.SetStateAction<string>>
+  stack: string[]
+  setStack: React.Dispatch<React.SetStateAction<string[]>>
   importedResult: ImportedResult | null
   handoffCtx: string
   onExportHandoff: (ctxId: string) => void
@@ -130,7 +138,6 @@ export function DevelopmentWorkspace({
   screens: Screen[]
   settings: DesignSettings
 }) {
-  const [agent, setAgent] = useStored('coding-agent', 'Claude Code')
   const [tab, setTab] = useState('Implementation')
   const [artifact, setArtifact] = useState<string | null>(null)
   const [stackOpen, setStackOpen] = useState(false)
@@ -140,12 +147,6 @@ export function DevelopmentWorkspace({
   const taskStatuses = Object.fromEntries(
     (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
   )
-  const [stack, setStack] = useStored('tech-stack', [
-    'React + Vite',
-    'Local services',
-    'Browser storage',
-    'Tailwind CSS',
-  ])
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
   const artifactContent = template === 'clinic' ? clinicArtifactContent : {
@@ -310,6 +311,13 @@ export function DevelopmentWorkspace({
             <p className="handoff-note">
               No real run attached yet — activity, changes, and artifacts
               below are simulated.
+            </p>
+          )}
+          {importedResult && importedResult.ctxId !== currentCtxId() && (
+            <p className="handoff-note import-error" role="alert">
+              Imported result {importedResult.ctxId} is expired for the
+              current spec ({currentCtxId()}) — it cannot pass Development
+              or Testing. Export a fresh handoff and import its result.
             </p>
           )}
           {handoffCtx && handoffCtx !== currentCtxId() && (
@@ -705,7 +713,9 @@ export function TestingWorkspace({
   run,
   fix,
   onImportNewest,
+  resultExpired = false,
 }: Common & {
+  resultExpired?: boolean
   screens?: Screen[]
   settings: DesignSettings
   results: (boolean | null)[]
@@ -993,7 +1003,14 @@ export function TestingWorkspace({
               {running ? 'Working...' : 'Apply suggested fix'}
             </button>
           )}
-          {failed > 0 && importedResult && (
+          {importedResult && resultExpired && (
+            <p className="handoff-note import-error" role="alert">
+              This result answered a different spec ({importedResult.ctxId})
+              and is expired — it cannot pass Testing. Export a fresh
+              handoff in Development and import the newest result.
+            </p>
+          )}
+          {importedResult && (failed > 0 || resultExpired) && (
             <button className="secondary-btn" onClick={onImportNewest}>
               <Upload size={13} />
               Fix in your agent, then import the newest result in Development
