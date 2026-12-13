@@ -202,6 +202,11 @@ export function DevelopmentWorkspace({
       screens, settings,
     }).ctxId
   const importResult = async (file: File) => {
+    if (file.size > 2 * 1024 * 1024) {
+      setImportError('Result file is larger than 2 MB — trim verification output and re-import.')
+      notify('Result import rejected — nothing changed')
+      return
+    }
     const applied = applyResultImport({
       text: await file.text(),
       // Bind to the CURRENT spec hash only. The stored exported ctx may
@@ -502,8 +507,8 @@ export function DevelopmentWorkspace({
               </div>
               {importedResult ? (
                 importedResult.artifacts.length ? (
-                  importedResult.artifacts.map((a) => (
-                    <div className="artifact-detail-row" key={a.name}>
+                  importedResult.artifacts.map((a, i) => (
+                    <div className="artifact-detail-row" key={`${a.name}-${a.path ?? i}`}>
                       <FileText size={17} />
                       <span>
                         {a.name}
@@ -554,8 +559,8 @@ export function DevelopmentWorkspace({
                     {importedResult.agent.name}: {importedResult.summary}
                   </span>
                 </div>
-                {importedResult.notes.map((n) => (
-                  <div key={n}>
+                {importedResult.notes.map((n, i) => (
+                  <div key={`${i}-${n}`}>
                     <i />
                     <span>{n}</span>
                   </div>
@@ -586,8 +591,8 @@ export function DevelopmentWorkspace({
           </div>
           <div className="artifact-list">
             {importedResult
-              ? importedResult.artifacts.map((a) => (
-                  <div key={a.name} className="artifact-static-row">
+              ? importedResult.artifacts.map((a, i) => (
+                  <div key={`${a.name}-${i}`} className="artifact-static-row">
                     <FileText size={14} />
                     <span>{a.path ?? a.name}</span>
                   </div>
@@ -993,10 +998,12 @@ export function TestingWorkspace({
           )}
         </div>
         <div className="panel-bottom-action flex-actions">
-          <button className="secondary-btn" disabled={running} onClick={run}>
-            <RefreshCw size={13} className={running ? 'spin' : ''} />
-            {importedResult ? 'Re-run simulated checks' : 'Run simulated checks'}
-          </button>
+          {!importedResult && (
+            <button className="secondary-btn" disabled={running} onClick={run}>
+              <RefreshCw size={13} className={running ? 'spin' : ''} />
+              Run simulated checks
+            </button>
+          )}
           {failed > 0 && !importedResult && (
             <button className="secondary-btn" disabled={running} onClick={fix}>
               <Sparkles size={13} />
