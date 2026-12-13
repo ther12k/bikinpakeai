@@ -13,6 +13,7 @@ import {
   CircleAlert,
   CircleCheck,
   ClipboardCheck,
+  Copy,
   Code2,
   ExternalLink,
   FileCode2,
@@ -52,6 +53,7 @@ import {
   HANDOFF_MARKDOWN_FILENAME,
 } from '../handoff-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
+import { copyTextToClipboard } from '../clipboard'
 import {
   applyResultImport,
   implTaskId,
@@ -156,7 +158,7 @@ export function DevelopmentWorkspace({
     'README.md': `# ${project}\n\nAn interactive local prototype. Open Design to preview the project screens.`,
     'api-spec.yaml': 'No external API is configured for this prototype.',
   }
-  const exportHandoff = (format: 'markdown' | 'json') => {
+  const validatedHandoff = () => {
     const handoff = buildHandoff({
       project,
       template,
@@ -177,8 +179,24 @@ export function DevelopmentWorkspace({
     const validation = validateHandoff(handoff)
     if (!validation.ok) {
       notify(`Cannot export handoff: ${validation.errors.join('; ')}`)
-      return
+      return null
     }
+    return handoff
+  }
+  const copyAgentPrompt = async () => {
+    const handoff = validatedHandoff()
+    if (!handoff) return
+    const copied = await copyTextToClipboard(renderHandoffMarkdown(handoff))
+    if (copied) {
+      onExportHandoff(handoff.ctxId)
+      notify(`Copied agent prompt (${handoff.ctxId}) — paste it into ${agent}`)
+    } else {
+      notify('Clipboard unavailable — download handoff.md instead')
+    }
+  }
+  const exportHandoff = (format: 'markdown' | 'json') => {
+    const handoff = validatedHandoff()
+    if (!handoff) return
     const isJson = format === 'json'
     const blob = new Blob(
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
@@ -271,6 +289,13 @@ export function DevelopmentWorkspace({
             Export the approved plan, tasks, and design for {agent}. The agent
             replies with <code>bikinpakeai-result.v1.json</code>.
           </p>
+          <button
+            className="secondary-btn full-width"
+            onClick={() => void copyAgentPrompt()}
+          >
+            <Copy size={13} />
+            Copy agent prompt
+          </button>
           <button
             className="secondary-btn full-width"
             onClick={() => exportHandoff('markdown')}
