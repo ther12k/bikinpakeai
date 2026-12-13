@@ -345,21 +345,127 @@ export function parseResultJson(text: string): Validation<ResultV1> {
   return validateResult(parsed)
 }
 
+const isStringArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((item) => typeof item === 'string')
+
+const SCREEN_KINDS = [
+  'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail', 'treatment',
+]
+
+// A handoff that validates must be renderable (renderHandoffMarkdown) and
+// answerable: task ids across tasks + implementation form ONE namespace in
+// the result file, so empty/duplicate ids there are ambiguous (Dot P2).
 export function validateHandoff(value: unknown): Validation<HandoffV1> {
   const errors: string[] = []
   const root = checkEnvelope(value, HANDOFF_KIND, errors)
   if (!root) return { ok: false, errors }
-  if (!isRecord(root.project) || !isNonEmptyString(root.project.name))
-    errors.push('project.name must be a non-empty string')
-  for (const field of ['tasks', 'implementation', 'instructions'] as const)
-    if (!Array.isArray(root[field])) errors.push(`${field} must be an array`)
-  if (Array.isArray(root.tasks))
-    root.tasks.forEach((t, i) => {
-      if (!isRecord(t) || !isNonEmptyString(t.id) || !isNonEmptyString(t.title))
-        errors.push(`tasks[${i}] must have non-empty id and title`)
+  if (!isNonEmptyString(root.exportedAt) || Number.isNaN(Date.parse(root.exportedAt)))
+    errors.push('exportedAt must be an ISO date string')
+
+  if (!isRecord(root.project)) errors.push('project must be an object')
+  else {
+    if (!isNonEmptyString(root.project.id))
+      errors.push('project.id must be a non-empty string')
+    if (!isNonEmptyString(root.project.name))
+      errors.push('project.name must be a non-empty string')
+    if (!['blank', 'clinic'].includes(root.project.template as string))
+      errors.push('project.template must be blank or clinic')
+  }
+
+  if (!isRecord(root.agent)) errors.push('agent must be an object')
+  else {
+    if (!isNonEmptyString(root.agent.preferred))
+      errors.push('agent.preferred must be a non-empty string')
+    if (!isStringArray(root.agent.supported) ||
+        root.agent.supported.some((a) => !isNonEmptyString(a)))
+      errors.push('agent.supported must be an array of non-empty strings')
+  }
+
+  if (!isRecord(root.repository)) errors.push('repository must be an object')
+  else {
+    if (!isNonEmptyString(root.repository.suggestedSlug))
+      errors.push('repository.suggestedSlug must be a non-empty string')
+    if (!isNonEmptyString(root.repository.branch))
+      errors.push('repository.branch must be a non-empty string')
+    if (!isRecord(root.repository.stack) ||
+        Object.values(root.repository.stack).some((v) => typeof v !== 'string'))
+      errors.push('repository.stack must be an object of strings')
+  }
+
+  if (!isRecord(root.plan)) errors.push('plan must be an object')
+  else {
+    if (typeof root.plan.overview !== 'string')
+      errors.push('plan.overview must be a string')
+    if (!isStringArray(root.plan.acceptanceCriteria))
+      errors.push('plan.acceptanceCriteria must be an array of strings')
+  }
+
+  const taskIds = new Map<string, string>()
+  for (const field of ['tasks', 'implementation'] as const) {
+    if (!Array.isArray(root[field])) {
+      errors.push(`${field} must be an array`)
+      continue
+    }
+    root[field].forEach((t, i) => {
+      const at = `${field}[${i}]`
+      if (!isRecord(t)) {
+        errors.push(`${at} must be an object`)
+        return
+      }
+      if (!isNonEmptyString(t.id)) errors.push(`${at}.id must be a non-empty string`)
+      else if (taskIds.has(t.id))
+        errors.push(
+          `${at}.id "${t.id}" duplicates ${taskIds.get(t.id)}; task ids must be unique across tasks and implementation`,
+        )
+      else taskIds.set(t.id, at)
+      if (!isNonEmptyString(t.title))
+        errors.push(`${at}.title must be a non-empty string`)
+      if (typeof t.description !== 'string')
+        errors.push(`${at}.description must be a string`)
+      if (!isNonEmptyString(t.status))
+        errors.push(`${at}.status must be a non-empty string`)
+      if (!isStringArray(t.acceptance))
+        errors.push(`${at}.acceptance must be an array of strings`)
+      for (const opt of ['priority', 'area', 'assignee', 'source'] as const)
+        if (t[opt] !== undefined && typeof t[opt] !== 'string')
+          errors.push(`${at}.${opt} must be a string`)
     })
-  if (!isRecord(root.result) || root.result.filename !== RESULT_FILENAME)
-    errors.push(`result.filename must be "${RESULT_FILENAME}"`)
+  }
+
+  if (!isRecord(root.design)) errors.push('design must be an object')
+  else {
+    if (!isRecord(root.design.settings))
+      errors.push('design.settings must be an object')
+    else {
+      if (!isNonEmptyString(root.design.settings.accent))
+        errors.push('design.settings.accent must be a non-empty string')
+      if (!['Editorial', 'Modern'].includes(root.design.settings.typography as string))
+        errors.push('design.settings.typography must be Editorial or Modern')
+      if (typeof root.design.settings.headline !== 'string')
+        errors.push('design.settings.headline must be a string')
+    }
+    if (!Array.isArray(root.design.screens))
+      errors.push('design.screens must be an array')
+    else
+      root.design.screens.forEach((s, i) => {
+        if (!isRecord(s) || !isNonEmptyString(s.id) || !isNonEmptyString(s.name))
+          errors.push(`design.screens[${i}] must have non-empty id and name`)
+        else if (!SCREEN_KINDS.includes(s.kind as string))
+          errors.push(`design.screens[${i}].kind must be a known screen kind`)
+      })
+  }
+
+  if (!isStringArray(root.instructions) ||
+      root.instructions.some((line) => !isNonEmptyString(line)))
+    errors.push('instructions must be an array of non-empty strings')
+
+  if (!isRecord(root.result)) errors.push('result must be an object')
+  else {
+    if (root.result.filename !== RESULT_FILENAME)
+      errors.push(`result.filename must be "${RESULT_FILENAME}"`)
+    if (!isNonEmptyString(root.result.contract))
+      errors.push('result.contract must be a non-empty string')
+  }
   return errors.length
     ? { ok: false, errors }
     : { ok: true, value: root as unknown as HandoffV1 }

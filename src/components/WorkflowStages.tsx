@@ -47,6 +47,7 @@ import { BrowserChrome, IconButton, Modal, SelectField } from './UI'
 import {
   buildHandoff,
   renderHandoffMarkdown,
+  validateHandoff,
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
 } from '../handoff-contract'
@@ -149,6 +150,13 @@ export function DevelopmentWorkspace({
       screens,
       settings,
     })
+    // Gate both downloads on the contract: e.g. a board task id colliding
+    // with a generated impl-* id would make the result file ambiguous.
+    const validation = validateHandoff(handoff)
+    if (!validation.ok) {
+      notify(`Cannot export handoff: ${validation.errors.join('; ')}`)
+      return
+    }
     const isJson = format === 'json'
     const blob = new Blob(
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
