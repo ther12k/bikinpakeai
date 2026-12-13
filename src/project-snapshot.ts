@@ -1,0 +1,367 @@
+// Project snapshot export/import + stored-state schema versioning (M1 Task 2).
+// The full stored-state shape is documented in docs/SCHEMA.md. Validation is
+// deliberately strict: an import file is untrusted input, so nothing is
+// written to storage until the whole envelope validates.
+
+import type { ProjectTemplate } from './model'
+
+export const SCHEMA_VERSION = 1
+export const SNAPSHOT_APP = 'bikinpakeai'
+const PREFIX = 'studio-v1:'
+const MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
+
+export type ProjectSnapshot = {
+  app: typeof SNAPSHOT_APP
+  schemaVersion: typeof SCHEMA_VERSION
+  exportedAt: string
+  project: { name: string; template: ProjectTemplate }
+  /** Storage entries keyed by their unprefixed `useStored` key. */
+  state: Record<string, unknown>
+}
+
+export interface StorageLike {
+  readonly length: number
+  key(index: number): string | null
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+export class SnapshotError extends Error {}
+
+// Per-project keys are `<base>-<project name>`; chat keys embed the mode:
+// `chat-<mode>-<project name>`. Bases are whitelisted so an import can never
+// write arbitrary localStorage keys.
+export const PROJECT_KEY_BASES = [
+  'schema-version',
+  'stage-v2',
+  'approved-v2',
+  'product-plan',
+  'task-board',
+  'task-plan-version',
+  'plan-stage-review',
+  'screens',
+  'screen',
+  'design',
+  'branches',
+  'branch',
+  'branch-snapshots',
+  'notes',
+  'tasks',
+  'tests',
+  'test-fix',
+  'environment',
+  'releases',
+  'preflight',
+  'published',
+  'planning-view',
+  'task-view',
+  'diagram-actors',
+  'diagram-app',
+  'diagram-infra',
+  'appointments',
+  'environment-vars',
+] as const
+
+// Workspace-global keys that still describe the project being exported
+// (agent choice, stack, clinic sample data). User preferences are excluded.
+export const GLOBAL_KEYS = [
+  'coding-agent',
+  'tech-stack',
+  'environment-vars',
+  'treatment-notes',
+] as const
+
+function isProjectKey(key: string, project: string): boolean {
+  if ((GLOBAL_KEYS as readonly string[]).includes(key)) return true
+  if (!key.endsWith(`-${project}`)) return false
+  const base = key.slice(0, key.length - project.length - 1)
+  if ((PROJECT_KEY_BASES as readonly string[]).includes(base)) return true
+  return /^chat-[a-z]+$/.test(base)
+}
+
+export const schemaVersionKey = (project: string) =>
+  `${PREFIX}schema-version-${project}`
+
+/**
+ * Migration-on-load: state written before M1 Task 2 has no schema version
+ * (v0). The v0 -> v1 migration is a pure stamp — the shape did not change —
+ * so existing projects keep every byte. Returns the version found.
+ */
+export function migrateStoredProject(
+  storage: StorageLike,
+  project: string,
+): { from: number; to: number } {
+  const raw = storage.getItem(schemaVersionKey(project))
+  if (raw === null) {
+    storage.setItem(schemaVersionKey(project), JSON.stringify(SCHEMA_VERSION))
+    return { from: 0, to: SCHEMA_VERSION }
+  }
+  let version: unknown
+  try {
+    version = JSON.parse(raw)
+  } catch {
+    version = NaN
+  }
+  if (version === SCHEMA_VERSION) return { from: 1, to: 1 }
+  throw new SnapshotError(
+    `Project "${project}" uses unsupported schema version ${String(version)}; this build understands version ${SCHEMA_VERSION}.`,
+  )
+}
+
+export function collectProjectSnapshot(
+  storage: StorageLike,
+  project: string,
+  template: ProjectTemplate,
+  now: Date = new Date(),
+): ProjectSnapshot {
+  migrateStoredProject(storage, project)
+  const state: Record<string, unknown> = {}
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const key = full.slice(PREFIX.length)
+    if (!isProjectKey(key, project)) continue
+    const raw = storage.getItem(full)
+    if (raw === null) continue
+    try {
+      state[key] = JSON.parse(raw)
+    } catch {
+      // A corrupt entry cannot round-trip; skip it rather than exporting junk.
+    }
+  }
+  state[`schema-version-${project}`] = SCHEMA_VERSION
+  return {
+    app: SNAPSHOT_APP,
+    schemaVersion: SCHEMA_VERSION,
+    exportedAt: now.toISOString(),
+    project: { name: project, template },
+    state,
+  }
+}
+
+// --- validation -----------------------------------------------------------
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+const isStringArray = (v: unknown): v is string[] =>
+  Array.isArray(v) && v.every((x) => typeof x === 'string')
+const isBooleanArray = (v: unknown): v is boolean[] =>
+  Array.isArray(v) && v.every((x) => typeof x === 'boolean')
+const isStageArray = (v: unknown): v is number[] =>
+  Array.isArray(v) &&
+  v.every((x) => Number.isInteger(x) && (x as number) >= 0 && (x as number) <= 5)
+
+function fail(message: string): never {
+  throw new SnapshotError(message)
+}
+
+function checkPlan(value: unknown): void {
+  if (!isRecord(value)) fail('state.product-plan must be an object.')
+  if (typeof value.overview !== 'string') fail('product-plan.overview must be a string.')
+  if (!Array.isArray(value.requirements)) fail('product-plan.requirements must be an array.')
+  for (const r of value.requirements) {
+    if (!isRecord(r) || typeof r.id !== 'string' || typeof r.text !== 'string' ||
+      !['High', 'Medium', 'Low'].includes(r.priority as string) ||
+      typeof r.branch !== 'string' || typeof r.note !== 'string')
+      fail('product-plan.requirements entries need id, text, priority, branch and note.')
+  }
+  if (!Array.isArray(value.flows)) fail('product-plan.flows must be an array.')
+  for (const f of value.flows) {
+    if (!isRecord(f) || typeof f.id !== 'string' || typeof f.name !== 'string' ||
+      typeof f.steps !== 'string' || typeof f.branch !== 'string')
+      fail('product-plan.flows entries need id, name, steps and branch.')
+  }
+  if (!isBooleanArray(value.scope)) fail('product-plan.scope must be an array of booleans.')
+  if (value.criteria !== undefined && !isStringArray(value.criteria))
+    fail('product-plan.criteria must be an array of strings.')
+}
+
+function checkBoardTasks(value: unknown): void {
+  if (!Array.isArray(value)) fail('state.task-board must be an array.')
+  for (const t of value) {
+    if (!isRecord(t) || typeof t.id !== 'string' || typeof t.number !== 'number' ||
+      typeof t.title !== 'string' || typeof t.description !== 'string' ||
+      !['backlog', 'todo', 'progress', 'done'].includes(t.status as string) ||
+      !['High', 'Medium', 'Low'].includes(t.priority as string) ||
+      typeof t.area !== 'string' || typeof t.assignee !== 'string' ||
+      !Array.isArray(t.checklist))
+      fail('task-board entries need id, number, title, description, status, priority, area, assignee and checklist.')
+    for (const c of t.checklist as unknown[]) {
+      if (!isRecord(c) || typeof c.id !== 'string' || typeof c.text !== 'string' ||
+        typeof c.done !== 'boolean')
+        fail('task-board checklist entries need id, text and done.')
+    }
+  }
+}
+
+const SCREEN_KINDS = [
+  'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail',
+  'treatment', 'custom',
+]
+
+function checkEntry(base: string, key: string, value: unknown): void {
+  switch (base) {
+    case 'schema-version':
+      if (value !== SCHEMA_VERSION) fail(`${key} must be ${SCHEMA_VERSION}.`)
+      break
+    case 'stage-v2':
+      if (!Number.isInteger(value) || (value as number) < 0 || (value as number) > 5)
+        fail(`${key} must be a stage index between 0 and 5.`)
+      break
+    case 'approved-v2':
+    case 'plan-stage-review':
+      if (!isStageArray(value)) fail(`${key} must be an array of stage indexes.`)
+      break
+    case 'product-plan':
+      checkPlan(value)
+      break
+    case 'task-board':
+      checkBoardTasks(value)
+      break
+    case 'screens':
+      if (!Array.isArray(value) || !value.every((s) =>
+        isRecord(s) && typeof s.id === 'string' && typeof s.name === 'string' &&
+        SCREEN_KINDS.includes(s.kind as string)))
+        fail(`${key} must be an array of screens with id, name and a known kind.`)
+      break
+    case 'design':
+      if (!isRecord(value) || typeof value.accent !== 'string' ||
+        !['Editorial', 'Modern'].includes(value.typography as string) ||
+        typeof value.headline !== 'string')
+        fail(`${key} must have accent, typography and headline.`)
+      break
+    case 'branches':
+      if (!isStringArray(value) || value.length === 0)
+        fail(`${key} must be a non-empty array of branch names.`)
+      break
+    case 'branch-snapshots':
+      if (!isRecord(value)) fail(`${key} must be an object.`)
+      break
+    case 'notes':
+    case 'appointments':
+    case 'releases':
+    case 'diagram-actors':
+    case 'diagram-app':
+    case 'diagram-infra':
+      if (!Array.isArray(value)) fail(`${key} must be an array.`)
+      break
+    case 'tasks':
+    case 'preflight':
+      if (!isBooleanArray(value)) fail(`${key} must be an array of booleans.`)
+      break
+    case 'tests':
+      if (!Array.isArray(value) || !value.every((r) => r === null || typeof r === 'boolean'))
+        fail(`${key} must be an array of booleans or nulls.`)
+      break
+    case 'test-fix':
+    case 'published':
+      if (typeof value !== 'boolean') fail(`${key} must be a boolean.`)
+      break
+    case 'screen':
+    case 'branch':
+    case 'environment':
+    case 'task-plan-version':
+    case 'coding-agent':
+      if (typeof value !== 'string') fail(`${key} must be a string.`)
+      break
+    case 'planning-view':
+      if (!['map', 'document', 'detailed'].includes(value as string))
+        fail(`${key} must be a planning view name.`)
+      break
+    case 'task-view':
+      if (!['board', 'list'].includes(value as string))
+        fail(`${key} must be "board" or "list".`)
+      break
+    case 'tech-stack':
+    case 'environment-vars':
+    case 'treatment-notes':
+      if (!Array.isArray(value)) fail(`${key} must be an array.`)
+      break
+    default:
+      if (base.startsWith('chat-') && !Array.isArray(value))
+        fail(`${key} must be an array of messages.`)
+  }
+}
+
+export function parseProjectSnapshot(text: string): ProjectSnapshot {
+  if (new TextEncoder().encode(text).length > MAX_SNAPSHOT_BYTES)
+    fail('Snapshot file is larger than 5 MB and cannot be imported.')
+  let data: unknown
+  try {
+    data = JSON.parse(text)
+  } catch {
+    fail('Snapshot file is not valid JSON.')
+  }
+  if (!isRecord(data)) fail('Snapshot must be a JSON object.')
+  if (data.app !== SNAPSHOT_APP)
+    fail('This file is not a bikinpakeai project snapshot.')
+  if (data.schemaVersion !== SCHEMA_VERSION)
+    fail(
+      `Unsupported snapshot schema version ${String(data.schemaVersion)}; this build imports version ${SCHEMA_VERSION}.`,
+    )
+  if (!isRecord(data.project) || typeof data.project.name !== 'string' ||
+    !data.project.name.trim() || data.project.name.trim().length > 50)
+    fail('Snapshot project.name must be a non-empty string of 50 characters or fewer.')
+  if (!['blank', 'clinic'].includes(data.project.template as string))
+    fail('Snapshot project.template must be "blank" or "clinic".')
+  if (typeof data.exportedAt !== 'string') fail('Snapshot exportedAt must be a string.')
+  if (!isRecord(data.state)) fail('Snapshot state must be an object.')
+  const name = (data.project.name as string).trim()
+  for (const [key, value] of Object.entries(data.state)) {
+    if (!isProjectKey(key, name))
+      fail(`Snapshot contains an unexpected state key "${key}" for project "${name}".`)
+    const base = key.endsWith(`-${name}`)
+      ? key.slice(0, key.length - name.length - 1)
+      : key
+    checkEntry(base, key, value)
+  }
+  return {
+    app: SNAPSHOT_APP,
+    schemaVersion: SCHEMA_VERSION,
+    exportedAt: data.exportedAt,
+    project: { name, template: data.project.template as ProjectTemplate },
+    state: data.state,
+  }
+}
+
+/**
+ * Write a validated snapshot into storage and register the project.
+ * Existing entries for the same project are replaced wholesale so stale
+ * keys from a previous incarnation cannot leak into the import.
+ */
+export function applyProjectSnapshot(
+  storage: StorageLike,
+  snapshot: ProjectSnapshot,
+): void {
+  const { name, template } = snapshot.project
+  const stale: string[] = []
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const key = full.slice(PREFIX.length)
+    if (isProjectKey(key, name) && !(key in snapshot.state)) stale.push(full)
+  }
+  for (const full of stale) storage.removeItem(full)
+  for (const [key, value] of Object.entries(snapshot.state))
+    storage.setItem(`${PREFIX}${key}`, JSON.stringify(value))
+  storage.setItem(schemaVersionKey(name), JSON.stringify(SCHEMA_VERSION))
+
+  const readJson = <T>(key: string, fallback: T): T => {
+    try {
+      const raw = storage.getItem(`${PREFIX}${key}`)
+      return raw ? (JSON.parse(raw) as T) : fallback
+    } catch {
+      return fallback
+    }
+  }
+  const projects = readJson<string[]>('projects', [])
+  if (!projects.includes(name))
+    storage.setItem(`${PREFIX}projects`, JSON.stringify([...projects, name]))
+  const templates = readJson<Record<string, ProjectTemplate>>('project-templates', {})
+  storage.setItem(
+    `${PREFIX}project-templates`,
+    JSON.stringify({ ...templates, [name]: template }),
+  )
+  storage.setItem(`${PREFIX}active-project`, JSON.stringify(name))
+}

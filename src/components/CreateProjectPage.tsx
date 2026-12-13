@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowLeft, ArrowRight, Check, FolderPlus } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, FolderPlus, Upload } from 'lucide-react'
 import type { ProjectTemplate } from '../model'
 import { BrandMark, Tooth } from './UI'
+import {
+  applyProjectSnapshot,
+  parseProjectSnapshot,
+  SnapshotError,
+} from '../project-snapshot'
 
 const sampleName = 'Klinik Gigi'
 const startingPoints = [
@@ -31,6 +36,8 @@ export function CreateProjectPage({
   const [name, setName] = useState('')
   const [template, setTemplate] = useState<ProjectTemplate>('blank')
   const [touched, setTouched] = useState(false)
+  const [importError, setImportError] = useState('')
+  const importInput = useRef<HTMLInputElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
   const trimmedName = name.trim()
@@ -139,6 +146,44 @@ export function CreateProjectPage({
             <button type="submit" className="primary-btn">Create project <ArrowRight size={15} /></button>
           </div>
         </form>
+        <div className="project-create-import">
+          <span>Already have a project snapshot?</span>
+          <button
+            type="button"
+            className="secondary-btn"
+            onClick={() => importInput.current?.click()}
+          >
+            <Upload size={14} /> Import project JSON
+          </button>
+          <input
+            ref={importInput}
+            type="file"
+            accept="application/json,.json"
+            aria-label="Import project JSON file"
+            hidden
+            onChange={async (event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (!file) return
+              try {
+                applyProjectSnapshot(
+                  localStorage,
+                  parseProjectSnapshot(await file.text()),
+                )
+                window.location.reload()
+              } catch (error) {
+                setImportError(
+                  error instanceof SnapshotError
+                    ? `Import failed: ${error.message}`
+                    : 'Import failed: could not read that file.',
+                )
+              }
+            }}
+          />
+        </div>
+        {importError && (
+          <p className="project-create-error" role="alert">{importError}</p>
+        )}
         <p className="project-create-storage">Projects are saved in this browser.</p>
       </main>
     </div>

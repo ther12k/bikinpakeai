@@ -7,6 +7,9 @@ import {
   CircleCheck,
   CloudCheck,
   Code2,
+  Download,
+  TriangleAlert,
+  Upload,
   FlaskConical,
   Folder,
   GitBranch,
@@ -47,6 +50,13 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import {
+  applyProjectSnapshot,
+  collectProjectSnapshot,
+  migrateStoredProject,
+  parseProjectSnapshot,
+  SnapshotError,
+} from './project-snapshot'
 import { ScreenPreview } from './components/ClinicPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
 import { DesignWorkspace } from './components/DesignWorkspace'
@@ -327,7 +337,12 @@ function Workspace({
     releaseCurrent,
     staleStages,
   })
-  const deploy = deployReadiness({ buildDone, testsDone, checks })
+  const deploy = deployReadiness({
+    designApproved: approved.includes(2) && !staleStages.includes(2),
+    buildDone,
+    testsDone,
+    checks,
+  })
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -345,6 +360,64 @@ function Workspace({
     },
     [],
   )
+  useEffect(() => {
+    // v0 (pre-M1T2) stored state is stamped schemaVersion 1 on first load.
+    try {
+      migrateStoredProject(localStorage, project)
+    } catch (error) {
+      if (error instanceof SnapshotError) notify(error.message)
+    }
+  }, [project, notify])
+  const importInput = useRef<HTMLInputElement>(null)
+  const exportProject = () => {
+    // Materialize current in-memory state first: defaults that were never
+    // edited may not exist in storage yet, and the snapshot must be complete.
+    setStage(activeStage)
+    setApproved(approved)
+    setPlan(plan)
+    setBoardTasks(boardTasks)
+    setGeneratedFingerprint(generatedFingerprint)
+    setStaleStages(staleStages)
+    setScreens(screens)
+    setCurrent(current)
+    setSettings(settings)
+    setBranches(branches)
+    setBranch(branch)
+    setSnapshots(snapshots)
+    setNotes(notes)
+    setTasks(tasks)
+    setResults(results)
+    setFixed(fixed)
+    setEnvironment(environment)
+    setReleases(releases)
+    setChecks(checks)
+    setPublished(published)
+    const snapshot = collectProjectSnapshot(localStorage, project, template)
+    const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.bikinpakeai.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    notify(`Exported ${project} as JSON (schema v${snapshot.schemaVersion})`)
+  }
+  const importProject = async (file: File) => {
+    try {
+      const snapshot = parseProjectSnapshot(await file.text())
+      applyProjectSnapshot(localStorage, snapshot)
+      // Reload so every stored-state hook re-reads the imported project.
+      window.location.reload()
+    } catch (error) {
+      notify(
+        error instanceof SnapshotError
+          ? `Import failed: ${error.message}`
+          : 'Import failed: could not read that file.',
+      )
+    }
+  }
   useEffect(() => {
     document.title = `${stageName} workspace · ${project} | bikinpakeai`
   }, [project, stageName])
@@ -622,7 +695,7 @@ function Workspace({
       ? `Your ${environment.toLowerCase()} release record is available.`
       : deploy.upstreamDone
         ? 'Review your configuration and publish the current version.'
-        : 'Finish Development and Testing first — preflight reflects their real state.',
+        : 'Finish the earlier stages first — preflight reflects their real state.',
   ][activeStage]
   const actionLabel = [
     hasBoard && !boardStale ? 'Review task board' : 'Generate tasks & continue',
@@ -719,9 +792,40 @@ function Workspace({
                 >
                   Create project
                 </MenuItem>
+                <div className="menu-divider" />
+                <MenuItem
+                  icon={Download}
+                  onClick={() => {
+                    close()
+                    exportProject()
+                  }}
+                >
+                  Export project JSON
+                </MenuItem>
+                <MenuItem
+                  icon={Upload}
+                  onClick={() => {
+                    close()
+                    importInput.current?.click()
+                  }}
+                >
+                  Import project JSON
+                </MenuItem>
               </>
             )}
           </Dropdown>
+          <input
+            ref={importInput}
+            type="file"
+            accept="application/json,.json"
+            aria-label="Import project JSON file"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file) void importProject(file)
+            }}
+          />
           <Dropdown
             label="Switch branch"
             className="branch-select"
@@ -975,10 +1079,12 @@ function Workspace({
             />
           )}
         </div>
-        <div className={`approval-bar ${busy ? 'working' : ''}`}>
+        <div className={`approval-bar ${busy ? 'working' : ''} ${activeStage === 5 && !releaseCurrent && !deploy.ready ? 'not-ready' : ''}`}>
           <span className="approval-icon">
             {busy ? (
               <LoaderCircle size={22} className="spin" />
+            ) : activeStage === 5 && !releaseCurrent && !deploy.ready ? (
+              <TriangleAlert size={21} strokeWidth={2} />
             ) : (
               <Check size={23} strokeWidth={2} />
             )}
