@@ -15,6 +15,45 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 
+export function AvatarImage({ name }: { name: string }) {
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    const initials = name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]!.toUpperCase())
+      .join('')
+    return (
+      <span className="avatar-fallback" role="img" aria-label={name}>
+        {initials || '?'}
+      </span>
+    )
+  }
+  return (
+    <img src="/images/avatar.jpg" alt={name} onError={() => setFailed(true)} />
+  )
+}
+
+export function SafeImage({
+  src,
+  alt,
+  className,
+}: {
+  src: string
+  alt: string
+  className?: string
+}) {
+  const [failed, setFailed] = useState(false)
+  if (failed) {
+    // Decorative placeholder: alt text must never leak into the layout.
+    return <div className={`${className ?? ''} image-placeholder`} aria-hidden="true" />
+  }
+  return (
+    <img src={src} alt={alt} className={className} onError={() => setFailed(true)} />
+  )
+}
+
 export function BrandMark({ size = 31 }: { size?: number }) {
   return (
     <svg

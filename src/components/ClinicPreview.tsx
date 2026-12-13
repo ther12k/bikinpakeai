@@ -23,7 +23,7 @@ import {
   makeId,
   useStored,
 } from '../model'
-import { Dropdown, MenuItem, Modal, Tooth } from './UI'
+import { Dropdown, MenuItem, Modal, SafeImage, Tooth } from './UI'
 
 const services = [
   {
@@ -188,7 +188,7 @@ export function ClinicPreview({
       {screen.kind === 'home' && (
         <>
           <section className="clinic-hero">
-            <img
+            <SafeImage
               className="clinic-hero-photo"
               src="/images/clinic-studio.jpg"
               alt="A sunlit dental studio with a comfortable blue treatment chair"
@@ -394,7 +394,7 @@ export function ClinicPreview({
             </div>
           ) : (
             <div className="about-clinic">
-              <img
+              <SafeImage
                 src="/images/clinic-studio.jpg"
                 alt="Inside our dental studio"
               />
@@ -868,7 +868,7 @@ export function MiniPreview({
               <i />
               <b />
             </div>
-            <img src="/images/clinic-studio.jpg" alt="" />
+            <SafeImage src="/images/clinic-studio.jpg" alt="" />
           </div>
           <div className="mini-features">
             {[0, 1, 2, 3].map((n) => (
