@@ -1,0 +1,123 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 1,
+  "ctxId": "ctx-63e562bf",
+  "project": {
+    "name": "bikinpakeai"
+  },
+  "agent": {
+    "name": "Claude Code"
+  },
+  "status": "completed",
+  "summary": "Dogfood M1 Task 5: Copy agent prompt button in Development copies handoff.md content to clipboard with success/failure toast; clipboard helper unit-tested.",
+  "tasks": [
+    {
+      "id": "1bzrj8st",
+      "status": "done",
+      "notes": "MVP scope from plan overview implemented: copy agent prompt."
+    },
+    {
+      "id": "nzueqkzy",
+      "status": "done",
+      "notes": "Task breakdown reviewed; scoped to the single copy-prompt feature."
+    },
+    {
+      "id": "impl-01",
+      "status": "done",
+      "notes": "Existing repo/deps; bun install frozen lockfile."
+    },
+    {
+      "id": "impl-02",
+      "status": "done",
+      "notes": "Development screen: Copy agent prompt button added above Download handoff.md."
+    },
+    {
+      "id": "impl-03",
+      "status": "skipped",
+      "notes": "Existing shared layout reused; no nav change needed."
+    },
+    {
+      "id": "impl-04",
+      "status": "done",
+      "notes": "Button uses existing full-width secondary style; verified at 1440x900 screenshot."
+    },
+    {
+      "id": "impl-05",
+      "status": "skipped",
+      "notes": "No service layer change; clipboard is a local helper."
+    },
+    {
+      "id": "impl-06",
+      "status": "done",
+      "notes": "Clipboard success/failure both surfaced via toast; failure falls back to download."
+    },
+    {
+      "id": "impl-07",
+      "status": "done",
+      "notes": "Unavailable/denied clipboard handled without throwing (unit test)."
+    },
+    {
+      "id": "impl-08",
+      "status": "skipped",
+      "notes": "No storage change."
+    },
+    {
+      "id": "impl-09",
+      "status": "skipped",
+      "notes": "No frontend/service integration change."
+    },
+    {
+      "id": "impl-10",
+      "status": "done",
+      "notes": "Main flow verified in Chromium: copy button, result import, Testing evidence."
+    }
+  ],
+  "changedFiles": [
+    {
+      "path": "src/clipboard.ts",
+      "change": "added"
+    },
+    {
+      "path": "src/components/WorkflowStages.tsx",
+      "change": "modified"
+    },
+    {
+      "path": "tests/clipboard.test.ts",
+      "change": "added"
+    }
+  ],
+  "commit": {
+    "sha": "efa0006d49f38b096f6254e9df1c15c20dc4edb9",
+    "branch": "feat/m1-copy-agent-prompt"
+  },
+  "verification": [
+    {
+      "command": "bun run check",
+      "status": "passed",
+      "output": "tsc --noEmit clean"
+    },
+    {
+      "command": "bun test tests/",
+      "status": "passed",
+      "output": "53 pass, 0 fail, 344 expect() calls, 7 files"
+    },
+    {
+      "command": "bun run build",
+      "status": "passed",
+      "output": "dist/index.html 711.03 kB, gzip 277.21 kB"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "dogfood handoff",
+      "path": "~/workspace/bikinpakeai-dogfood/handoff.md"
+    },
+    {
+      "name": "dogfood screenshots",
+      "path": "~/workspace/bikinpakeai-shots/m1t5/"
+    }
+  ],
+  "notes": [
+    "Real dogfood run for M1 Task 5; handoff exported from the app itself (ctx-63e562bf)."
+  ]
+}
