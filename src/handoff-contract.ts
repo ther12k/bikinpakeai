@@ -152,7 +152,16 @@ export function buildHandoff(input: HandoffInput): HandoffV1 {
   // the same id, so a result file can be matched to the exact handoff it
   // answers. Agent preference is excluded — switching Pi/Claude Code does
   // not change the spec.
-  const { agent: _agent, ...spec } = body
+  const { agent: _agent, ...specBody } = body
+  // Volatile progress (board status, impl done) is NOT spec: importing a
+  // result flips those, and re-import must stay idempotent. Everything
+  // else — plan, task content/ids, design, stack, branch — binds the ctx,
+  // so a result for plan A cannot pass a changed plan B with the same ids.
+  const spec = {
+    ...specBody,
+    tasks: specBody.tasks.map(({ status: _s, ...t }) => t),
+    implementation: specBody.implementation.map(({ status: _s, ...t }) => t),
+  }
   const ctxId = `ctx-${fnv1a(JSON.stringify(spec))}`
   return {
     kind: HANDOFF_KIND,
@@ -345,6 +354,13 @@ export function parseResultJson(text: string): Validation<ResultV1> {
   return validateResult(parsed)
 }
 
+// Strict ISO 8601 date-time (Dot P3): Date.parse alone accepts
+// "Dec 14 2026" etc., which must not pass as an exportedAt stamp.
+export const isIsoDateTime = (v: unknown): v is string =>
+  typeof v === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(v) &&
+  !Number.isNaN(Date.parse(v))
+
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((item) => typeof item === 'string')
 
@@ -359,7 +375,7 @@ export function validateHandoff(value: unknown): Validation<HandoffV1> {
   const errors: string[] = []
   const root = checkEnvelope(value, HANDOFF_KIND, errors)
   if (!root) return { ok: false, errors }
-  if (!isNonEmptyString(root.exportedAt) || Number.isNaN(Date.parse(root.exportedAt)))
+  if (!isIsoDateTime(root.exportedAt))
     errors.push('exportedAt must be an ISO date string')
 
   if (!isRecord(root.project)) errors.push('project must be an object')

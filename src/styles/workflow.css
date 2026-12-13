@@ -1091,3 +1091,13 @@
 .repo-panel .secondary-btn + .secondary-btn {
   margin-top: 8px;
 }
+.handoff-note.import-error {
+  color: #b3261e;
+}
+.artifact-static-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 6px 0;
+}

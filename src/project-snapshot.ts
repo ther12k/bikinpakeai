@@ -4,6 +4,7 @@
 // written to storage until the whole envelope validates.
 
 import type { ProjectTemplate } from './model'
+import { isIsoDateTime, validateResult } from './handoff-contract'
 
 export const SCHEMA_VERSION = 1
 export const SNAPSHOT_APP = 'bikinpakeai'
@@ -61,6 +62,8 @@ export const PROJECT_KEY_BASES = [
   'diagram-infra',
   'appointments',
   'environment-vars',
+  'imported-result',
+  'handoff-ctx',
 ] as const
 
 // Workspace-global keys that still describe the project being exported
@@ -446,6 +449,23 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'environment-vars':
       checkRows(key, value, ['key', 'value'])
       break
+    case 'imported-result': {
+      // Absent = old snapshot, null = new project. Anything else must be
+      // a fully valid result + import stamp: a corrupt {} here used to
+      // pass import, then crash the workspace on verification.length.
+      if (value === null) break
+      const validation = validateResult(value)
+      if (!validation.ok)
+        fail(`${key} is not a valid imported result: ${validation.errors.join('; ')}`)
+      if (!isRecord(value) || !isIsoDateTime(value.importedAt))
+        fail(`${key}.importedAt must be an ISO 8601 date-time string.`)
+      break
+    }
+    case 'handoff-ctx':
+      if (value === null || value === '') break
+      if (typeof value !== 'string' || !/^ctx-[0-9a-f]{8}$/.test(value))
+        fail(`${key} must be empty or a ctx id like ctx-0123abcd.`)
+      break
     case 'treatment-notes':
       checkRows(key, value, ['id', 'title', 'note', 'date'])
       break
@@ -483,7 +503,12 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
     fail('Snapshot project.name must be a non-empty string of 50 characters or fewer.')
   if (!['blank', 'clinic'].includes(data.project.template as string))
     fail('Snapshot project.template must be "blank" or "clinic".')
-  if (typeof data.exportedAt !== 'string') fail('Snapshot exportedAt must be a string.')
+  if (
+    typeof data.exportedAt !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(data.exportedAt) ||
+    Number.isNaN(Date.parse(data.exportedAt))
+  )
+    fail('Snapshot exportedAt must be an ISO 8601 date-time string.')
   if (!isRecord(data.state)) fail('Snapshot state must be an object.')
   const name = (data.project.name as string).trim()
   for (const [key, value] of Object.entries(data.state)) {
