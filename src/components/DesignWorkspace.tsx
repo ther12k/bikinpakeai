@@ -305,7 +305,7 @@ export function DesignWorkspace({
                   </span>
                   <span className="preview-live">
                     <i />
-                    Live preview
+                    Simulated preview
                   </span>
                 </div>
                 <div className="browser-position">{browser(screen, false)}</div>

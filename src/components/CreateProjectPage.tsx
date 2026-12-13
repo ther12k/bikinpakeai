@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { ArrowLeft, ArrowRight, Check, FolderPlus, Upload } from 'lucide-react'
-import type { ProjectTemplate } from '../model'
+import { clearStoredSessionState, type ProjectTemplate } from '../model'
 import { BrandMark, Tooth } from './UI'
 import {
   applyProjectSnapshot,
@@ -180,6 +180,7 @@ export function CreateProjectPage({
                   return
                 }
                 applyProjectSnapshot(localStorage, snapshot)
+                clearStoredSessionState()
                 window.location.reload()
               } catch (error) {
                 setImportError(

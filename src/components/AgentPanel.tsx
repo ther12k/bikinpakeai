@@ -104,9 +104,8 @@ export function AgentPanel({ mode, project, screens, onRequest, template = 'clin
           <Sparkles size={18} />
         </span>
         <h2>AI {mode} Agent</h2>
-        <span className="online-label">
-          <i />
-          Online
+        <span className="small-tag amber" title="Local scripted replies; no AI service is connected">
+          Simulated
         </span>
       </div>
       <div className="conversation" ref={scroll}>

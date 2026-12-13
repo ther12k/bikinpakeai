@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -19,7 +19,6 @@ import {
   FileText,
   Folder,
   GitBranch,
-  GitPullRequest,
   FolderGit2 as Github,
   Globe2,
   Layers2,
@@ -33,6 +32,7 @@ import {
   ShieldCheck,
   Sparkles,
   SquareTerminal,
+  Upload,
 } from 'lucide-react'
 import {
   initialScreens,
@@ -52,6 +52,13 @@ import {
   HANDOFF_MARKDOWN_FILENAME,
 } from '../handoff-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
+import {
+  applyResultImport,
+  implTaskId,
+  runBadge,
+  type AppliedResult,
+  type ImportedResult,
+} from '../result-import'
 import { ScreenPreview } from './ClinicPreview'
 
 type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
@@ -104,7 +111,15 @@ export function DevelopmentWorkspace({
   plan,
   screens,
   settings,
+  importedResult,
+  handoffCtx,
+  onExportHandoff,
+  onImportResult,
 }: Common & {
+  importedResult: ImportedResult | null
+  handoffCtx: string
+  onExportHandoff: (ctxId: string) => void
+  onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
   setTasks: (tasks: boolean[]) => void
   running: boolean
@@ -119,6 +134,12 @@ export function DevelopmentWorkspace({
   const [tab, setTab] = useState('Implementation')
   const [artifact, setArtifact] = useState<string | null>(null)
   const [stackOpen, setStackOpen] = useState(false)
+  const [importError, setImportError] = useState('')
+  const resultInput = useRef<HTMLInputElement>(null)
+  const badge = runBadge(importedResult)
+  const taskStatuses = Object.fromEntries(
+    (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
+  )
   const [stack, setStack] = useStored('tech-stack', [
     'React + Vite',
     'Local services',
@@ -168,7 +189,37 @@ export function DevelopmentWorkspace({
     link.click()
     // Deferred revoke: Safari/Firefox may cancel the download otherwise.
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    onExportHandoff(handoff.ctxId)
     notify(`Exported ${link.download} (${handoff.ctxId})`)
+  }
+  const currentCtxId = () =>
+    buildHandoff({
+      project, template, agent, branch, stack, plan, boardTasks,
+      implementationTasks: implementationTasks.map((name, i) => ({
+        name, done: Boolean(tasks[i]),
+      })),
+      screens, settings,
+    }).ctxId
+  const importResult = async (file: File) => {
+    const applied = applyResultImport({
+      text: await file.text(),
+      // Match the handoff actually exported; fall back to the current
+      // spec, and allow re-importing the already-attached result.
+      expectedCtxId: handoffCtx || importedResult?.ctxId || currentCtxId(),
+      projectName: project,
+      boardTaskIds: boardTasks.map((t) => t.id),
+      implementation: tasks,
+    })
+    if (!applied.ok) {
+      setImportError(applied.errors.join(' '))
+      notify('Result import rejected — nothing changed')
+      return
+    }
+    setImportError('')
+    onImportResult(applied.value)
+    notify(
+      `Imported real result from ${applied.value.result.agent.name} (${applied.value.result.ctxId})`,
+    )
   }
   return (
     <div className="workspace-grid development-grid">
@@ -227,6 +278,44 @@ export function DevelopmentWorkspace({
             <Braces size={13} />
             Download bikinpakeai-handoff.v1.json
           </button>
+          <button
+            className="secondary-btn full-width"
+            onClick={() => resultInput.current?.click()}
+          >
+            <Upload size={13} />
+            Import bikinpakeai-result.v1.json
+          </button>
+          <input
+            ref={resultInput}
+            type="file"
+            accept="application/json,.json"
+            aria-label="Import run result JSON file"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0]
+              e.target.value = ''
+              if (file) void importResult(file)
+            }}
+          />
+          {importedResult ? (
+            <p className="handoff-note" role="status">
+              Real result attached: {importedResult.agent.name} ·{' '}
+              {importedResult.status} · {importedResult.ctxId}
+              {importedResult.commit
+                ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
+                : ' · no commit'}
+            </p>
+          ) : (
+            <p className="handoff-note">
+              No real run attached yet — activity, changes, and artifacts
+              below are simulated.
+            </p>
+          )}
+          {importError && (
+            <p className="handoff-note import-error" role="alert">
+              {importError}
+            </p>
+          )}
           <div className="section-eyebrow section-gap">TECH STACK</div>
           <dl className="stack-list">
             {stack.map((s, i) => (
@@ -254,8 +343,12 @@ export function DevelopmentWorkspace({
               onClick={() => setTab(t)}
             >
               {t}
-              {t === 'Changes' && <span>{count}</span>}
-              {t === 'Artifacts' && <span>5</span>}
+              {t === 'Changes' && (
+                <span>{importedResult ? importedResult.changedFiles.length : count}</span>
+              )}
+              {t === 'Artifacts' && (
+                <span>{importedResult ? importedResult.artifacts.length : 5}</span>
+              )}
             </button>
           ))}
         </div>
@@ -326,6 +419,11 @@ export function DevelopmentWorkspace({
                             }
                           />
                           {task}
+                          {taskStatuses[implTaskId(from + i)] && (
+                            <span className="small-tag purple">
+                              {taskStatuses[implTaskId(from + i)]}
+                            </span>
+                          )}
                         </label>
                       ))}
                     </div>
@@ -337,31 +435,73 @@ export function DevelopmentWorkspace({
             <>
               <div className="section-title-row">
                 <h3>Workspace changes</h3>
-                <GitPullRequest size={16} />
+                <span className={`small-tag ${badge.simulated ? 'amber' : 'green'}`}>
+                  {badge.label}
+                </span>
               </div>
+              {importedResult?.commit && (
+                <p className="handoff-note">
+                  Commit {importedResult.commit.sha}
+                  {importedResult.commit.branch
+                    ? ` on ${importedResult.commit.branch}`
+                    : ''}
+                </p>
+              )}
               <div className="change-list">
-                {implementationTasks
-                  .filter((_, i) => tasks[i])
-                  .map((t, i) => (
-                    <div key={t}>
-                      <span className="small-tag green">Added</span>
-                      <div>
-                        <strong>{t}</strong>
-                        <small>
-                          Change #{String(i + 1).padStart(3, '0')} · {agent}
-                        </small>
+                {importedResult
+                  ? importedResult.changedFiles.map((f) => (
+                      <div key={f.path}>
+                        <span
+                          className={`small-tag ${f.change === 'deleted' ? 'red' : 'green'}`}
+                        >
+                          {f.change}
+                        </span>
+                        <div>
+                          <strong>{f.path}</strong>
+                          <small>From {importedResult.agent.name} run</small>
+                        </div>
                       </div>
-                    </div>
-                  ))}
+                    ))
+                  : implementationTasks
+                      .filter((_, i) => tasks[i])
+                      .map((t, i) => (
+                        <div key={t}>
+                          <span className="small-tag green">Added</span>
+                          <div>
+                            <strong>{t}</strong>
+                            <small>
+                              Simulated change #{String(i + 1).padStart(3, '0')} · {agent}
+                            </small>
+                          </div>
+                        </div>
+                      ))}
               </div>
             </>
           ) : (
             <>
               <div className="section-title-row">
                 <h3>Project artifacts</h3>
-                <span>5 files & folders</span>
+                <span className={`small-tag ${badge.simulated ? 'amber' : 'green'}`}>
+                  {badge.label}
+                </span>
               </div>
-              {Object.keys(artifactContent).map((f) => (
+              {importedResult ? (
+                importedResult.artifacts.length ? (
+                  importedResult.artifacts.map((a) => (
+                    <div className="artifact-detail-row" key={a.name}>
+                      <FileText size={17} />
+                      <span>
+                        {a.name}
+                        {a.path ? ` — ${a.path}` : ''}
+                        {a.description ? ` · ${a.description}` : ''}
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="handoff-note">The imported run reported no artifacts.</p>
+                )
+              ) : (
+                Object.keys(artifactContent).map((f) => (
                 <button
                   className="artifact-detail-row"
                   key={f}
@@ -372,10 +512,11 @@ export function DevelopmentWorkspace({
                   ) : (
                     <FileText size={17} />
                   )}
-                  <span>{f}</span>
-                  <ChevronRight size={14} />
-                </button>
-              ))}
+                    <span>{f}</span>
+                    <ChevronRight size={14} />
+                  </button>
+                ))
+              )}
             </>
           )}
         </div>
@@ -384,11 +525,29 @@ export function DevelopmentWorkspace({
         <div className="panel-heading">
           <Activity size={16} />
           <h2>Agent activity</h2>
-          <span className="small-tag gray">Simulated</span>
+          <span className={`small-tag ${badge.simulated ? 'amber' : 'green'}`}>
+            {badge.label}
+          </span>
         </div>
         <div className="workflow-padding">
           <div className="activity-feed">
-            {implementationTasks
+            {importedResult && (
+              <>
+                <div>
+                  <i />
+                  <span>
+                    {importedResult.agent.name}: {importedResult.summary}
+                  </span>
+                </div>
+                {importedResult.notes.map((n) => (
+                  <div key={n}>
+                    <i />
+                    <span>{n}</span>
+                  </div>
+                ))}
+              </>
+            )}
+            {!importedResult && implementationTasks
               .map((t, i) =>
                 tasks[i] ? (
                   <div key={t}>
@@ -407,9 +566,18 @@ export function DevelopmentWorkspace({
               </div>
             )}
           </div>
-          <div className="section-eyebrow section-gap">PROJECT ARTIFACTS</div>
+          <div className="section-eyebrow section-gap">
+            PROJECT ARTIFACTS{badge.simulated ? ' · SIMULATED' : ' · REAL RUN'}
+          </div>
           <div className="artifact-list">
-            {Object.keys(artifactContent).map((f) => (
+            {importedResult
+              ? importedResult.artifacts.map((a) => (
+                  <div key={a.name} className="artifact-static-row">
+                    <FileText size={14} />
+                    <span>{a.path ?? a.name}</span>
+                  </div>
+                ))
+              : Object.keys(artifactContent).map((f) => (
               <button key={f} onClick={() => setArtifact(f)}>
                 {f.endsWith('/') ? (
                   <Folder size={14} />
@@ -525,6 +693,7 @@ export function TestingWorkspace({
   screens = [],
   settings,
   results,
+  importedResult,
   running,
   run,
   fix,
@@ -532,6 +701,7 @@ export function TestingWorkspace({
   screens?: Screen[]
   settings: DesignSettings
   results: (boolean | null)[]
+  importedResult: ImportedResult | null
   running: boolean
   run: () => void
   fix: () => void
@@ -543,7 +713,12 @@ export function TestingWorkspace({
   const [log, setLog] = useState(false)
   const [replay, setReplay] = useState(false)
   const [refresh, setRefresh] = useState(0)
-  const failed = results.filter((r) => r === false).length
+  const badge = runBadge(importedResult)
+  const realRows = importedResult?.verification ?? []
+  const selectedRow = Math.min(selected, Math.max(0, realRows.length - 1))
+  const failed = importedResult
+    ? realRows.filter((v) => v.status === 'failed').length
+    : results.filter((r) => r === false).length
   const result = results[selected]
   const isClinic = template === 'clinic'
   const checks = isClinic ? testNames : blankTestNames
@@ -562,10 +737,11 @@ export function TestingWorkspace({
         <div className="panel-heading">
           <MonitorIcon />
           <h2>App preview</h2>
-          {screen && <span className="small-tag green">
-            <i className="status-dot" />
-            Running
-          </span>}
+          {screen && (
+            <span className="small-tag amber" title="Local design render, not a running app">
+              Simulated preview
+            </span>
+          )}
           <IconButton
             icon={RefreshCw}
             label="Restart app preview"
@@ -606,14 +782,48 @@ export function TestingWorkspace({
               onClick={() => setTab(t)}
             >
               {t}
-              {t !== 'Replay' && <span>{t === 'Test cases' ? checks.length : failed}</span>}
+              {t !== 'Replay' && <span>{t === 'Test cases' ? (importedResult ? realRows.length : checks.length) : failed}</span>}
             </button>
           ))}
         </div>
         <div className="workflow-padding scroll-pane">
           {tab === 'Test cases' ? (
-            <div className="test-list">
-              {checks.map((t, i) => (
+            <>
+              <p className="handoff-note" role="status">
+                <span className={`small-tag ${badge.simulated ? 'amber' : 'green'}`}>
+                  {badge.label}
+                </span>{' '}
+                {importedResult
+                  ? `Verification from the imported ${importedResult.agent.name} run (${importedResult.ctxId}).`
+                  : 'No real run imported yet — these checks are simulated. Import a result in Development for real verification.'}
+              </p>
+              <div className="test-list">
+                {importedResult
+                  ? realRows.map((v, i) => (
+                      <button
+                        key={`${v.command}-${i}`}
+                        className={selected === i ? 'selected' : ''}
+                        onClick={() => setSelected(i)}
+                      >
+                        {v.status === 'passed' ? (
+                          <CheckCircle2 size={15} className="green-text" />
+                        ) : v.status === 'failed' ? (
+                          <CircleAlert size={15} className="red-text" />
+                        ) : (
+                          <Circle size={15} className="muted" />
+                        )}
+                        <span className="test-id">
+                          V-{String(i + 1).padStart(2, '0')}
+                        </span>
+                        <span>{v.command}</span>
+                        <span
+                          className={`small-tag ${v.status === 'passed' ? 'green' : v.status === 'failed' ? 'red' : 'gray'}`}
+                        >
+                          {v.status}
+                        </span>
+                      </button>
+                    ))
+                  : checks.map((t, i) => (
                 <button
                   key={t}
                   className={selected === i ? 'selected' : ''}
@@ -638,18 +848,21 @@ export function TestingWorkspace({
                       : results[i] === false
                         ? 'Fail'
                         : 'Queued'}
-                  </span>
-                </button>
-              ))}
-            </div>
+                      </span>
+                    </button>
+                  ))}
+              </div>
+            </>
           ) : tab === 'Issues' ? (
             failed ? (
               <div className="issue-overview">
                 <CircleAlert size={28} className="red-text" />
-                <h3>1 issue needs attention</h3>
-                <p>{isClinic
-                  ? 'A treatment date is missing when a new record is saved.'
-                  : 'The simulated required-input check failed.'}</p>
+                <h3>{failed} issue{failed === 1 ? '' : 's'} need{failed === 1 ? 's' : ''} attention</h3>
+                <p>{importedResult
+                  ? `Failed verification: ${realRows.filter((v) => v.status === 'failed').map((v) => v.command).join('; ')}`
+                  : isClinic
+                    ? 'Simulated: a treatment date is missing when a new record is saved.'
+                    : 'The simulated required-input check failed.'}</p>
                 <button
                   className="secondary-btn"
                   onClick={() => {
@@ -664,7 +877,11 @@ export function TestingWorkspace({
               <div className="issue-overview">
                 <ShieldCheck size={32} className="green-text" />
                 <h3>No open issues</h3>
-                <p>{!isClinic && results.includes(null) ? 'Run checks to see the results.' : 'All test cases are passing.'}</p>
+                <p>{importedResult
+                  ? 'All imported verification commands passed or were skipped.'
+                  : !isClinic && results.includes(null)
+                    ? 'Run the simulated checks to see results.'
+                    : 'All simulated test cases are passing.'}</p>
               </div>
             )
           ) : (
@@ -693,7 +910,17 @@ export function TestingWorkspace({
               )}
             </div>
           )}
-          {tab === 'Test cases' && (
+          {tab === 'Test cases' && importedResult && realRows[selectedRow] && (
+            <div className={`test-detail ${realRows[selectedRow].status === 'failed' ? 'error' : ''}`}>
+              <div className="section-title-row">
+                <h3>Verification detail</h3>
+                <span className="small-tag green">{badge.label}</span>
+              </div>
+              <strong>{realRows[selectedRow].command}</strong>
+              <p>{realRows[selectedRow].output || `Status: ${realRows[selectedRow].status} (no output recorded).`}</p>
+            </div>
+          )}
+          {tab === 'Test cases' && !importedResult && (
             <div className={`test-detail ${result === false ? 'error' : ''}`}>
               <div className="section-title-row">
                 <h3>
@@ -749,7 +976,7 @@ export function TestingWorkspace({
         <div className="panel-bottom-action flex-actions">
           <button className="secondary-btn" disabled={running} onClick={run}>
             <RefreshCw size={13} className={running ? 'spin' : ''} />
-            Run checks
+            {importedResult ? 'Re-run simulated checks' : 'Run simulated checks'}
           </button>
           {failed > 0 && (
             <button className="secondary-btn" disabled={running} onClick={fix}>
@@ -967,6 +1194,9 @@ export function DeployWorkspace({
           <div className="panel-heading">
             <SquareTerminal size={15} />
             <h2>Deployment log</h2>
+            <span className="small-tag amber" title="No deployment provider is connected">
+              Simulated
+            </span>
           </div>
           <div className="workflow-padding">
             {logs.map((l, i) => (
@@ -1010,6 +1240,11 @@ export function DeployWorkspace({
           <div className="panel-heading">
             <Layers2 size={15} />
             <h2>Release history</h2>
+            {isClinic && (
+              <span className="small-tag amber" title="Sample releases shipped with the Klinik Gigi template">
+                Sample data
+              </span>
+            )}
           </div>
           {!releases.length && <p className="dp-empty">No releases yet.</p>}
           <div className="release-list">

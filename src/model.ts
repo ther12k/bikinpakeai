@@ -111,6 +111,16 @@ export function getStoredSessionState(): Record<string, unknown> {
   return Object.fromEntries(sessionStore)
 }
 
+/**
+ * Drop every in-memory session value (Gemini M1T2 P2). Import/reset paths
+ * replace storage wholesale and reload; without this, a remount before the
+ * reload (or a failed reload) would re-read stale session values that no
+ * longer match storage.
+ */
+export function clearStoredSessionState(): void {
+  sessionStore.clear()
+}
+
 export function useStored<T>(key: string, initial: T) {
   const [value, setState] = useState<T>(() => {
     if (sessionStore.has(key)) return sessionStore.get(key) as T

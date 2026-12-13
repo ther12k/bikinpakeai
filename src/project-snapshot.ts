@@ -61,6 +61,8 @@ export const PROJECT_KEY_BASES = [
   'diagram-infra',
   'appointments',
   'environment-vars',
+  'imported-result',
+  'handoff-ctx',
 ] as const
 
 // Workspace-global keys that still describe the project being exported
@@ -483,7 +485,12 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
     fail('Snapshot project.name must be a non-empty string of 50 characters or fewer.')
   if (!['blank', 'clinic'].includes(data.project.template as string))
     fail('Snapshot project.template must be "blank" or "clinic".')
-  if (typeof data.exportedAt !== 'string') fail('Snapshot exportedAt must be a string.')
+  if (
+    typeof data.exportedAt !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(data.exportedAt) ||
+    Number.isNaN(Date.parse(data.exportedAt))
+  )
+    fail('Snapshot exportedAt must be an ISO 8601 date-time string.')
   if (!isRecord(data.state)) fail('Snapshot state must be an object.')
   const name = (data.project.name as string).trim()
   for (const [key, value] of Object.entries(data.state)) {

@@ -29,6 +29,7 @@ import {
 import {
   createInitialDesignSettings,
   createInitialScreens,
+  clearStoredSessionState,
   getStoredSessionState,
   makeId,
   nowTime,
@@ -51,10 +52,12 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import type { AppliedResult, ImportedResult } from './result-import'
 import {
   applyProjectSnapshot,
   composeProjectSnapshot,
   exportableSessionState,
+  assertStoredSchemaVersion,
   migrateStoredProject,
   serializeProjectSnapshot,
   parseProjectSnapshot,
@@ -144,10 +147,12 @@ export default function App() {
   // Version gate BEFORE the workspace renders: an unsupported-version
   // project must never become editable or exportable as v1. v0 state is
   // stamped schemaVersion 1 here (lossless, shape unchanged).
+  // Read-only check during render (Gemini M1T2 P2): no storage write in
+  // useMemo. The v0 -> v1 stamp itself happens in the effect below.
   const versionError = useMemo(() => {
     if (!project) return ''
     try {
-      migrateStoredProject(localStorage, project)
+      assertStoredSchemaVersion(localStorage, project)
       return ''
     } catch (error) {
       return error instanceof SnapshotError
@@ -155,6 +160,15 @@ export default function App() {
         : 'This project could not be opened.'
     }
   }, [project])
+
+  useEffect(() => {
+    if (!project || versionError) return
+    try {
+      migrateStoredProject(localStorage, project)
+    } catch {
+      // Gate already reported; stamping is best-effort here.
+    }
+  }, [project, versionError])
 
   useEffect(() => {
     const onPopState = () => setCreating(isCreateProjectPage())
@@ -331,6 +345,13 @@ function Workspace({
     taskNames.map((_, i) => isSample && i < 5),
   )
   const [building, setBuilding] = useState(false)
+  // M1 Task 4: real run result imported in Development (null = none yet,
+  // every Dev/Testing surface stays labeled Simulated).
+  const [importedResult, setImportedResult] = useStored<ImportedResult | null>(
+    `imported-result-${project}`,
+    null,
+  )
+  const [handoffCtx, setHandoffCtx] = useStored(`handoff-ctx-${project}`, '')
   const [results, setResults] = useStored<(boolean | null)[]>(
     `tests-${project}`,
     isSample ? [true, true, true, true, false, null, null, null] : Array<boolean | null>(8).fill(null),
@@ -366,7 +387,12 @@ function Workspace({
   const activeStage = Math.max(0, Math.min(stages.length - 1, stage))
   const StageIcon = stageIcons[activeStage]
   const buildDone = !staleStages.includes(3) && tasks.every(Boolean)
-  const testsDone = !staleStages.includes(4) && results.every((r) => r === true)
+  const testsDone =
+    !staleStages.includes(4) &&
+    (importedResult
+      ? importedResult.verification.length > 0 &&
+        importedResult.verification.every((v) => v.status === 'passed')
+      : results.every((r) => r === true))
   const releaseCurrent = published && !staleStages.includes(5)
   const doneStages = completedStages({
     approved,
@@ -432,6 +458,8 @@ function Workspace({
         [`releases-${project}`]: releases,
         [`preflight-${project}`]: checks,
         [`published-${project}`]: published,
+        [`imported-result-${project}`]: importedResult,
+        [`handoff-ctx-${project}`]: handoffCtx,
       })
       // Validate the exact file bytes with the import parser (incl. the
       // 5 MiB limit) before downloading or claiming success.
@@ -470,6 +498,7 @@ function Workspace({
         return
       }
       applyProjectSnapshot(localStorage, snapshot)
+      clearStoredSessionState()
       // Reload so every stored-state hook re-reads the imported project.
       window.location.reload()
     } catch (error) {
@@ -1112,6 +1141,14 @@ function Workspace({
               plan={plan}
               screens={screens}
               settings={settings}
+              importedResult={importedResult}
+              handoffCtx={handoffCtx}
+              onExportHandoff={setHandoffCtx}
+              onImportResult={(applied: AppliedResult) => {
+                setImportedResult(applied.result)
+                setTasks(applied.implementation)
+                setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+              }}
             />
           )}
           {activeStage === 4 && (
@@ -1121,6 +1158,7 @@ function Workspace({
               screens={screens}
               settings={settings}
               results={results}
+              importedResult={importedResult}
               running={testing}
               run={() => runVerification()}
               fix={() => runVerification(true)}
