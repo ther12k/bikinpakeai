@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import { applyResultImport, runBadge } from '../src/result-import'
-import { isIsoDateTime, validateHandoff } from '../src/handoff-contract'
+import { buildHandoff, isIsoDateTime, validateHandoff } from '../src/handoff-contract'
 import { parseProjectSnapshot } from '../src/project-snapshot'
 import {
   clearStoredSessionState,
@@ -124,5 +124,31 @@ describe('carryovers', () => {
     expect(getStoredSessionState()['probe-key']).toBe(123)
     clearStoredSessionState()
     expect(getStoredSessionState()).toEqual({})
+  })
+})
+
+describe('Dot PR#5 regressions', () => {
+  const specInput = (overview: string, done = false, status: 'todo' | 'done' = 'todo') => ({
+    project: 'Klinik Gigi', template: 'clinic' as const, agent: 'Pi', branch: 'main',
+    stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
+    plan: { overview, criteria: ['Book online'] },
+    boardTasks: [{ id: 'task-1', number: 1, title: 'Booking', description: 'd', status, priority: 'High' as const, area: 'Frontend', assignee: 'agent', checklist: [{ id: 'c1', text: 'Works', done: false }] }],
+    implementationTasks: [{ name: 'Frontend', done }],
+    screens: [{ id: 'home', name: 'Home', kind: 'home' as const }],
+    settings: { accent: '#7250d5', typography: 'Editorial' as const, headline: 'Expert care.' },
+  })
+  test('stale result for plan A cannot pass changed plan B (same ids)', () => {
+    const a = buildHandoff(specInput('Plan A'))
+    const b = buildHandoff(specInput('Plan B — different scope'))
+    expect(b.ctxId).not.toBe(a.ctxId)
+    const resultA = JSON.stringify({ ...JSON.parse(fixture), ctxId: a.ctxId })
+    const applied = applyResultImport({ ...base, text: resultA, expectedCtxId: b.ctxId })
+    expect(applied.ok).toBe(false)
+    if (!applied.ok) expect(applied.errors.join(' ')).toContain('ctxId mismatch')
+  })
+  test('status-only progress does not change ctx (re-import idempotent)', () => {
+    const before = buildHandoff(specInput('Plan A'))
+    const after = buildHandoff(specInput('Plan A', true, 'done'))
+    expect(after.ctxId).toBe(before.ctxId)
   })
 })

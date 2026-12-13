@@ -468,3 +468,32 @@ test('export serialization enforces the 5 MiB byte limit incl. UTF-8', () => {
     serializeProjectSnapshot(makeSnapshot('x'.repeat(room - 1) + 'é')),
   ).toThrow('larger than 5 MB')
 })
+
+test('corrupt imported-result / handoff-ctx rejected, project unchanged (Dot P1)', () => {
+  const storage = new MemoryStorage()
+  seedProject(storage)
+  const before = storage.dump()
+  const corrupt: Record<string, unknown>[] = [
+    { 'imported-result-X': {} },
+    { 'imported-result-X': { verification: 'nope' } },
+    { 'handoff-ctx-X': 123 },
+    { 'handoff-ctx-X': 'not-a-ctx' },
+  ]
+  for (const extra of corrupt) {
+    const text = snapshotText('X', { ...completeState('X'), ...extra })
+    expect(() => parseProjectSnapshot(text)).toThrow(/imported-result|handoff-ctx/)
+  }
+  // Parse rejects before any storage write: existing project untouched.
+  expect(storage.dump()).toEqual(before)
+  // Absent (old snapshot) and null/empty (new project) are accepted.
+  expect(() => parseProjectSnapshot(snapshotText('X', completeState('X')))).not.toThrow()
+  expect(() => parseProjectSnapshot(snapshotText('X', {
+    ...completeState('X'), 'imported-result-X': null, 'handoff-ctx-X': '',
+  }))).not.toThrow()
+  expect(() => parseProjectSnapshot(snapshotText('X', {
+    ...completeState('X'), 'imported-result-X': null, 'handoff-ctx-X': null,
+  }))).not.toThrow()
+  expect(() => parseProjectSnapshot(snapshotText('X', {
+    ...completeState('X'), 'handoff-ctx-X': 'ctx-0123abcd',
+  }))).not.toThrow()
+})

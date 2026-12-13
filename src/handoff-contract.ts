@@ -152,7 +152,16 @@ export function buildHandoff(input: HandoffInput): HandoffV1 {
   // the same id, so a result file can be matched to the exact handoff it
   // answers. Agent preference is excluded — switching Pi/Claude Code does
   // not change the spec.
-  const { agent: _agent, ...spec } = body
+  const { agent: _agent, ...specBody } = body
+  // Volatile progress (board status, impl done) is NOT spec: importing a
+  // result flips those, and re-import must stay idempotent. Everything
+  // else — plan, task content/ids, design, stack, branch — binds the ctx,
+  // so a result for plan A cannot pass a changed plan B with the same ids.
+  const spec = {
+    ...specBody,
+    tasks: specBody.tasks.map(({ status: _s, ...t }) => t),
+    implementation: specBody.implementation.map(({ status: _s, ...t }) => t),
+  }
   const ctxId = `ctx-${fnv1a(JSON.stringify(spec))}`
   return {
     kind: HANDOFF_KIND,

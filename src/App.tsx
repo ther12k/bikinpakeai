@@ -390,7 +390,7 @@ function Workspace({
   const testsDone =
     !staleStages.includes(4) &&
     (importedResult
-      ? importedResult.verification.length > 0 &&
+      ? (importedResult.verification?.length ?? 0) > 0 &&
         importedResult.verification.every((v) => v.status === 'passed')
       : results.every((r) => r === true))
   const releaseCurrent = published && !staleStages.includes(5)
@@ -606,6 +606,10 @@ function Workspace({
     if (planFingerprint(next) === currentPlanFingerprint) return
     setPlan(next)
     setApproved([])
+    // A result/handoff for the old plan must not pass the new one —
+    // including via a simulated verification run clearing stale stage 4.
+    setImportedResult(null)
+    setHandoffCtx('')
     if (hasBoard) {
       setStaleStages([2, 3, 4, 5])
       setBuilding(false)
@@ -715,6 +719,12 @@ function Workspace({
       return
     }
     if (activeStage === 4 && !testsDone) {
+      if (importedResult) {
+        // Real failure: a simulated repair must not clear it (Dot P2).
+        notify('Fix it in your agent, then import the newest result in Development.')
+        setStage(3)
+        return
+      }
       runVerification(!staleStages.includes(4))
       return
     }
@@ -1162,6 +1172,7 @@ function Workspace({
               running={testing}
               run={() => runVerification()}
               fix={() => runVerification(true)}
+              onImportNewest={() => setStage(3)}
               notify={notify}
             />
           )}

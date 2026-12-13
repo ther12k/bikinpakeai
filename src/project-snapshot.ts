@@ -4,6 +4,7 @@
 // written to storage until the whole envelope validates.
 
 import type { ProjectTemplate } from './model'
+import { isIsoDateTime, validateResult } from './handoff-contract'
 
 export const SCHEMA_VERSION = 1
 export const SNAPSHOT_APP = 'bikinpakeai'
@@ -447,6 +448,23 @@ function checkEntry(base: string, key: string, value: unknown): void {
       break
     case 'environment-vars':
       checkRows(key, value, ['key', 'value'])
+      break
+    case 'imported-result': {
+      // Absent = old snapshot, null = new project. Anything else must be
+      // a fully valid result + import stamp: a corrupt {} here used to
+      // pass import, then crash the workspace on verification.length.
+      if (value === null) break
+      const validation = validateResult(value)
+      if (!validation.ok)
+        fail(`${key} is not a valid imported result: ${validation.errors.join('; ')}`)
+      if (!isRecord(value) || !isIsoDateTime(value.importedAt))
+        fail(`${key}.importedAt must be an ISO 8601 date-time string.`)
+      break
+    }
+    case 'handoff-ctx':
+      if (value === null || value === '') break
+      if (typeof value !== 'string' || !/^ctx-[0-9a-f]{8}$/.test(value))
+        fail(`${key} must be empty or a ctx id like ctx-0123abcd.`)
       break
     case 'treatment-notes':
       checkRows(key, value, ['id', 'title', 'note', 'date'])

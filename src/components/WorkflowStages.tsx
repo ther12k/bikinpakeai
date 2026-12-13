@@ -203,9 +203,10 @@ export function DevelopmentWorkspace({
   const importResult = async (file: File) => {
     const applied = applyResultImport({
       text: await file.text(),
-      // Match the handoff actually exported; fall back to the current
-      // spec, and allow re-importing the already-attached result.
-      expectedCtxId: handoffCtx || importedResult?.ctxId || currentCtxId(),
+      // Bind to the CURRENT spec hash only. The stored exported ctx may
+      // predate a plan change (same task ids, new content) — accepting
+      // it would let a stale result pass the new plan (Dot P1).
+      expectedCtxId: currentCtxId(),
       projectName: project,
       boardTaskIds: boardTasks.map((t) => t.id),
       implementation: tasks,
@@ -309,6 +310,12 @@ export function DevelopmentWorkspace({
             <p className="handoff-note">
               No real run attached yet — activity, changes, and artifacts
               below are simulated.
+            </p>
+          )}
+          {handoffCtx && handoffCtx !== currentCtxId() && (
+            <p className="handoff-note import-error" role="status">
+              Spec changed since the last handoff export ({handoffCtx}) —
+              export a fresh handoff; results for the old spec are rejected.
             </p>
           )}
           {importError && (
@@ -697,6 +704,7 @@ export function TestingWorkspace({
   running,
   run,
   fix,
+  onImportNewest,
 }: Common & {
   screens?: Screen[]
   settings: DesignSettings
@@ -705,6 +713,7 @@ export function TestingWorkspace({
   running: boolean
   run: () => void
   fix: () => void
+  onImportNewest?: () => void
 }) {
   const [kind, setKind] = useState<ScreenKind>('booking')
   const [screenId, setScreenId] = useState('')
@@ -978,10 +987,16 @@ export function TestingWorkspace({
             <RefreshCw size={13} className={running ? 'spin' : ''} />
             {importedResult ? 'Re-run simulated checks' : 'Run simulated checks'}
           </button>
-          {failed > 0 && (
+          {failed > 0 && !importedResult && (
             <button className="secondary-btn" disabled={running} onClick={fix}>
               <Sparkles size={13} />
               {running ? 'Working...' : 'Apply suggested fix'}
+            </button>
+          )}
+          {failed > 0 && importedResult && (
+            <button className="secondary-btn" onClick={onImportNewest}>
+              <Upload size={13} />
+              Fix in your agent, then import the newest result in Development
             </button>
           )}
         </div>
