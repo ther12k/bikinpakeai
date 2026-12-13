@@ -5,6 +5,7 @@ import { BrandMark, Tooth } from './UI'
 import {
   applyProjectSnapshot,
   parseProjectSnapshot,
+  snapshotOverwritesProject,
   SnapshotError,
 } from '../project-snapshot'
 
@@ -166,10 +167,17 @@ export function CreateProjectPage({
               event.target.value = ''
               if (!file) return
               try {
-                applyProjectSnapshot(
-                  localStorage,
-                  parseProjectSnapshot(await file.text()),
-                )
+                const snapshot = parseProjectSnapshot(await file.text())
+                if (
+                  snapshotOverwritesProject(localStorage, snapshot) &&
+                  !window.confirm(
+                    `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
+                  )
+                ) {
+                  setImportError('Import cancelled.')
+                  return
+                }
+                applyProjectSnapshot(localStorage, snapshot)
                 window.location.reload()
               } catch (error) {
                 setImportError(

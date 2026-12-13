@@ -55,6 +55,7 @@ import {
   collectProjectSnapshot,
   migrateStoredProject,
   parseProjectSnapshot,
+  snapshotOverwritesProject,
   SnapshotError,
 } from './project-snapshot'
 import { ScreenPreview } from './components/ClinicPreview'
@@ -407,6 +408,15 @@ function Workspace({
   const importProject = async (file: File) => {
     try {
       const snapshot = parseProjectSnapshot(await file.text())
+      if (
+        snapshotOverwritesProject(localStorage, snapshot) &&
+        !window.confirm(
+          `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
+        )
+      ) {
+        notify('Import cancelled.')
+        return
+      }
       applyProjectSnapshot(localStorage, snapshot)
       // Reload so every stored-state hook re-reads the imported project.
       window.location.reload()

@@ -177,3 +177,35 @@ test('re-import replaces stale entries of the same project', () => {
   applyProjectSnapshot(storage, snapshot)
   expect(storage.getItem('studio-v1:notes-Klinik Gigi')).toBeNull()
 })
+
+test('prototype-pollution keys are rejected by the whitelist', () => {
+  const base = {
+    app: 'bikinpakeai', schemaVersion: 1,
+    exportedAt: '2026-12-14T00:00:00.000Z',
+    project: { name: 'X', template: 'blank' },
+  }
+  for (const key of ['__proto__', 'constructor', 'prototype', '__proto__-X'])
+    expect(() =>
+      parseProjectSnapshot(JSON.stringify({ ...base, state: { [key]: {} } })),
+    ).toThrow('unexpected state key')
+})
+
+test('mid-write storage failure rolls back to the previous project', () => {
+  class FailingStorage extends MemoryStorage {
+    writes = 0
+    failAfter = Infinity
+    override setItem(key: string, value: string) {
+      if (++this.writes > this.failAfter) throw new Error('QuotaExceededError')
+      super.setItem(key, value)
+    }
+  }
+  const storage = new FailingStorage()
+  seedProject(storage)
+  const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
+  const before = storage.dump()
+  snapshot.state['stage-v2-Klinik Gigi'] = 5
+  storage.writes = 0
+  storage.failAfter = 3
+  expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored')
+  expect(storage.dump()).toEqual(before)
+})

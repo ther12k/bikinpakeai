@@ -335,33 +335,76 @@ export function applyProjectSnapshot(
   snapshot: ProjectSnapshot,
 ): void {
   const { name, template } = snapshot.project
+  // Back up every entry we may touch so a mid-write failure (e.g.
+  // QuotaExceededError) rolls back instead of leaving a half-replaced
+  // project behind.
+  const backup = new Map<string, string | null>()
+  const remember = (full: string) => {
+    if (!backup.has(full)) backup.set(full, storage.getItem(full))
+  }
   const stale: string[] = []
   for (let i = 0; i < storage.length; i++) {
     const full = storage.key(i)
     if (!full?.startsWith(PREFIX)) continue
     const key = full.slice(PREFIX.length)
-    if (isProjectKey(key, name) && !(key in snapshot.state)) stale.push(full)
-  }
-  for (const full of stale) storage.removeItem(full)
-  for (const [key, value] of Object.entries(snapshot.state))
-    storage.setItem(`${PREFIX}${key}`, JSON.stringify(value))
-  storage.setItem(schemaVersionKey(name), JSON.stringify(SCHEMA_VERSION))
-
-  const readJson = <T>(key: string, fallback: T): T => {
-    try {
-      const raw = storage.getItem(`${PREFIX}${key}`)
-      return raw ? (JSON.parse(raw) as T) : fallback
-    } catch {
-      return fallback
+    if (isProjectKey(key, name)) {
+      remember(full)
+      if (!(key in snapshot.state)) stale.push(full)
     }
   }
-  const projects = readJson<string[]>('projects', [])
-  if (!projects.includes(name))
-    storage.setItem(`${PREFIX}projects`, JSON.stringify([...projects, name]))
-  const templates = readJson<Record<string, ProjectTemplate>>('project-templates', {})
-  storage.setItem(
-    `${PREFIX}project-templates`,
-    JSON.stringify({ ...templates, [name]: template }),
-  )
-  storage.setItem(`${PREFIX}active-project`, JSON.stringify(name))
+  for (const key of Object.keys(snapshot.state)) remember(`${PREFIX}${key}`)
+  for (const key of ['projects', 'project-templates', 'active-project'])
+    remember(`${PREFIX}${key}`)
+  remember(schemaVersionKey(name))
+
+  try {
+    for (const full of stale) storage.removeItem(full)
+    for (const [key, value] of Object.entries(snapshot.state))
+      storage.setItem(`${PREFIX}${key}`, JSON.stringify(value))
+    storage.setItem(schemaVersionKey(name), JSON.stringify(SCHEMA_VERSION))
+
+    const readJson = <T>(key: string, fallback: T): T => {
+      try {
+        const raw = storage.getItem(`${PREFIX}${key}`)
+        return raw ? (JSON.parse(raw) as T) : fallback
+      } catch {
+        return fallback
+      }
+    }
+    const projects = readJson<string[]>('projects', [])
+    if (!projects.includes(name))
+      storage.setItem(`${PREFIX}projects`, JSON.stringify([...projects, name]))
+    const templates = readJson<Record<string, ProjectTemplate>>('project-templates', {})
+    storage.setItem(
+      `${PREFIX}project-templates`,
+      JSON.stringify({ ...templates, [name]: template }),
+    )
+    storage.setItem(`${PREFIX}active-project`, JSON.stringify(name))
+  } catch (error) {
+    for (const [full, value] of backup) {
+      try {
+        if (value === null) storage.removeItem(full)
+        else storage.setItem(full, value)
+      } catch {
+        /* Best-effort rollback; surface the original failure. */
+      }
+    }
+    throw new SnapshotError(
+      `Import failed while writing to browser storage (${error instanceof Error ? error.message : 'unknown error'}); existing project data was restored.`,
+    )
+  }
+}
+
+/** True when importing this snapshot would replace an existing project. */
+export function snapshotOverwritesProject(
+  storage: StorageLike,
+  snapshot: ProjectSnapshot,
+): boolean {
+  try {
+    const raw = storage.getItem(`${PREFIX}projects`)
+    const projects = raw ? (JSON.parse(raw) as unknown) : []
+    return Array.isArray(projects) && projects.includes(snapshot.project.name)
+  } catch {
+    return false
+  }
 }
