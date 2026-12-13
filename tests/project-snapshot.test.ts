@@ -1,7 +1,9 @@
 import { expect, test } from 'bun:test'
 import {
   applyProjectSnapshot,
+  assertStoredSchemaVersion,
   collectProjectSnapshot,
+  composeProjectSnapshot,
   migrateStoredProject,
   parseProjectSnapshot,
   SnapshotError,
@@ -63,12 +65,57 @@ function seedProject(storage: MemoryStorage) {
   set('design-Klinik Gigi', { accent: '#7250d5', typography: 'Editorial', headline: 'Expert care.' })
   set('branches-Klinik Gigi', ['main'])
   set('branch-Klinik Gigi', 'main')
+  set('task-plan-version-Klinik Gigi', 'fp-1')
+  set('plan-stage-review-Klinik Gigi', [])
+  set('screen-Klinik Gigi', 'home')
+  set('branch-snapshots-Klinik Gigi', {})
+  set('notes-Klinik Gigi', [{ id: 'n1', text: 'Check hero', time: '9:00 AM' }])
+  set('test-fix-Klinik Gigi', false)
+  set('environment-Klinik Gigi', 'Production')
+  set('releases-Klinik Gigi', [{ version: 'v0.1.0', env: 'Local', date: 'Today' }])
+  set('published-Klinik Gigi', false)
   set('tasks-Klinik Gigi', [true, false])
   set('tests-Klinik Gigi', [true, null])
   set('preflight-Klinik Gigi', [false, false, true, true, true])
   set('coding-agent', 'Claude Code')
   // Another project's state must not leak into the export.
   set('stage-v2-Other', 5)
+}
+
+/** Minimal complete v1 state for a project (all required bases). */
+function completeState(name: string): Record<string, unknown> {
+  return {
+    [`schema-version-${name}`]: 1,
+    [`stage-v2-${name}`]: 0,
+    [`approved-v2-${name}`]: [],
+    [`product-plan-${name}`]: { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+    [`task-board-${name}`]: [],
+    [`task-plan-version-${name}`]: '',
+    [`plan-stage-review-${name}`]: [],
+    [`screens-${name}`]: [],
+    [`screen-${name}`]: '',
+    [`design-${name}`]: { accent: '#7250d5', typography: 'Modern', headline: '' },
+    [`branches-${name}`]: ['main'],
+    [`branch-${name}`]: 'main',
+    [`branch-snapshots-${name}`]: {},
+    [`notes-${name}`]: [],
+    [`tasks-${name}`]: [],
+    [`tests-${name}`]: [],
+    [`test-fix-${name}`]: false,
+    [`environment-${name}`]: 'Production',
+    [`releases-${name}`]: [],
+    [`preflight-${name}`]: [false, false, false, false, false],
+    [`published-${name}`]: false,
+  }
+}
+
+function snapshotText(name: string, state: Record<string, unknown>) {
+  return JSON.stringify({
+    app: 'bikinpakeai', schemaVersion: 1,
+    exportedAt: '2026-12-14T00:00:00.000Z',
+    project: { name, template: 'blank' },
+    state,
+  })
 }
 
 test('export -> wipe -> import restores 100% of project state', () => {
@@ -173,9 +220,9 @@ test('re-import replaces stale entries of the same project', () => {
   const storage = new MemoryStorage()
   seedProject(storage)
   const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
-  storage.setItem('studio-v1:notes-Klinik Gigi', JSON.stringify([{ id: 'n', text: 'stale', time: '1' }]))
+  storage.setItem('studio-v1:appointments-Klinik Gigi', JSON.stringify([{ name: 'A', email: 'a@b.c', service: 'S', date: 'D', time: 'T' }]))
   applyProjectSnapshot(storage, snapshot)
-  expect(storage.getItem('studio-v1:notes-Klinik Gigi')).toBeNull()
+  expect(storage.getItem('studio-v1:appointments-Klinik Gigi')).toBeNull()
 })
 
 test('prototype-pollution keys are rejected by the whitelist', () => {
@@ -215,7 +262,7 @@ test('global keys survive suffix collision and are never pruned on import', () =
     app: 'bikinpakeai', schemaVersion: 1,
     exportedAt: '2026-12-14T00:00:00.000Z',
     project: { name: 'vars', template: 'blank' },
-    state: { 'environment-vars': [{ key: 'A', value: '1' }] },
+    state: { ...completeState('vars'), 'environment-vars': [{ key: 'A', value: '1' }] },
   }))
   expect(snapshot.project.name).toBe('vars')
 
@@ -225,4 +272,140 @@ test('global keys survive suffix collision and are never pruned on import', () =
   delete other.state['coding-agent']
   applyProjectSnapshot(storage, other)
   expect(JSON.parse(storage.getItem('studio-v1:coding-agent')!)).toBe('Claude Code')
+})
+
+test('corrupt entries inside arrays/objects are rejected before any write', () => {
+  const corrupt: Record<string, unknown>[] = [
+    { 'notes-X': [null] },
+    { 'notes-X': [{ id: 'n', text: 't' }] },
+    { 'appointments-X': [null] },
+    { 'releases-X': [{ version: 'v1' }] },
+    { 'diagram-actors-X': [null] },
+    { 'chat-Design-X': [null] },
+    { 'chat-Design-X': [{ id: 'm', role: 'system', text: 't', time: '1' }] },
+    { 'branch-snapshots-X': { main: { settings: null, screens: [] } } },
+    { 'branch-snapshots-X': { main: { settings: { accent: '#000', typography: 'Modern', headline: '' }, screens: [null] } } },
+    { 'tech-stack': [42] },
+    { 'environment-vars': [null] },
+    { 'treatment-notes': [{ id: 'n' }] },
+    { 'task-board-X': [{ id: 't', number: 1, title: 'T', description: '', status: 'todo', priority: 'High', area: 'Design', assignee: 'agent', checklist: [], sourceReview: { kind: 'changed', before: null } }] },
+  ]
+  for (const patch of corrupt)
+    expect(() =>
+      parseProjectSnapshot(snapshotText('X', { ...completeState('X'), ...patch })),
+    ).toThrow(SnapshotError)
+})
+
+test('state:{} and snapshots missing required keys are rejected', () => {
+  expect(() => parseProjectSnapshot(snapshotText('X', {}))).toThrow(
+    'missing required project state',
+  )
+  const partial = completeState('X')
+  delete partial['notes-X']
+  expect(() => parseProjectSnapshot(snapshotText('X', partial))).toThrow('notes-X')
+  // A complete minimal snapshot parses.
+  expect(parseProjectSnapshot(snapshotText('X', completeState('X'))).project.name).toBe('X')
+})
+
+test('quota rollback deletes enlarged entries before restoring old values', () => {
+  // Total-size quota simulation: capacity barely above the old footprint.
+  class QuotaStorage extends MemoryStorage {
+    capacity = Infinity
+    override setItem(key: string, value: string) {
+      const dump = this.dump()
+      dump[key] = value
+      const total = Object.entries(dump).reduce(
+        (sum, [k, v]) => sum + k.length + v.length, 0,
+      )
+      if (total > this.capacity) throw new Error('QuotaExceededError')
+      super.setItem(key, value)
+    }
+  }
+  const storage = new QuotaStorage()
+  seedProject(storage)
+  // Old notes are large; old branch is small.
+  storage.setItem('studio-v1:notes-Klinik Gigi',
+    JSON.stringify([{ id: 'n1', text: 'x'.repeat(2000), time: '9:00 AM' }]))
+  const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
+  const before = storage.dump()
+  const oldTotal = Object.entries(before).reduce(
+    (sum, [k, v]) => sum + k.length + v.length, 0,
+  )
+  storage.capacity = oldTotal + 50
+  // Import shrinks notes (freeing quota), enlarges branch into the freed
+  // space, then fails writing an enlarged screen entry.
+  const { 'notes-Klinik Gigi': _n, 'branch-Klinik Gigi': _b, 'screen-Klinik Gigi': _s, ...rest } =
+    snapshot.state
+  snapshot.state = {
+    'notes-Klinik Gigi': [],
+    'branch-Klinik Gigi': 'b'.repeat(1800),
+    'screen-Klinik Gigi': 's'.repeat(1800),
+    ...rest,
+  }
+  expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored and verified')
+  expect(storage.dump()).toEqual(before)
+})
+
+test('rollback that cannot restore reports failure honestly', () => {
+  class DeadStorage extends MemoryStorage {
+    dead = false
+    override setItem(key: string, value: string) {
+      if (this.dead) throw new Error('QuotaExceededError')
+      super.setItem(key, value)
+    }
+  }
+  const storage = new DeadStorage()
+  seedProject(storage)
+  const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
+  snapshot.state['stage-v2-Klinik Gigi'] = 5
+  // First write succeeds, then storage dies for import AND rollback.
+  const original = storage.setItem.bind(storage)
+  let writes = 0
+  storage.setItem = (key: string, value: string) => {
+    if (++writes > 1) storage.dead = true
+    original(key, value)
+  }
+  expect(() => applyProjectSnapshot(storage, snapshot)).toThrow(
+    'rollback could not restore',
+  )
+})
+
+test('export composes from active state even when setItem fails', () => {
+  class ReadOnlyStorage extends MemoryStorage {
+    override setItem(): never {
+      throw new Error('QuotaExceededError')
+    }
+  }
+  const storage = new ReadOnlyStorage()
+  // Seed via the parent implementation, bypassing the failing override.
+  const seed = new MemoryStorage()
+  seedProject(seed)
+  seed.setItem('studio-v1:schema-version-Klinik Gigi', '1')
+  for (const [k, v] of Object.entries(seed.dump()))
+    MemoryStorage.prototype.setItem.call(storage, k, v)
+
+  const activeNotes = [{ id: 'n2', text: 'Unsaved in-memory edit', time: '10:00 AM' }]
+  const snapshot = composeProjectSnapshot(storage, 'Klinik Gigi', 'clinic', {
+    'notes-Klinik Gigi': activeNotes,
+    'stage-v2-Klinik Gigi': 4,
+  })
+  expect(snapshot.state['notes-Klinik Gigi']).toEqual(activeNotes)
+  expect(snapshot.state['stage-v2-Klinik Gigi']).toBe(4)
+})
+
+test('unsupported version is rejected before export materializes anything', () => {
+  const storage = new MemoryStorage()
+  seedProject(storage)
+  storage.setItem('studio-v1:schema-version-Klinik Gigi', '99')
+  const before = storage.dump()
+  expect(() => assertStoredSchemaVersion(storage, 'Klinik Gigi')).toThrow(
+    'unsupported schema version 99',
+  )
+  expect(() =>
+    composeProjectSnapshot(storage, 'Klinik Gigi', 'clinic', {
+      'notes-Klinik Gigi': [{ id: 'n', text: 'edit', time: '1' }],
+    }),
+  ).toThrow('unsupported schema version 99')
+  // Nothing was written or materialized.
+  expect(storage.dump()).toEqual(before)
 })

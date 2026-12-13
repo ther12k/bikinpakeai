@@ -97,7 +97,20 @@ project page) produces one file:
 `state` keys are the unprefixed storage keys above. Import validates the
 whole envelope before writing anything (`src/project-snapshot.ts`):
 app tag, exact `schemaVersion`, project name/template, a whitelist of
-state keys for that project, and per-key type checks for the core shapes.
-Malformed or wrong-version files fail with a specific error and leave
-existing state untouched. A valid import replaces that project's entries
-wholesale, registers the project, and makes it active.
+state keys for that project, deep per-entry shape checks (array/object
+contents, not just top-level types), and presence of every required
+per-project key (`REQUIRED_STATE_BASES`) — a snapshot is a complete
+project, not a patch, so `state: {}` is rejected instead of deleting the
+existing project. Malformed or wrong-version files fail with a specific
+error and leave existing state untouched. A valid import replaces that
+project's entries wholesale, registers the project, and makes it active.
+If a write fails mid-import (e.g. storage quota), rollback deletes every
+touched key before restoring the old values, verifies each restored
+entry, and reports honestly if restoration is incomplete.
+
+Export composes the snapshot from the workspace's active in-memory state
+overlaid on persisted entries, because `useStored` swallows storage write
+failures — re-reading storage alone could silently export stale data.
+The stored schema version is checked before the workspace renders and
+before export, so an unsupported-version project is never editable or
+re-exported as v1.

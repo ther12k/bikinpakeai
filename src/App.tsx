@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   BookOpen,
@@ -52,7 +52,7 @@ import {
 import { completedStages, deployReadiness } from './stage-readiness'
 import {
   applyProjectSnapshot,
-  collectProjectSnapshot,
+  composeProjectSnapshot,
   migrateStoredProject,
   parseProjectSnapshot,
   snapshotOverwritesProject,
@@ -138,6 +138,20 @@ export default function App() {
   const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
   const [creating, setCreating] = useState(isCreateProjectPage)
   const project = projects.includes(activeProject) ? activeProject : projects[0]
+  // Version gate BEFORE the workspace renders: an unsupported-version
+  // project must never become editable or exportable as v1. v0 state is
+  // stamped schemaVersion 1 here (lossless, shape unchanged).
+  const versionError = useMemo(() => {
+    if (!project) return ''
+    try {
+      migrateStoredProject(localStorage, project)
+      return ''
+    } catch (error) {
+      return error instanceof SnapshotError
+        ? error.message
+        : 'This project could not be opened.'
+    }
+  }, [project])
 
   useEffect(() => {
     const onPopState = () => setCreating(isCreateProjectPage())
@@ -175,6 +189,26 @@ export default function App() {
           showWorkspace()
         }}
       />
+    )
+  }
+  if (versionError) {
+    return (
+      <div className="shared-view">
+        <div className="shared-footer">
+          <BrandMark size={18} />
+          <span>{versionError}</span>
+        </div>
+        <div className="shared-footer">
+          {projects
+            .filter((name) => name !== project)
+            .map((name) => (
+              <button key={name} onClick={() => setProject(name)}>
+                Open {name}
+              </button>
+            ))}
+          <button onClick={openCreatePage}>Create or import a project</button>
+        </div>
+      </div>
     )
   }
   return (
@@ -361,39 +395,44 @@ function Workspace({
     },
     [],
   )
-  useEffect(() => {
-    // v0 (pre-M1T2) stored state is stamped schemaVersion 1 on first load.
-    try {
-      migrateStoredProject(localStorage, project)
-    } catch (error) {
-      if (error instanceof SnapshotError) notify(error.message)
-    }
-  }, [project, notify])
   const importInput = useRef<HTMLInputElement>(null)
   const exportProject = () => {
-    // Materialize current in-memory state first: defaults that were never
-    // edited may not exist in storage yet, and the snapshot must be complete.
-    setStage(activeStage)
-    setApproved(approved)
-    setPlan(plan)
-    setBoardTasks(boardTasks)
-    setGeneratedFingerprint(generatedFingerprint)
-    setStaleStages(staleStages)
-    setScreens(screens)
-    setCurrent(current)
-    setSettings(settings)
-    setBranches(branches)
-    setBranch(branch)
-    setSnapshots(snapshots)
-    setNotes(notes)
-    setTasks(tasks)
-    setResults(results)
-    setFixed(fixed)
-    setEnvironment(environment)
-    setReleases(releases)
-    setChecks(checks)
-    setPublished(published)
-    const snapshot = collectProjectSnapshot(localStorage, project, template)
+    // Compose from ACTIVE in-memory state: useStored swallows storage
+    // write failures, so re-reading storage could silently export stale
+    // data. composeProjectSnapshot checks the stored schema version
+    // first and writes nothing to storage.
+    let snapshot
+    try {
+      snapshot = composeProjectSnapshot(localStorage, project, template, {
+        [`stage-v2-${project}`]: activeStage,
+        [`approved-v2-${project}`]: approved,
+        [`product-plan-${project}`]: plan,
+        [`task-board-${project}`]: boardTasks,
+        [`task-plan-version-${project}`]: generatedFingerprint,
+        [`plan-stage-review-${project}`]: staleStages,
+        [`screens-${project}`]: screens,
+        [`screen-${project}`]: current,
+        [`design-${project}`]: settings,
+        [`branches-${project}`]: branches,
+        [`branch-${project}`]: branch,
+        [`branch-snapshots-${project}`]: snapshots,
+        [`notes-${project}`]: notes,
+        [`tasks-${project}`]: tasks,
+        [`tests-${project}`]: results,
+        [`test-fix-${project}`]: fixed,
+        [`environment-${project}`]: environment,
+        [`releases-${project}`]: releases,
+        [`preflight-${project}`]: checks,
+        [`published-${project}`]: published,
+      })
+    } catch (error) {
+      notify(
+        error instanceof SnapshotError
+          ? `Export failed: ${error.message}`
+          : 'Export failed: could not compose the snapshot.',
+      )
+      return
+    }
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
       type: 'application/json',
     })

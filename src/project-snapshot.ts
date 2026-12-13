@@ -72,12 +72,42 @@ export const GLOBAL_KEYS = [
   'treatment-notes',
 ] as const
 
+/**
+ * Per-project bases a complete v1 snapshot must contain — exactly the keys
+ * the workspace holds in active state and export always emits. Optional
+ * keys (planning/task views, diagrams, chat, appointments, globals) are
+ * validated when present but not required.
+ */
+export const REQUIRED_STATE_BASES = [
+  'schema-version',
+  'stage-v2',
+  'approved-v2',
+  'product-plan',
+  'task-board',
+  'task-plan-version',
+  'plan-stage-review',
+  'screens',
+  'screen',
+  'design',
+  'branches',
+  'branch',
+  'branch-snapshots',
+  'notes',
+  'tasks',
+  'tests',
+  'test-fix',
+  'environment',
+  'releases',
+  'preflight',
+  'published',
+] as const
+
 function isProjectKey(key: string, project: string): boolean {
   if ((GLOBAL_KEYS as readonly string[]).includes(key)) return true
   if (!key.endsWith(`-${project}`)) return false
   const base = key.slice(0, key.length - project.length - 1)
   if ((PROJECT_KEY_BASES as readonly string[]).includes(base)) return true
-  return /^chat-[a-z]+$/.test(base)
+  return /^chat-[A-Za-z]+$/.test(base)
 }
 
 export const schemaVersionKey = (project: string) =>
@@ -109,6 +139,31 @@ export function migrateStoredProject(
   )
 }
 
+/**
+ * Read-only version gate: throws for an unsupported stored version without
+ * writing anything. Callers run this BEFORE rendering an editable
+ * workspace or materializing an export, so a future-version project is
+ * never edited or re-exported as v1. Absent version = v0, which is
+ * supported (migration stamps it on workspace load).
+ */
+export function assertStoredSchemaVersion(
+  storage: StorageLike,
+  project: string,
+): void {
+  const raw = storage.getItem(schemaVersionKey(project))
+  if (raw === null) return
+  let version: unknown
+  try {
+    version = JSON.parse(raw)
+  } catch {
+    version = NaN
+  }
+  if (version !== SCHEMA_VERSION)
+    throw new SnapshotError(
+      `Project "${project}" uses unsupported schema version ${String(version)}; this build understands version ${SCHEMA_VERSION}.`,
+    )
+}
+
 export function collectProjectSnapshot(
   storage: StorageLike,
   project: string,
@@ -129,6 +184,51 @@ export function collectProjectSnapshot(
     } catch {
       // A corrupt entry cannot round-trip; skip it rather than exporting junk.
     }
+  }
+  state[`schema-version-${project}`] = SCHEMA_VERSION
+  return {
+    app: SNAPSHOT_APP,
+    schemaVersion: SCHEMA_VERSION,
+    exportedAt: now.toISOString(),
+    project: { name: project, template },
+    state,
+  }
+}
+
+/**
+ * Compose an export snapshot from the ACTIVE in-memory state, overlaid on
+ * whatever is persisted. useStored swallows storage write failures (quota,
+ * private browsing), so re-reading storage alone can silently export stale
+ * data while the UI shows newer edits — the active values always win.
+ * The version gate runs first and nothing is written to storage, so an
+ * unsupported-version project cannot be materialized into a v1 export.
+ */
+export function composeProjectSnapshot(
+  storage: StorageLike,
+  project: string,
+  template: ProjectTemplate,
+  activeState: Record<string, unknown>,
+  now: Date = new Date(),
+): ProjectSnapshot {
+  assertStoredSchemaVersion(storage, project)
+  const state: Record<string, unknown> = {}
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const key = full.slice(PREFIX.length)
+    if (!isProjectKey(key, project)) continue
+    const raw = storage.getItem(full)
+    if (raw === null) continue
+    try {
+      state[key] = JSON.parse(raw)
+    } catch {
+      // Corrupt persisted entry: the active overlay below replaces it.
+    }
+  }
+  for (const [key, value] of Object.entries(activeState)) {
+    if (!isProjectKey(key, project))
+      throw new SnapshotError(`Active state key "${key}" is not exportable for project "${project}".`)
+    state[key] = value
   }
   state[`schema-version-${project}`] = SCHEMA_VERSION
   return {
@@ -192,6 +292,19 @@ function checkBoardTasks(value: unknown): void {
         typeof c.done !== 'boolean')
         fail('task-board checklist entries need id, text and done.')
     }
+    if (t.source !== undefined &&
+      (!isRecord(t.source) || typeof t.source.id !== 'string' ||
+        typeof t.source.label !== 'string'))
+      fail('task-board source needs id and label.')
+    if (t.sourceReview !== undefined) {
+      const review = t.sourceReview
+      const snapshotOk = (s: unknown) =>
+        isRecord(s) && typeof s.label === 'string' && typeof s.details === 'string'
+      if (!isRecord(review) || !['changed', 'removed'].includes(review.kind as string) ||
+        !snapshotOk(review.before) ||
+        (review.kind === 'changed' && !snapshotOk(review.next)))
+        fail('task-board sourceReview needs kind, before and (when changed) next.')
+    }
   }
 }
 
@@ -199,6 +312,27 @@ const SCREEN_KINDS = [
   'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail',
   'treatment', 'custom',
 ]
+
+/** Every entry must be a record with the given string fields. */
+function checkRows(key: string, value: unknown, fields: string[]): void {
+  if (!Array.isArray(value) || !value.every((row) =>
+    isRecord(row) && fields.every((f) => typeof row[f] === 'string')))
+    fail(`${key} must be an array of objects with string fields: ${fields.join(', ')}.`)
+}
+
+function checkScreens(key: string, value: unknown): void {
+  if (!Array.isArray(value) || !value.every((s) =>
+    isRecord(s) && typeof s.id === 'string' && typeof s.name === 'string' &&
+    SCREEN_KINDS.includes(s.kind as string)))
+    fail(`${key} must be an array of screens with id, name and a known kind.`)
+}
+
+function checkDesign(key: string, value: unknown): void {
+  if (!isRecord(value) || typeof value.accent !== 'string' ||
+    !['Editorial', 'Modern'].includes(value.typography as string) ||
+    typeof value.headline !== 'string')
+    fail(`${key} must have accent, typography and headline.`)
+}
 
 function checkEntry(base: string, key: string, value: unknown): void {
   switch (base) {
@@ -220,16 +354,10 @@ function checkEntry(base: string, key: string, value: unknown): void {
       checkBoardTasks(value)
       break
     case 'screens':
-      if (!Array.isArray(value) || !value.every((s) =>
-        isRecord(s) && typeof s.id === 'string' && typeof s.name === 'string' &&
-        SCREEN_KINDS.includes(s.kind as string)))
-        fail(`${key} must be an array of screens with id, name and a known kind.`)
+      checkScreens(key, value)
       break
     case 'design':
-      if (!isRecord(value) || typeof value.accent !== 'string' ||
-        !['Editorial', 'Modern'].includes(value.typography as string) ||
-        typeof value.headline !== 'string')
-        fail(`${key} must have accent, typography and headline.`)
+      checkDesign(key, value)
       break
     case 'branches':
       if (!isStringArray(value) || value.length === 0)
@@ -237,14 +365,25 @@ function checkEntry(base: string, key: string, value: unknown): void {
       break
     case 'branch-snapshots':
       if (!isRecord(value)) fail(`${key} must be an object.`)
+      for (const [branchName, snap] of Object.entries(value)) {
+        if (!isRecord(snap)) fail(`${key}.${branchName} must be an object.`)
+        checkDesign(`${key}.${branchName}.settings`, snap.settings)
+        checkScreens(`${key}.${branchName}.screens`, snap.screens)
+      }
       break
     case 'notes':
+      checkRows(key, value, ['id', 'text', 'time'])
+      break
     case 'appointments':
+      checkRows(key, value, ['name', 'email', 'service', 'date', 'time'])
+      break
     case 'releases':
+      checkRows(key, value, ['version', 'env', 'date'])
+      break
     case 'diagram-actors':
     case 'diagram-app':
     case 'diagram-infra':
-      if (!Array.isArray(value)) fail(`${key} must be an array.`)
+      checkRows(key, value, ['id', 'label', 'note'])
       break
     case 'tasks':
     case 'preflight':
@@ -274,13 +413,24 @@ function checkEntry(base: string, key: string, value: unknown): void {
         fail(`${key} must be "board" or "list".`)
       break
     case 'tech-stack':
+      if (!isStringArray(value)) fail(`${key} must be an array of strings.`)
+      break
     case 'environment-vars':
+      checkRows(key, value, ['key', 'value'])
+      break
     case 'treatment-notes':
-      if (!Array.isArray(value)) fail(`${key} must be an array.`)
+      checkRows(key, value, ['id', 'title', 'note', 'date'])
       break
     default:
-      if (base.startsWith('chat-') && !Array.isArray(value))
-        fail(`${key} must be an array of messages.`)
+      if (base.startsWith('chat-')) {
+        if (!Array.isArray(value) || !value.every((m) =>
+          isRecord(m) && typeof m.id === 'string' &&
+          ['user', 'agent'].includes(m.role as string) &&
+          typeof m.text === 'string' && typeof m.time === 'string' &&
+          (m.list === undefined || isStringArray(m.list)) &&
+          (m.followup === undefined || typeof m.followup === 'string')))
+          fail(`${key} must be an array of messages with id, role, text and time.`)
+      }
   }
 }
 
@@ -320,6 +470,16 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
         : key
     checkEntry(base, key, value)
   }
+  // A v1 snapshot is a complete project, not a patch: every key the app
+  // materializes on export must be present. Without this, state:{} would
+  // "import" successfully and replace (delete) the existing project.
+  const missing = REQUIRED_STATE_BASES.filter(
+    (base) => !Object.prototype.hasOwnProperty.call(data.state, `${base}-${name}`),
+  )
+  if (missing.length)
+    fail(
+      `Snapshot is missing required project state: ${missing.map((b) => `${b}-${name}`).join(', ')}.`,
+    )
   return {
     app: SNAPSHOT_APP,
     schemaVersion: SCHEMA_VERSION,
@@ -388,17 +548,38 @@ export function applyProjectSnapshot(
     )
     storage.setItem(`${PREFIX}active-project`, JSON.stringify(name))
   } catch (error) {
-    // Remove newly added keys first to free quota, then restore values.
-    for (const [full, value] of backup)
-      if (value === null) {
-        try { storage.removeItem(full) } catch { /* best effort */ }
-      }
+    // Rollback under quota pressure: delete EVERY touched key first —
+    // including keys whose old value we are about to restore. Restoring
+    // in place can fail when a newly written value is larger than the
+    // old one (the enlarged entry still occupies quota while its
+    // neighbour is being restored). Deleting all touched keys first
+    // returns total usage to at most the pre-import footprint, so the
+    // old values fit again.
+    for (const full of backup.keys()) {
+      try { storage.removeItem(full) } catch { /* verified below */ }
+    }
     for (const [full, value] of backup)
       if (value !== null) {
-        try { storage.setItem(full, value) } catch { /* best effort */ }
+        try { storage.setItem(full, value) } catch { /* verified below */ }
       }
+    // Verify, never assume: only claim restoration that actually holds.
+    const unrestored: string[] = []
+    for (const [full, value] of backup) {
+      let current: string | null
+      try {
+        current = storage.getItem(full)
+      } catch {
+        current = undefined as unknown as null
+      }
+      if (current !== value) unrestored.push(full.slice(PREFIX.length))
+    }
+    const cause = error instanceof Error ? error.message : 'unknown error'
+    if (unrestored.length)
+      throw new SnapshotError(
+        `Import failed while writing to browser storage (${cause}) and rollback could not restore: ${unrestored.join(', ')}. Those entries may be missing or incomplete — re-import from a snapshot file to recover.`,
+      )
     throw new SnapshotError(
-      `Import failed while writing to browser storage (${error instanceof Error ? error.message : 'unknown error'}); existing project data was restored.`,
+      `Import failed while writing to browser storage (${cause}); existing project data was restored and verified.`,
     )
   }
 }
