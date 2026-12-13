@@ -38,6 +38,7 @@ import {
   type ScreenKind,
 } from './model'
 import {
+  AvatarImage,
   BrandMark,
   Dropdown,
   IconButton,
@@ -45,6 +46,7 @@ import {
   Modal,
   Tooth,
 } from './components/UI'
+import { completedStages, deployReadiness } from './stage-readiness'
 import { ScreenPreview } from './components/ClinicPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
 import { DesignWorkspace } from './components/DesignWorkspace'
@@ -318,6 +320,14 @@ function Workspace({
   const buildDone = !staleStages.includes(3) && tasks.every(Boolean)
   const testsDone = !staleStages.includes(4) && results.every((r) => r === true)
   const releaseCurrent = published && !staleStages.includes(5)
+  const doneStages = completedStages({
+    approved,
+    buildDone,
+    testsDone,
+    releaseCurrent,
+    staleStages,
+  })
+  const deploy = deployReadiness({ buildDone, testsDone, checks })
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -545,6 +555,17 @@ function Workspace({
       return
     }
     if (activeStage === 5) {
+      if (!releaseCurrent && !deploy.ready) {
+        if (deploy.firstIncompleteStage !== null) {
+          notify(
+            `Finish ${stages[deploy.firstIncompleteStage]} before deploying.`,
+          )
+          setStage(deploy.firstIncompleteStage)
+        } else {
+          notify('Complete the remaining preflight checks before deploying.')
+        }
+        return
+      }
       setDialog(releaseCurrent ? 'preview' : 'publish')
       return
     }
@@ -571,9 +592,11 @@ function Workspace({
     testsDone ? 'All test cases passed' : 'Test review in progress',
     releaseCurrent
       ? 'Release published'
-      : checks.every(Boolean)
+      : deploy.ready
         ? 'Ready to deploy'
-        : 'Review the preflight checklist',
+        : deploy.upstreamDone
+          ? 'Review the preflight checklist'
+          : 'Not ready to deploy',
   ][activeStage]
   const footerDescription = [
     'Review your ideas, then turn the product plan into an actionable task board.',
@@ -597,7 +620,9 @@ function Workspace({
       : 'Review the test results and resolve any outstanding issues.',
     releaseCurrent
       ? `Your ${environment.toLowerCase()} release record is available.`
-      : 'Review your configuration and publish the current version.',
+      : deploy.upstreamDone
+        ? 'Review your configuration and publish the current version.'
+        : 'Finish Development and Testing first — preflight reflects their real state.',
   ][activeStage]
   const actionLabel = [
     hasBoard && !boardStale ? 'Review task board' : 'Generate tasks & continue',
@@ -625,7 +650,11 @@ function Workspace({
       ? 'Publishing release...'
       : releaseCurrent
         ? 'Open release preview'
-        : `Publish to ${environment.toLowerCase()}`,
+        : deploy.ready
+          ? `Publish to ${environment.toLowerCase()}`
+          : deploy.firstIncompleteStage !== null
+            ? `Go to ${stages[deploy.firstIncompleteStage]}`
+            : 'Review preflight checks',
   ][activeStage]
   const busy =
     (activeStage === 1 && generating) ||
@@ -752,7 +781,7 @@ function Workspace({
             label="Open profile menu"
             align="right"
             className="avatar-button"
-            trigger={<img src="/images/avatar.jpg" alt={preferences.name} />}
+            trigger={<AvatarImage name={preferences.name} />}
           >
             {(close) => (
               <>
@@ -801,10 +830,10 @@ function Workspace({
                 onClick={() => navigateStage(i)}
                 aria-current={i === activeStage ? 'step' : undefined}
                 title={staleStages.includes(i) ? `${s} needs review for the updated plan` : undefined}
-                className={`stage-step ${i === activeStage ? 'active' : ''} ${approved.includes(i) && i !== activeStage ? 'complete' : ''}`}
+                className={`stage-step ${i === activeStage ? 'active' : ''} ${doneStages.has(i) && i !== activeStage ? 'complete' : ''}`}
               >
                 <span className="step-circle">
-                  {approved.includes(i) && i !== activeStage ? (
+                  {doneStages.has(i) && i !== activeStage ? (
                     <Check size={11} strokeWidth={2.8} />
                   ) : (
                     i + 1
@@ -814,7 +843,7 @@ function Workspace({
               </button>
               {i < stages.length - 1 && (
                 <i
-                  className={`step-connector ${i < activeStage ? 'complete' : ''}`}
+                  className={`step-connector ${doneStages.has(i) ? 'complete' : ''}`}
                 />
               )}
             </div>
@@ -940,7 +969,7 @@ function Workspace({
               releases={releases}
               publishing={publishing}
               published={releaseCurrent}
-              checks={checks}
+              checks={deploy.effectiveChecks}
               setChecks={setChecks}
               notify={notify}
             />

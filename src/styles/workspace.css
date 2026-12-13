@@ -633,7 +633,7 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  font-family: 'DM Sans', sans-serif;
+  font-family: 'DM Sans Variable', 'DM Sans', sans-serif;
   font-size: 9px;
 }
 .canvas-dimensions button:hover,
@@ -1066,7 +1066,8 @@
 }
 .toast {
   position: fixed;
-  bottom: 23px;
+  /* Above the approval/gate bar (~65px tall + margins) so they never overlap. */
+  bottom: 104px;
   left: 50%;
   transform: translateX(-50%);
   display: flex;
@@ -1851,4 +1852,21 @@
   .composer-wrap {
     padding-top: 5px;
   }
+}
+
+.avatar-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--lavender);
+  color: var(--purple-deep);
+  font-size: 11px;
+  font-weight: 700;
+}
+.image-placeholder {
+  background: linear-gradient(135deg, #e9e2f8, #d8cdf3);
+  min-height: 120px;
 }

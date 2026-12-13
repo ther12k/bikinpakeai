@@ -41,7 +41,7 @@ import {
   type TaskAssignee,
   type TaskStatus,
 } from '../planning'
-import { Dropdown, IconButton, MenuItem, Modal, SelectField } from './UI'
+import { AvatarImage, Dropdown, IconButton, MenuItem, Modal, SelectField } from './UI'
 
 type Props = {
   project: string
@@ -867,7 +867,7 @@ function Assignee({
 }) {
   return assignee === 'you' ? (
     <span className="task-assignee" title={name}>
-      <img src="/images/avatar.jpg" alt={name} />
+      <AvatarImage name={name} />
     </span>
   ) : assignee === 'agent' ? (
     <span className="task-assignee agent-assignee" title="Design Agent">

@@ -355,7 +355,7 @@ export function DevelopmentWorkspace({
         </div>
         <div className="panel-bottom-action">
           <button
-            className="primary-btn full-width"
+            className="secondary-btn full-width"
             disabled={running || count === tasks.length}
             onClick={run}
           >
@@ -683,7 +683,7 @@ export function TestingWorkspace({
             Run checks
           </button>
           {failed > 0 && (
-            <button className="primary-btn" disabled={running} onClick={fix}>
+            <button className="secondary-btn" disabled={running} onClick={fix}>
               <Sparkles size={13} />
               {running ? 'Working...' : 'Apply suggested fix'}
             </button>
@@ -858,6 +858,12 @@ export function DeployWorkspace({
                 <input
                   type="checkbox"
                   checked={checks[i]}
+                  disabled={i < 2}
+                  title={
+                    i < 2
+                      ? 'Derived from Development / Testing state'
+                      : undefined
+                  }
                   onChange={() =>
                     setChecks(checks.map((v, n) => (n === i ? !v : v)))
                   }

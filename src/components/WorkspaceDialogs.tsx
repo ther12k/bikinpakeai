@@ -25,7 +25,7 @@ import {
   type Screen,
   type ScreenKind,
 } from '../model'
-import { Modal, SelectField } from './UI'
+import { AvatarImage, Modal, SelectField } from './UI'
 
 export type Preferences = { name: string; grid: boolean; reduceMotion: boolean }
 export const defaultSettings = createInitialDesignSettings('clinic')
@@ -177,7 +177,7 @@ export function ShareDialog({
           </div>
         </label>
         <div className="share-owner">
-          <img src="/images/avatar.jpg" alt="Workspace owner" />
+          <AvatarImage name={name} />
           <span>
             <strong>{name}</strong>
             <small>Workspace owner</small>
@@ -427,7 +427,7 @@ export function PreferencesDialog({
         }}
       >
         <div className="profile-edit">
-          <img src="/images/avatar.jpg" alt="Your profile" />
+          <AvatarImage name={draft.name} />
           <div>
             <strong>Workspace profile</strong>
             <p>Local workspace owner</p>

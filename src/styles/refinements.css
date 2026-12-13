@@ -1,18 +1,11 @@
-@font-face {
-  font-family: 'Studio Serif';
-  src: url('/fonts/editorial-italic.ttf') format('truetype');
-  font-style: italic;
-  font-weight: 400;
-  font-display: swap;
-}
 .clinic-site:not(.modern-type) .clinic-hero h2 em {
-  font-family: 'Studio Serif', Georgia, serif;
+  font-family: 'Instrument Serif', Georgia, serif;
   font-size: 1.16em;
   letter-spacing: -0.1cqw;
 }
 .mini-hero em,
 .type-choices strong.editorial {
-  font-family: 'Studio Serif', Georgia, serif;
+  font-family: 'Instrument Serif', Georgia, serif;
 }
 .project-select strong {
   max-width: 160px;
