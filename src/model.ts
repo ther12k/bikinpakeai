@@ -92,14 +92,37 @@ export type Note = { id: string; text: string; time: string }
 export const makeId = () => Math.random().toString(36).slice(2, 10)
 export const nowTime = () =>
   new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+/**
+ * Session store of the latest value for every useStored key, shared across
+ * components. Storage writes can fail silently (quota/private browsing),
+ * so the newest value may exist only in memory — in whichever component
+ * edited it (e.g. tech-stack/environment-vars in WorkflowStages, not the
+ * Workspace). Export reads this store so child-component changes are
+ * never silently replaced by stale persisted values, and a remounting
+ * component re-reads the session value instead of stale storage.
+ */
+const sessionStore = new Map<string, unknown>()
+
+export function registerStoredValue(key: string, value: unknown): void {
+  sessionStore.set(key, value)
+}
+
+export function getStoredSessionState(): Record<string, unknown> {
+  return Object.fromEntries(sessionStore)
+}
+
 export function useStored<T>(key: string, initial: T) {
   const [value, setState] = useState<T>(() => {
+    if (sessionStore.has(key)) return sessionStore.get(key) as T
+    let resolved = initial
     try {
       const old = localStorage.getItem(`studio-v1:${key}`)
-      return old ? (JSON.parse(old) as T) : initial
+      if (old) resolved = JSON.parse(old) as T
     } catch {
-      return initial
+      resolved = initial
     }
+    sessionStore.set(key, resolved)
+    return resolved
   })
   const latest = useRef(value)
   const setValue = useCallback(
@@ -109,6 +132,7 @@ export function useStored<T>(key: string, initial: T) {
           ? (update as (previous: T) => T)(latest.current)
           : update
       latest.current = next
+      sessionStore.set(key, next)
       // Commit before navigating: a preview screen may unmount in the same event.
       try {
         localStorage.setItem(`studio-v1:${key}`, JSON.stringify(next))

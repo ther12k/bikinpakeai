@@ -181,6 +181,15 @@
 .project-create-actions button {
   min-height: 40px;
 }
+.project-create-import {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 18px;
+  color: #646273;
+  font-size: 12.5px;
+}
 .project-create-storage {
   margin-top: 12px;
   color: #646273;

@@ -1059,6 +1059,16 @@
   font-size: 11.5px;
   letter-spacing: -0.05px;
 }
+.approval-bar.not-ready {
+  border-color: #ecd9ae;
+  background: linear-gradient(100deg, #fdf6e3 0%, #fffdf6 35%, #fff 85%);
+}
+.approval-bar.not-ready .approval-icon {
+  background: #fbeecb;
+  color: #a97b12;
+  border-color: #ecd9ae;
+  box-shadow: 0 0 0 4px #fdf6e3;
+}
 .approval-bar.working .approval-icon {
   background: #ebe5f7;
   color: var(--purple);
@@ -1066,10 +1076,10 @@
 }
 .toast {
   position: fixed;
-  /* Above the approval/gate bar (~65px tall + margins) so they never overlap. */
-  bottom: 104px;
-  left: 50%;
-  transform: translateX(-50%);
+  /* Top-right below the header: never overlaps the approval bar or the
+     Design screen-overview strip at the bottom of the workspace. */
+  top: 64px;
+  right: 18px;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -1684,7 +1694,8 @@
   }
   .toast {
     font-size: 11px;
-    bottom: 13px;
+    top: 58px;
+    right: 12px;
     min-width: 220px;
   }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowRight,
   BookOpen,
@@ -7,6 +7,9 @@ import {
   CircleCheck,
   CloudCheck,
   Code2,
+  Download,
+  TriangleAlert,
+  Upload,
   FlaskConical,
   Folder,
   GitBranch,
@@ -26,6 +29,7 @@ import {
 import {
   createInitialDesignSettings,
   createInitialScreens,
+  getStoredSessionState,
   makeId,
   nowTime,
   stages,
@@ -47,6 +51,16 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import {
+  applyProjectSnapshot,
+  composeProjectSnapshot,
+  exportableSessionState,
+  migrateStoredProject,
+  serializeProjectSnapshot,
+  parseProjectSnapshot,
+  snapshotOverwritesProject,
+  SnapshotError,
+} from './project-snapshot'
 import { ScreenPreview } from './components/ClinicPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
 import { DesignWorkspace } from './components/DesignWorkspace'
@@ -127,6 +141,20 @@ export default function App() {
   const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
   const [creating, setCreating] = useState(isCreateProjectPage)
   const project = projects.includes(activeProject) ? activeProject : projects[0]
+  // Version gate BEFORE the workspace renders: an unsupported-version
+  // project must never become editable or exportable as v1. v0 state is
+  // stamped schemaVersion 1 here (lossless, shape unchanged).
+  const versionError = useMemo(() => {
+    if (!project) return ''
+    try {
+      migrateStoredProject(localStorage, project)
+      return ''
+    } catch (error) {
+      return error instanceof SnapshotError
+        ? error.message
+        : 'This project could not be opened.'
+    }
+  }, [project])
 
   useEffect(() => {
     const onPopState = () => setCreating(isCreateProjectPage())
@@ -164,6 +192,26 @@ export default function App() {
           showWorkspace()
         }}
       />
+    )
+  }
+  if (versionError) {
+    return (
+      <div className="shared-view">
+        <div className="shared-footer">
+          <BrandMark size={18} />
+          <span>{versionError}</span>
+        </div>
+        <div className="shared-footer">
+          {projects
+            .filter((name) => name !== project)
+            .map((name) => (
+              <button key={name} onClick={() => setProject(name)}>
+                Open {name}
+              </button>
+            ))}
+          <button onClick={openCreatePage}>Create or import a project</button>
+        </div>
+      </div>
     )
   }
   return (
@@ -327,7 +375,12 @@ function Workspace({
     releaseCurrent,
     staleStages,
   })
-  const deploy = deployReadiness({ buildDone, testsDone, checks })
+  const deploy = deployReadiness({
+    designApproved: approved.includes(2) && !staleStages.includes(2),
+    buildDone,
+    testsDone,
+    checks,
+  })
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -345,6 +398,88 @@ function Workspace({
     },
     [],
   )
+  const importInput = useRef<HTMLInputElement>(null)
+  const exportProject = () => {
+    // Compose from ACTIVE in-memory state: useStored swallows storage
+    // write failures, so re-reading storage could silently export stale
+    // data. composeProjectSnapshot checks the stored schema version
+    // first and writes nothing to storage.
+    let snapshot
+    let text
+    try {
+      snapshot = composeProjectSnapshot(localStorage, project, template, {
+        // Child-component state first (tech-stack, environment-vars,
+        // coding-agent, chat...): latest session values win over stale
+        // persisted ones when their storage writes failed.
+        ...exportableSessionState(getStoredSessionState(), project),
+        [`stage-v2-${project}`]: activeStage,
+        [`approved-v2-${project}`]: approved,
+        [`product-plan-${project}`]: plan,
+        [`task-board-${project}`]: boardTasks,
+        [`task-plan-version-${project}`]: generatedFingerprint,
+        [`plan-stage-review-${project}`]: staleStages,
+        [`screens-${project}`]: screens,
+        [`screen-${project}`]: current,
+        [`design-${project}`]: settings,
+        [`branches-${project}`]: branches,
+        [`branch-${project}`]: branch,
+        [`branch-snapshots-${project}`]: snapshots,
+        [`notes-${project}`]: notes,
+        [`tasks-${project}`]: tasks,
+        [`tests-${project}`]: results,
+        [`test-fix-${project}`]: fixed,
+        [`environment-${project}`]: environment,
+        [`releases-${project}`]: releases,
+        [`preflight-${project}`]: checks,
+        [`published-${project}`]: published,
+      })
+      // Validate the exact file bytes with the import parser (incl. the
+      // 5 MiB limit) before downloading or claiming success.
+      text = serializeProjectSnapshot(snapshot)
+    } catch (error) {
+      notify(
+        error instanceof SnapshotError
+          ? `Export failed: ${error.message}`
+          : 'Export failed: could not compose the snapshot.',
+      )
+      return
+    }
+    const blob = new Blob([text], {
+      type: 'application/json',
+    })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'}.bikinpakeai.json`
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    notify(`Exported ${project} as JSON (schema v${snapshot.schemaVersion})`)
+  }
+  const importProject = async (file: File) => {
+    try {
+      if (file.size > 5 * 1024 * 1024)
+        throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
+      const snapshot = parseProjectSnapshot(await file.text())
+      if (
+        snapshotOverwritesProject(localStorage, snapshot) &&
+        !window.confirm(
+          `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
+        )
+      ) {
+        notify('Import cancelled.')
+        return
+      }
+      applyProjectSnapshot(localStorage, snapshot)
+      // Reload so every stored-state hook re-reads the imported project.
+      window.location.reload()
+    } catch (error) {
+      notify(
+        error instanceof SnapshotError
+          ? `Import failed: ${error.message}`
+          : 'Import failed: could not read that file.',
+      )
+    }
+  }
   useEffect(() => {
     document.title = `${stageName} workspace · ${project} | bikinpakeai`
   }, [project, stageName])
@@ -622,7 +757,7 @@ function Workspace({
       ? `Your ${environment.toLowerCase()} release record is available.`
       : deploy.upstreamDone
         ? 'Review your configuration and publish the current version.'
-        : 'Finish Development and Testing first — preflight reflects their real state.',
+        : 'Finish the earlier stages first — preflight reflects their real state.',
   ][activeStage]
   const actionLabel = [
     hasBoard && !boardStale ? 'Review task board' : 'Generate tasks & continue',
@@ -719,9 +854,40 @@ function Workspace({
                 >
                   Create project
                 </MenuItem>
+                <div className="menu-divider" />
+                <MenuItem
+                  icon={Download}
+                  onClick={() => {
+                    close()
+                    exportProject()
+                  }}
+                >
+                  Export project JSON
+                </MenuItem>
+                <MenuItem
+                  icon={Upload}
+                  onClick={() => {
+                    close()
+                    importInput.current?.click()
+                  }}
+                >
+                  Import project JSON
+                </MenuItem>
               </>
             )}
           </Dropdown>
+          <input
+            ref={importInput}
+            type="file"
+            accept="application/json,.json"
+            aria-label="Import project JSON file"
+            hidden
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file) void importProject(file)
+            }}
+          />
           <Dropdown
             label="Switch branch"
             className="branch-select"
@@ -975,10 +1141,12 @@ function Workspace({
             />
           )}
         </div>
-        <div className={`approval-bar ${busy ? 'working' : ''}`}>
+        <div className={`approval-bar ${busy ? 'working' : ''} ${activeStage === 5 && !releaseCurrent && !deploy.ready ? 'not-ready' : ''}`}>
           <span className="approval-icon">
             {busy ? (
               <LoaderCircle size={22} className="spin" />
+            ) : activeStage === 5 && !releaseCurrent && !deploy.ready ? (
+              <TriangleAlert size={21} strokeWidth={2} />
             ) : (
               <Check size={23} strokeWidth={2} />
             )}

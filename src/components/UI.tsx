@@ -45,9 +45,19 @@ export function SafeImage({
   className?: string
 }) {
   const [failed, setFailed] = useState(false)
+  // A new src gets a fresh chance; a previous failure must not stick.
+  useEffect(() => setFailed(false), [src])
   if (failed) {
-    // Decorative placeholder: alt text must never leak into the layout.
-    return <div className={`${className ?? ''} image-placeholder`} aria-hidden="true" />
+    // Placeholder keeps the alt available to assistive tech without ever
+    // leaking raw alt text into the visual layout.
+    return (
+      <div
+        className={`${className ?? ''} image-placeholder`}
+        role={alt ? 'img' : undefined}
+        aria-label={alt || undefined}
+        aria-hidden={alt ? undefined : true}
+      />
+    )
   }
   return (
     <img src={src} alt={alt} className={className} onError={() => setFailed(true)} />

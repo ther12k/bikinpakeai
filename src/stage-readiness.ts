@@ -17,7 +17,11 @@ export function completedStages(input: {
   return done
 }
 
+export const PREFLIGHT_CHECK_COUNT = 5
+
 export function deployReadiness(input: {
+  /** Stage 3 approved for the current plan (M1T1 review follow-up). */
+  designApproved: boolean
   buildDone: boolean
   testsDone: boolean
   /** Stored preflight checkboxes; index 0/1 are derived, not trusted. */
@@ -28,19 +32,27 @@ export function deployReadiness(input: {
   firstIncompleteStage: number | null
   effectiveChecks: boolean[]
 } {
-  const upstreamDone = input.buildDone && input.testsDone
+  const upstreamDone = input.designApproved && input.buildDone && input.testsDone
   // "Production build is ready" and "UI test cases passed" are facts about
   // stages 4/5, so derive them instead of trusting stored checkboxes
-  // (the sample project used to seed all five as true).
-  const effectiveChecks = [
-    input.buildDone,
-    input.testsDone,
-    ...input.checks.slice(2),
-  ]
+  // (the sample project used to seed all five as true). A malformed stored
+  // checklist (wrong length from an old/imported state) is normalized to
+  // exactly five entries; missing manual checks count as not done.
+  const manual = Array.from(
+    { length: PREFLIGHT_CHECK_COUNT - 2 },
+    (_, i) => input.checks[2 + i] === true,
+  )
+  const effectiveChecks = [input.buildDone, input.testsDone, ...manual]
   return {
     upstreamDone,
     ready: upstreamDone && effectiveChecks.every(Boolean),
-    firstIncompleteStage: !input.buildDone ? 3 : !input.testsDone ? 4 : null,
+    firstIncompleteStage: !input.designApproved
+      ? 2
+      : !input.buildDone
+        ? 3
+        : !input.testsDone
+          ? 4
+          : null,
     effectiveChecks,
   }
 }
