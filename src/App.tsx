@@ -1108,6 +1108,10 @@ function Workspace({
               run={runImplementation}
               branch={branch}
               notify={notify}
+              boardTasks={boardTasks}
+              plan={plan}
+              screens={screens}
+              settings={settings}
             />
           )}
           {activeStage === 4 && (

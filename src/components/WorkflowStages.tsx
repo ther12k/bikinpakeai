@@ -44,6 +44,13 @@ import {
   type ScreenKind,
 } from '../model'
 import { BrowserChrome, IconButton, Modal, SelectField } from './UI'
+import {
+  buildHandoff,
+  renderHandoffMarkdown,
+  HANDOFF_FILENAME,
+  HANDOFF_MARKDOWN_FILENAME,
+} from '../handoff-contract'
+import type { BoardTask, ProjectPlan } from '../planning'
 import { ScreenPreview } from './ClinicPreview'
 
 type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
@@ -92,12 +99,20 @@ export function DevelopmentWorkspace({
   run,
   branch,
   notify,
+  boardTasks,
+  plan,
+  screens,
+  settings,
 }: Common & {
   tasks: boolean[]
   setTasks: (tasks: boolean[]) => void
   running: boolean
   run: () => void
   branch: string
+  boardTasks: BoardTask[]
+  plan: Pick<ProjectPlan, 'overview' | 'criteria'>
+  screens: Screen[]
+  settings: DesignSettings
 }) {
   const [agent, setAgent] = useStored('coding-agent', 'Claude Code')
   const [tab, setTab] = useState('Implementation')
@@ -118,6 +133,34 @@ export function DevelopmentWorkspace({
     'README.md': `# ${project}\n\nAn interactive local prototype. Open Design to preview the project screens.`,
     'api-spec.yaml': 'No external API is configured for this prototype.',
   }
+  const exportHandoff = (format: 'markdown' | 'json') => {
+    const handoff = buildHandoff({
+      project,
+      template,
+      agent,
+      branch,
+      stack,
+      plan,
+      boardTasks,
+      implementationTasks: implementationTasks.map((name, i) => ({
+        name,
+        done: Boolean(tasks[i]),
+      })),
+      screens,
+      settings,
+    })
+    const isJson = format === 'json'
+    const blob = new Blob(
+      [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
+      { type: isJson ? 'application/json' : 'text/markdown' },
+    )
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(blob)
+    link.download = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
+    link.click()
+    URL.revokeObjectURL(link.href)
+    notify(`Exported ${link.download} (${handoff.ctxId})`)
+  }
   return (
     <div className="workspace-grid development-grid">
       <aside className="panel repo-panel">
@@ -130,6 +173,7 @@ export function DevelopmentWorkspace({
           <div className="agent-options">
             {(
               [
+                ['Pi', SquareTerminal],
                 ['Claude Code', Sparkles],
                 ['Codex', Boxes],
                 ['OpenCode', Code2],
@@ -155,6 +199,25 @@ export function DevelopmentWorkspace({
             <GitBranch size={14} />
             {branch}
           </div>
+          <div className="section-eyebrow section-gap">AGENT HANDOFF</div>
+          <p className="handoff-note">
+            Export the approved plan, tasks, and design for {agent}. The agent
+            replies with <code>bikinpakeai-result.v1.json</code>.
+          </p>
+          <button
+            className="secondary-btn full-width"
+            onClick={() => exportHandoff('markdown')}
+          >
+            <FileText size={13} />
+            Download handoff.md
+          </button>
+          <button
+            className="secondary-btn full-width"
+            onClick={() => exportHandoff('json')}
+          >
+            <Braces size={13} />
+            Download bikinpakeai-handoff.v1.json
+          </button>
           <div className="section-eyebrow section-gap">TECH STACK</div>
           <dl className="stack-list">
             {stack.map((s, i) => (
@@ -312,10 +375,7 @@ export function DevelopmentWorkspace({
         <div className="panel-heading">
           <Activity size={16} />
           <h2>Agent activity</h2>
-          <span className="online-label">
-            <i />
-            Live
-          </span>
+          <span className="small-tag gray">Simulated</span>
         </div>
         <div className="workflow-padding">
           <div className="activity-feed">

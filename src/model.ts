@@ -126,22 +126,37 @@ export function useStored<T>(key: string, initial: T) {
   })
   const latest = useRef(value)
   const setValue = useCallback(
-    (update: SetStateAction<T>) => {
-      const next =
-        typeof update === 'function'
-          ? (update as (previous: T) => T)(latest.current)
-          : update
-      latest.current = next
-      sessionStore.set(key, next)
-      // Commit before navigating: a preview screen may unmount in the same event.
-      try {
-        localStorage.setItem(`studio-v1:${key}`, JSON.stringify(next))
-      } catch {
-        /* Storage is optional in private browsing. */
-      }
-      setState(next)
-    },
+    createStoredSetter(key, latest, setState, () => localStorage),
     [key],
   )
   return [value, setValue] as const
+}
+
+/**
+ * The useStored setter itself, extracted so it can be regression-tested
+ * under a throwing setItem (quota/private browsing): state, the latest
+ * ref, and the shared session store must still advance to the newest
+ * value even when persistence fails, so export carries the newest value.
+ */
+export function createStoredSetter<T>(
+  key: string,
+  latest: { current: T },
+  setState: (next: T) => void,
+  storage: () => Pick<Storage, 'setItem'>,
+) {
+  return (update: SetStateAction<T>) => {
+    const next =
+      typeof update === 'function'
+        ? (update as (previous: T) => T)(latest.current)
+        : update
+    latest.current = next
+    sessionStore.set(key, next)
+    // Commit before navigating: a preview screen may unmount in the same event.
+    try {
+      storage().setItem(`studio-v1:${key}`, JSON.stringify(next))
+    } catch {
+      /* Storage is optional in private browsing. */
+    }
+    setState(next)
+  }
 }

@@ -1,0 +1,99 @@
+{
+  "kind": "bikinpakeai-handoff",
+  "schemaVersion": 1,
+  "ctxId": "ctx-781a12a1",
+  "exportedAt": "2026-12-14T00:00:00.000Z",
+  "project": {
+    "id": "klinik-gigi",
+    "name": "Klinik Gigi",
+    "template": "clinic"
+  },
+  "agent": {
+    "preferred": "Pi",
+    "supported": [
+      "Pi",
+      "Claude Code",
+      "Codex",
+      "OpenCode"
+    ]
+  },
+  "repository": {
+    "suggestedSlug": "studio/klinik-gigi",
+    "branch": "main",
+    "stack": {
+      "Frontend": "React + Vite",
+      "Services": "Local services",
+      "Database": "Browser storage",
+      "Styling": "Tailwind CSS"
+    }
+  },
+  "plan": {
+    "overview": "A thoughtful digital home for Klinik Gigi.",
+    "acceptanceCriteria": [
+      "Patients can book in under two minutes"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "task-1",
+      "title": "Build booking flow",
+      "description": "Service, schedule, details, confirm.",
+      "status": "todo",
+      "priority": "High",
+      "area": "Development",
+      "assignee": "agent",
+      "acceptance": [
+        "Booking form validates input"
+      ],
+      "source": "Book an appointment"
+    }
+  ],
+  "implementation": [
+    {
+      "id": "impl-01",
+      "title": "Set up project and dependencies",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-02",
+      "title": "Build the public clinic screens",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    }
+  ],
+  "design": {
+    "settings": {
+      "accent": "#7250d5",
+      "typography": "Editorial",
+      "headline": "Expert care."
+    },
+    "screens": [
+      {
+        "id": "home",
+        "name": "Landing / Home",
+        "kind": "home"
+      },
+      {
+        "id": "booking",
+        "name": "Book Appointment",
+        "kind": "booking"
+      }
+    ]
+  },
+  "instructions": [
+    "You are implementing \"Klinik Gigi\" from a bikinpakeai handoff (ctx-781a12a1).",
+    "Read bikinpakeai-handoff.v1.json for the machine-readable task list; task ids are stable — report results against them.",
+    "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
+    "Run the project verification (typecheck, tests, build) and record every command with its real result.",
+    "Write bikinpakeai-result.v1.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 1, and ctxId \"ctx-781a12a1\".",
+    "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
+    "Never claim a task or check passed without having run it; report partial/failed honestly."
+  ],
+  "result": {
+    "filename": "bikinpakeai-result.v1.json",
+    "contract": "docs/HANDOFF-CONTRACT.md (bikinpakeai-result v1)"
+  }
+}

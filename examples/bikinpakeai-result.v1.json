@@ -1,0 +1,58 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 1,
+  "ctxId": "ctx-781a12a1",
+  "project": {
+    "name": "Klinik Gigi"
+  },
+  "agent": {
+    "name": "Pi"
+  },
+  "status": "completed",
+  "summary": "Booking flow implemented and verified.",
+  "tasks": [
+    {
+      "id": "task-1",
+      "status": "done",
+      "notes": "Form validation covered by tests."
+    },
+    {
+      "id": "impl-02",
+      "status": "done"
+    }
+  ],
+  "changedFiles": [
+    {
+      "path": "src/booking.tsx",
+      "change": "added"
+    },
+    {
+      "path": "src/App.tsx",
+      "change": "modified"
+    }
+  ],
+  "commit": {
+    "sha": "0123456789abcdef0123456789abcdef01234567",
+    "branch": "feat/booking"
+  },
+  "verification": [
+    {
+      "command": "bun run check",
+      "status": "passed"
+    },
+    {
+      "command": "bun test tests/",
+      "status": "passed",
+      "output": "all tests pass"
+    }
+  ],
+  "artifacts": [
+    {
+      "name": "booking screenshot",
+      "path": "shots/booking.png"
+    }
+  ],
+  "notes": [
+    "No backend changes."
+  ]
+}
