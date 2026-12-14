@@ -866,6 +866,13 @@ function Workspace({
         const freshRepo = request?.repoMatchRequired
           ? await liveRef.current.bridge?.refresh() ?? null
           : liveRef.current.bridge?.repo ?? null
+        // Strict records also re-verify the reported changed files
+        // against a fresh observed run diff (PR #17 S1b).
+        const freshDiff =
+          request?.repoMatchRequired && request.result
+            ? await liveRef.current.bridge?.fetchObservedDiff(request.result) ??
+              null
+            : null
         // Re-read identity + full gate AFTER the await, immediately
         // before persisting; edits during refresh must abort.
         const live = liveRef.current
@@ -887,6 +894,7 @@ function Workspace({
                 activeRunId: live.activeRunId,
               },
               freshRepo,
+              freshDiff,
             })
           : { ok: false as const, reason: 'publish request was superseded' }
         publishRequest.current = null

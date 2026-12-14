@@ -167,14 +167,37 @@ export function readWorkingDiff(repo: string): DiffSummary {
 }
 
 /** Observed diff of one commit already in the bound repo. The sha is
- * validated as hex and resolved by git; no other ref/path is accepted. */
-export function readCommitDiff(repo: string, sha: string) {
+ * validated as hex and resolved by git; no other ref/path is accepted.
+ * With `base` (PR #17 S1b) the observed diff is the whole run range
+ * base..head, so a multi-commit run's reported changed files are
+ * checked against everything the run changed, not just its last
+ * commit. `base: 'none'` is an explicit null base (new repository):
+ * the diff runs from the empty tree. Legacy results have no base and
+ * keep the single-commit diff. */
+export function readCommitDiff(repo: string, sha: string, base?: string) {
   if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error('invalid commit sha')
   const commit = git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).trim()
+  if (base === undefined) {
+    const diff = parseNumstat(
+      git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
+    )
+    return { commit, base: null as string | null, diff }
+  }
+  const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+  let baseCommit: string | null
+  let from: string
+  if (base === 'none') {
+    baseCommit = null
+    from = EMPTY_TREE
+  } else {
+    if (!/^[0-9a-f]{7,40}$/i.test(base)) throw new Error('invalid base sha')
+    baseCommit = git(repo, ['rev-parse', '--verify', `${base}^{commit}`]).trim()
+    from = baseCommit
+  }
   const diff = parseNumstat(
-    git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
+    git(repo, ['diff', '--numstat', '-z', `${from}..${commit}`, ...excludeResult]),
   )
-  return { commit, diff }
+  return { commit, base: baseCommit, diff }
 }
 
 export type ResultFileMeta = {
@@ -547,7 +570,15 @@ export function createBridge(options: BridgeOptions) {
       }
       if (req.method === 'GET' && url.pathname === '/api/repo/commit-diff') {
         try {
-          return json(readCommitDiff(repo, url.searchParams.get('sha') ?? ''), 200, origin)
+          return json(
+            readCommitDiff(
+              repo,
+              url.searchParams.get('sha') ?? '',
+              url.searchParams.get('base') ?? undefined,
+            ),
+            200,
+            origin,
+          )
         } catch {
           return json({ error: 'commit not found in bound repository' }, 404, origin)
         }

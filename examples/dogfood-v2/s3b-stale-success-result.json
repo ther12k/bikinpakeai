@@ -1,0 +1,45 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 3,
+  "ctxId": "ctx-a757ffe5",
+  "run": {
+    "runId": "run-88ffd187-3e58-4dbe-bd18-231da98ca53e",
+    "specDigest": "sha256:a8eac49d5848a60dd6282a341c918d94ad0cb509389f6836656bee7313fb5e8c",
+    "handoffDigest": "sha256:ac8fe993b77dd460a41240c2bad53a48cb9e940f915026764dd9f1ea622ccea6",
+    "baseCommit": "579dc3cb928bd420dfe3d9f6f413b30e6d38263a",
+    "headCommit": "24857c1f587d6c2776ff309467b8889d90457de7"
+  },
+  "project": {
+    "name": "Failed Alone Sample"
+  },
+  "agent": {
+    "name": "Codex"
+  },
+  "status": "completed",
+  "summary": "Removed broken.txt, added fix.txt",
+  "tasks": [],
+  "changedFiles": [
+    {
+      "path": "broken.txt",
+      "change": "deleted"
+    },
+    {
+      "path": "fix.txt",
+      "change": "added"
+    }
+  ],
+  "commit": {
+    "sha": "24857c1f587d6c2776ff309467b8889d90457de7",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "test -f fix.txt",
+      "status": "passed"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Dogfood v2 S3b: corrected run"
+  ]
+}

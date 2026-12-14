@@ -118,8 +118,11 @@ Start bridge → pair → bind repo → show branch → show HEAD
   the same spec, branch switches mid-run, missing/inconsistent commit
   references, uncommitted changes, bridge disconnect/reconnect.
 - Workspace shows actual git changes (observed) next to agent-reported
-  changed files; the two sets may legitimately differ and both are
-  labeled.
+  changed files. Since PR #17 the comparison gates evidence: Repo
+  matched requires the reported set to equal the observed run diff
+  (`/api/repo/commit-diff?sha=<head>&base=<base|none>`; legacy v1
+  omits `base` for the single-commit diff), and a mismatch is shown
+  with the differing paths instead of earning the label.
 - Handoff write (not yet implemented; bridge stays read-only):
   workspace may ask the bridge to write `handoff.md` /
   `bikinpakeai-handoff.v3.json` into the bound repo (named files only,

@@ -98,7 +98,19 @@ contradictory. When the export record is known, the recorded
 `baseCommit` (including explicit null) and observed `repositoryId`
 must also match before Repo matched is earned; when repository
 identity was not recorded at export, the match is labeled **partial
-run binding** (observed HEAD/tree only), never full. Evidence pins
+run binding** (observed HEAD/tree only), never full.
+Reported-vs-observed changed files are part of the match (PR #17
+S1b): the bridge-observed run diff (`baseCommit..headCommit` for v3,
+empty tree for an explicit null base, the single commit diff for
+legacy v1) must list exactly the result's reported `changedFiles`
+(result transport files excluded) before Repo matched is earned — a
+deliberately mismatched file list is blocked with the differing
+paths named, an unavailable observed diff fails closed, and a
+truncated diff is checked by file count only and labeled partial.
+Full binding requires this diff check; a pin earned without it stays
+partial (pins stored before PR #17 keep their recorded claim).
+Strict release recording re-verifies the reported files against a
+fresh observed diff. Evidence pins
 record the run binding, repository identity, binding completeness,
 and provenance (`run-v3` vs `legacy-v1`); legacy v1 results keep
 matching under the old rules with legacy provenance when no v3 run is

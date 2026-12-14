@@ -165,10 +165,25 @@ export type RepoMatch = {
  * the match can still be earned on observed HEAD/tree, but it is a
  * partial binding and is labeled as such, never as full.
  */
+/** Result transport files are never source changes; the bridge
+ * excludes them from observed diffs, so a result listing one does not
+ * count as a reported source change either. */
+const RESULT_TRANSPORT_FILES = new Set([
+  'bikinpakeai-result.v3.json',
+  'bikinpakeai-result.v1.json',
+])
+
 export function matchResultToRepo(
   result: ImportedResult,
   repo: RepoState,
   expected?: ExpectedRunBinding,
+  /** Bridge-observed diff for this run: base..head for v3 (empty tree
+   * when base is null), the single commit diff for legacy v1.
+   * `undefined` = caller did not fetch it (match stays partial and
+   * the reported file list is unverified); `null` = caller tried and
+   * it is unavailable, which fails closed — Repo matched must not be
+   * earned on an unverifiable reported file list (PR #17 S1b). */
+  observedDiff?: DiffSummary | null,
 ): RepoMatch {
   const reasons: string[] = []
   const bindingNotes: string[] = []
@@ -269,6 +284,57 @@ export function matchResultToRepo(
         'baseCommit equals headCommit but the result claims changed files on a clean tree — contradictory run binding',
       )
   }
+  // Reported-vs-observed changed files (PR #17 S1b): a result whose
+  // file list does not describe the observed run diff must not earn
+  // Repo matched, however correct its commit/run binding is. Before
+  // this check the comparison was display-only, so a deliberately
+  // mismatched result still matched.
+  if (observedDiff === undefined)
+    bindingNotes.push(
+      'observed run diff not checked — reported changed files are unverified',
+    )
+  else if (observedDiff === null)
+    reasons.push(
+      'observed run diff unavailable — reported changed files cannot be verified against the repository',
+    )
+  else {
+    const reported = [
+      ...new Set(
+        result.changedFiles
+          .map((f) => f.path)
+          .filter((p) => !RESULT_TRANSPORT_FILES.has(p)),
+      ),
+    ].sort()
+    if (observedDiff.truncated) {
+      // The visible list is capped; only the total count is provable.
+      if (observedDiff.totalFiles !== reported.length)
+        reasons.push(
+          `reported ${reported.length} changed file(s) != observed run diff ${observedDiff.totalFiles} file(s) (list truncated)`,
+        )
+      else
+        bindingNotes.push(
+          'observed run diff list truncated — reported changed files checked by count only',
+        )
+    } else {
+      const observed = [
+        ...new Set(observedDiff.files.map((f) => f.path)),
+      ].sort()
+      const onlyReported = reported.filter((p) => !observed.includes(p))
+      const onlyObserved = observed.filter((p) => !reported.includes(p))
+      if (onlyReported.length || onlyObserved.length)
+        reasons.push(
+          `reported changed files differ from observed run diff${
+            onlyReported.length
+              ? ` — only reported: ${onlyReported.join(', ')}`
+              : ''
+          }${
+            onlyObserved.length
+              ? ` — only observed: ${onlyObserved.join(', ')}`
+              : ''
+          }`,
+        )
+    }
+  }
   const binding: RunBindingCompleteness =
     bindingNotes.length === 0 ? 'full' : 'partial'
   if (!result.commit) {
@@ -337,6 +403,10 @@ export const createPin = (
   result: ImportedResult,
   repo: RepoState,
   expected?: ExpectedRunBinding,
+  /** The observed run diff the match was earned against (PR #17
+   * S1b). A pin earned without it — or against a truncated diff
+   * checked by count only — is partial, never full. */
+  observedDiff?: DiffSummary | null,
 ): EvidencePin => ({
   project,
   ctxId: result.ctxId,
@@ -350,7 +420,9 @@ export const createPin = (
     result.schemaVersion === 3 &&
     expected?.runId === result.run.runId &&
     expected.baseCommit !== undefined &&
-    Boolean(expected.repositoryId)
+    Boolean(expected.repositoryId) &&
+    Boolean(observedDiff) &&
+    !observedDiff!.truncated
       ? 'full'
       : 'partial',
   ...(expected && 'repositoryId' in expected
@@ -442,7 +514,12 @@ export function evidenceLabel(input: {
       ? Boolean(
           input.activeRun.repositoryId &&
             input.pin.runId === input.activeRun.runId &&
-            input.pin.repoId === input.activeRun.repositoryId,
+            input.pin.repoId === input.activeRun.repositoryId &&
+            // A pin earned without a verified observed diff (PR #17
+            // S1b) stays partial; the export record alone cannot
+            // upgrade it. Pins stored before PR #17 carry their
+            // earned 'full' claim and are grandfathered as recorded.
+            input.pin.binding === 'full',
         )
       : input.pin.binding === 'full'
     return {
@@ -450,10 +527,10 @@ export function evidenceLabel(input: {
       stale: false,
       binding: full ? 'full' : 'partial',
       bindingNote: full
-        ? 'full run binding (run, base, and repository checked against the export record)'
+        ? 'full run binding (run, base, and repository checked against the export record; reported changed files verified against the observed run diff)'
         : input.pin.provenance === 'legacy-v1'
           ? 'partial binding — legacy v1 result, no run binding; Repo matched binds the observed HEAD/tree only'
-          : 'partial run binding — repository identity was not recorded at export, so Repo matched binds the observed HEAD/tree only',
+          : 'partial run binding — repository identity was not recorded at export and/or the observed run diff was not fully verified, so Repo matched binds the observed HEAD/tree only',
     }
   }
   // Had a match for this exact run but the pin no longer describes the
