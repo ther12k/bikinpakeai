@@ -1,0 +1,276 @@
+/* Mobile pass (PR #13): imported last so these rules win at small widths.
+   Layout only — no behavior or gate changes. Target: 360–430px phones,
+   no clipped panels, touch targets >= 40px, panels stack. */
+@media (max-width: 650px) {
+  /* Header: keep every control on-screen and tappable */
+  .topbar {
+    gap: 8px;
+  }
+  .brand-lockup > span {
+    display: none;
+  }
+  .project-tools {
+    min-width: 0;
+    flex: 1;
+  }
+  .project-select {
+    min-width: 0;
+    max-width: 42vw;
+    min-height: 40px;
+  }
+  .branch-select {
+    min-height: 40px;
+  }
+  .share-btn,
+  .avatar-button {
+    min-height: 40px;
+    min-width: 40px;
+    flex: none;
+  }
+
+  /* Stepper: full-width, tappable steps */
+  .stage-nav {
+    height: auto;
+    min-height: 57px;
+    padding: 4px 8px;
+  }
+  .stage-step {
+    min-height: 44px;
+    flex: 1;
+    justify-content: center;
+  }
+  .step-connector {
+    width: 8px;
+    flex: none;
+  }
+
+  /* Touch targets */
+  .primary-btn,
+  .secondary-btn,
+  .small-btn,
+  .icon-btn,
+  .approval-button {
+    min-height: 40px;
+  }
+  .workspace-switcher button,
+  .work-tabs > button {
+    min-height: 40px;
+  }
+  .work-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .work-tabs > button {
+    flex: none;
+  }
+  input:not([type='checkbox']):not([type='radio']),
+  select,
+  textarea {
+    min-height: 40px;
+    font-size: 16px; /* prevents iOS focus zoom */
+  }
+  .bridge-field input {
+    min-height: 44px;
+    padding: 10px 12px;
+  }
+
+  /* Approval bar stacks, CTA full width */
+  .approval-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .approval-button {
+    width: 100%;
+    justify-content: center;
+    min-height: 48px;
+  }
+
+  /* Development: repo/bridge panel stacks instead of clipping in 2 columns */
+  .repo-panel > .workflow-padding {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .repo-panel .agent-options {
+    grid-row: auto;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .agent-options button {
+    min-height: 44px;
+    font-size: 12px;
+    padding: 8px 10px;
+  }
+  .repo-panel .full-width {
+    min-height: 44px;
+    font-size: 12.5px;
+  }
+  .bridge-panel {
+    min-width: 0;
+  }
+  .activity-panel > .workflow-padding {
+    grid-template-columns: minmax(0, 1fr);
+    max-height: none;
+    overflow: visible;
+  }
+
+  /* Testing preview controls wrap */
+  .preview-probe-controls .inline-actions,
+  .test-cases-panel .flex-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .test-list > button {
+    min-height: 44px;
+  }
+
+  /* Deploy stacks; checklist single column */
+  .deploy-column:first-child {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .deploy-column .checklist-panel .scope-list {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .deploy-column .checklist-panel label {
+    font-size: 12px;
+    min-height: 32px;
+  }
+
+  /* Planning tabs + mind map targets */
+  .plan-view-tabs {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .branch-main-button {
+    min-height: 44px;
+  }
+  .mindmap-leaf {
+    min-height: 40px;
+  }
+  .branch-add-button {
+    width: 32px;
+    height: 32px;
+  }
+  .mindmap-zoom button {
+    min-width: 40px;
+    min-height: 40px;
+  }
+
+  /* Tasks filters wrap, rows tappable */
+  .board-filterbar,
+  .board-filters {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .mobile-board-tabs button,
+  .task-view-tabs button,
+  .plan-view-tabs button {
+    min-height: 40px;
+  }
+
+  /* Tables scroll within their panel instead of clipping */
+  .data-table {
+    display: block;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* Dialogs fit the viewport */
+  .modal-backdrop > * {
+    max-width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+  }
+}
+
+@media (max-width: 440px) {
+  .workspace-main {
+    padding: 0 12px 16px;
+  }
+  .stage-nav .stage-step {
+    font-size: 10px;
+    padding: 6px 2px;
+    gap: 3px;
+    min-height: 44px;
+  }
+  .project-select {
+    max-width: 36vw;
+  }
+  .share-btn {
+    padding: 0 10px;
+  }
+}
+
+@media (max-width: 650px) {
+  .board-filterbar .secondary-btn,
+  .board-filterbar .primary-btn,
+  .plan-toolbar-actions .secondary-btn,
+  .task-toolbar-actions .secondary-btn,
+  .task-toolbar-actions .primary-btn,
+  .canvas-toolbar button,
+  .zoom-button {
+    min-height: 40px;
+  }
+  .task-menu-button {
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .board-filters select,
+  .board-filters input {
+    min-height: 40px;
+  }
+}
+
+
+/* Phone idea list under the mind map (unscaled touch targets) */
+.mindmap-mobile-list {
+  display: none;
+}
+@media (max-width: 650px) {
+  .mindmap-mobile-list {
+    display: block;
+    padding: 12px 14px 4px;
+  }
+  .mindmap-mobile-branch {
+    margin-bottom: 14px;
+  }
+  .mindmap-mobile-branch-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .mindmap-mobile-branch-head .secondary-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .mindmap-mobile-item {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    text-align: left;
+    padding: 10px 12px;
+    margin-bottom: 6px;
+    border: 1px solid var(--line, #ddd6e8);
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 650px) {
+  .workspace-grid.planning-v2 {
+    height: auto;
+  }
+  .planning-v2 > .planning-canvas-panel {
+    height: auto;
+  }
+  .planning-canvas-panel .mindmap-viewport {
+    flex: none;
+    height: 400px;
+  }
+  .expanded-mindmap .mindmap-mobile-list {
+    display: none;
+  }
+}
