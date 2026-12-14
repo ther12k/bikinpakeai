@@ -105,14 +105,22 @@ empty tree for an explicit null base, the single commit diff for
 legacy v1) must list exactly the result's reported `changedFiles`
 (result transport files excluded) before Repo matched is earned — a
 deliberately mismatched file list is blocked with the differing
-paths named, an unavailable observed diff fails closed, and a
-truncated diff is checked by file count only and labeled partial.
-Full binding requires this diff check; a pin earned without it stays
-partial (pins stored before PR #17 keep their recorded claim).
-Strict release recording re-verifies the reported files against a
-fresh observed diff. Evidence pins
-record the run binding, repository identity, binding completeness,
-and provenance (`run-v3` vs `legacy-v1`); legacy v1 results keep
+paths named, and an unavailable observed diff fails closed. The
+bridge returns the complete observed path set computed before its
+display cap, so a truncated display list still verifies exactly;
+without that set (old bridge / over cap) verification degrades to
+visible-subset + count only — a same-count visible mismatch blocks,
+the match is partial, no pin is earned, and a strict release is
+held. Full binding requires complete path verification. A recheck
+proving a path mismatch revokes the pin (evidence returns to Agent
+reported); a count-only/unavailable recheck downgrades the stored
+claim to partial. Strict release recording re-verifies the reported
+files completely against a fresh bracketed snapshot (repo → diff →
+repo observations must agree, diff identity exact incl. explicit
+null base = empty-tree diff). Evidence pins (pinVersion 2) record
+the run binding, repository identity, binding completeness,
+provenance (`run-v3` vs `legacy-v1`), result schema version, and
+path verification; legacy v1 results keep
 matching under the old rules with legacy provenance when no v3 run is
 active — missing identity is never fabricated. The earlier v1.1 sketch below
 is superseded by v3 (there is no contract v2; 2 is the snapshot

@@ -978,6 +978,25 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(
       isValidStoredEntry('evidence-pin', { ...pin, repositoryId: 42 }),
     ).toBe(false)
+    // Pin v2: provenance/schemaVersion/pathVerification cross-checked;
+    // a v2 'full' claim requires complete path verification.
+    const pinV2 = {
+      ...pin, pinVersion: 2, schemaVersion: 3,
+      pathVerification: 'complete',
+    }
+    expect(isValidStoredEntry('evidence-pin', pinV2)).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, pathVerification: 'count-only',
+    })).toBe(false) // full + count-only cannot be stored/imported
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, binding: 'partial', pathVerification: 'count-only',
+    })).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, schemaVersion: 1,
+    })).toBe(false) // schema 1 cannot carry run-v3 provenance
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, pathVerification: 'verified-ish',
+    })).toBe(false)
   })
 })
 

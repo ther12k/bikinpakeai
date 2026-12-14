@@ -754,7 +754,23 @@ function checkEntry(base: string, key: string, value: unknown): void {
               value.repositoryId.trim().length > 0)) &&
           (value.binding === undefined ||
             value.binding === 'full' ||
-            value.binding === 'partial'))
+            value.binding === 'partial') &&
+          // Pin v2 provenance/version cross-check (Dot PR #17 P2):
+          // schemaVersion must agree with provenance, pathVerification
+          // must be a known value, and a 'full' claim on a v2 pin
+          // requires complete path verification. Absent fields are
+          // pre-v2 pins, grandfathered as recorded.
+          (value.pinVersion === undefined || value.pinVersion === 2) &&
+          (value.schemaVersion === undefined ||
+            (value.schemaVersion === 3 && value.provenance === 'run-v3') ||
+            (value.schemaVersion === 1 &&
+              value.provenance === 'legacy-v1')) &&
+          (value.pathVerification === undefined ||
+            ['complete', 'count-only', 'unchecked', 'unavailable', 'mismatch']
+              .includes(value.pathVerification as string)) &&
+          (value.pinVersion !== 2 ||
+            value.binding !== 'full' ||
+            value.pathVerification === 'complete'))
       if (value !== null &&
         (!isRecord(value) ||
           !['project', 'ctxId', 'resultId', 'repoId', 'branch', 'head', 'observedAt']

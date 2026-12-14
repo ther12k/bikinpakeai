@@ -3,42 +3,49 @@
     "scenario": "S1b non-empty diff match (identity-only (script-written result, agent Codex))",
     "pass": true,
     "head": "6c9bddcca8895f1eda6d3529896de41a9e8b33f5",
-    "ctxId": "ctx-e0d599b0"
+    "ctxId": "ctx-e0d599b0",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "S1b deliberate mismatch blocked",
     "pass": true,
     "head": "6c9bddcca8895f1eda6d3529896de41a9e8b33f5",
-    "ctxId": "ctx-e0d599b0"
+    "ctxId": "ctx-e0d599b0",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "S1b drift downgrades evidence",
     "pass": true,
     "head": "762062ba72cacade930aaafa5fd0a1c7f751cf75",
-    "ctxId": "ctx-e0d599b0"
+    "ctxId": "ctx-e0d599b0",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "S3b failed-alone Deploy hold",
     "pass": true,
     "head": "579dc3cb928bd420dfe3d9f6f413b30e6d38263a",
-    "ctxId": "ctx-a757ffe5"
+    "ctxId": "ctx-a757ffe5",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "S3b corrected clears hold",
     "pass": true,
     "head": "24857c1f587d6c2776ff309467b8889d90457de7",
-    "ctxId": "ctx-a757ffe5"
+    "ctxId": "ctx-a757ffe5",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "S3b stale success cannot override newer failure",
     "pass": true,
     "head": "58d6062408dfb959f027d99ebedda40d56217198",
-    "ctxId": "ctx-a757ffe5"
+    "ctxId": "ctx-a757ffe5",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   },
   {
     "scenario": "Manual workflow functional (explicit manual mode)",
     "pass": true,
     "head": "58d6062408dfb959f027d99ebedda40d56217198",
-    "ctxId": "ctx-a757ffe5"
+    "ctxId": "ctx-a757ffe5",
+    "agentExecution": "script-written (Codex identity only; no real Codex exec)"
   }
 ]

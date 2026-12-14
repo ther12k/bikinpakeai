@@ -161,6 +161,46 @@ describe('release record flow decision', () => {
       },
     }).ok).toBe(false)
   })
+  test('strict release held on count-only evidence; complete path set under truncated display records', () => {
+    // Result reports two files; fresh diff display is truncated.
+    const twoFiles = {
+      ...result,
+      changedFiles: [
+        { path: 'src/a.ts', change: 'modified' },
+        { path: 'src/b.ts', change: 'added' },
+      ],
+    } as unknown as ImportedResult
+    const req = request({ result: twoFiles })
+    const cur = { ...current, resultId: resultId(twoFiles) }
+    const visible = [{ path: 'src/a.ts', additions: 1, deletions: 0, binary: false }]
+    // Count-only (visible subset + count agree, no complete set):
+    // partial match, but strict release is HELD (Dot PR #17 P2).
+    const held = decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: visible, totalFiles: 2, additions: 2, deletions: 0,
+        truncated: true,
+      },
+    })
+    expect(held.ok).toBe(false)
+    if (!held.ok) expect(held.reason).toContain('count-only')
+    // Same-count visible mismatch fails the fresh match outright.
+    expect(decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: [{ path: 'src/evil.ts', additions: 1, deletions: 0, binary: false }],
+        totalFiles: 2, additions: 2, deletions: 0, truncated: true,
+      },
+    }).ok).toBe(false)
+    // Truncated display WITH complete path set: fully re-verified.
+    expect(decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: visible, paths: ['src/a.ts', 'src/b.ts'],
+        totalFiles: 2, additions: 2, deletions: 0, truncated: true,
+      },
+    })).toEqual({ ok: true, evidenceLabel: 'Repo matched' })
+  })
   test('identity drift since click aborts', () => {
     for (const drift of [
       { env: 'Staging' }, { branch: 'feat/x' }, { ctxId: 'ctx-87654321' },

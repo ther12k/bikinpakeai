@@ -218,6 +218,11 @@ describe('parseNumstat', () => {
     expect(capped.totalFiles).toBe(250)
     expect(capped.truncated).toBe(true)
     expect(capped.additions).toBe(250)
+    // Complete path set is computed before the display cap, so a
+    // truncated display list can still be verified exactly.
+    expect(capped.paths).toHaveLength(250)
+    expect(capped.paths).toContain('f249.txt')
+    expect(diff.paths?.sort()).toEqual(['a.txt', 'img.png', 'new.txt'])
   })
 })
 

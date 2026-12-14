@@ -20,10 +20,12 @@ Notes, honestly:
 
 - Additional CLI agent family: a real `codex exec` run was attempted
   against the S1b handoff but could not run in this environment
-  (`ERROR: Missing environment variable: CCS_API_KEY`), so the S1b
-  result is **script-written with agent identity `Codex`** — identity
-  exercised, not a real Codex execution. Pi and Muse were the
-  M2 families. Codex/OpenCode identity validation is also covered in
+  (`ERROR: Missing environment variable: CCS_API_KEY`). **Every
+  dogfood-v2 result file is script-written with agent identity
+  `Codex`** (S1b and S3b alike) — identity exercised, not a real
+  Codex execution; `results.json` records this per scenario as
+  `agentExecution`. Pi and Muse were the M2 families.
+  Codex/OpenCode identity validation is also covered in
   `tests/evidence-closure.test.ts`.
 - S1b exposed a real bug, fixed in this PR: reported-vs-observed
   `changedFiles` comparison was display-only, so a mismatched result

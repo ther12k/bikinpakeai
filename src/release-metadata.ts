@@ -262,17 +262,25 @@ export function decideRecordRelease(input: {
         ok: false,
         reason: 'strict release needs a fresh bridge observation of the captured run',
       }
-    if (
-      !matchResultToRepo(
-        request.result,
-        input.freshRepo,
-        request.expectedBinding,
-        input.freshDiff,
-      ).matched
+    const freshMatch = matchResultToRepo(
+      request.result,
+      input.freshRepo,
+      request.expectedBinding,
+      input.freshDiff,
     )
+    if (!freshMatch.matched)
       return {
         ok: false,
         reason: 'fresh repo observation no longer matches the captured run',
+      }
+    // Strict release requires COMPLETE path verification (Dot PR #17
+    // P2): a truncated diff checked by visible subset + count only
+    // may hold a partial match, but it is not re-verified evidence
+    // and must not record a strict Repo matched release.
+    if (freshMatch.pathVerification !== 'complete')
+      return {
+        ok: false,
+        reason: `strict release held: reported changed files were verified by ${freshMatch.pathVerification} only, not completely against the observed run diff`,
       }
     return { ok: true, evidenceLabel: 'Repo matched' }
   }

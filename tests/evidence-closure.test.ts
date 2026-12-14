@@ -18,6 +18,9 @@ import {
   evidenceLabel,
   expectedBindingFromRecord,
   matchResultToRepo,
+  reconcilePin,
+  sameRepoObservation,
+  verifyReportedPaths,
   type DiffSummary,
   type RepoState,
 } from '../src/bridge-evidence'
@@ -128,10 +131,14 @@ const repo = (over: Partial<RepoState> = {}): RepoState => ({
 
 const diffOf = (paths: string[], over: Partial<DiffSummary> = {}): DiffSummary => ({
   files: paths.map((path) => ({ path, additions: 3, deletions: 1, binary: false })),
+  paths: [...paths],
   totalFiles: paths.length,
   additions: paths.length * 3,
   deletions: paths.length,
   truncated: false,
+  commit: HEAD,
+  baseCommit: BASE,
+  baseKind: 'range',
   ...over,
 })
 
@@ -196,16 +203,143 @@ describe('S1b non-empty diff evidence', () => {
     ).toMatchObject({ label: 'Repo matched', binding: 'partial' })
   })
 
-  test('truncated observed diff: count mismatch blocks, equal count is partial', () => {
+  test('truncated diff: visible subset compared, count-only earns no pin, complete path set verifies exactly', () => {
     const expected = expectedBindingFromRecord(recordA)
-    const truncated = diffOf(['src/a.ts'], { totalFiles: 2, truncated: true })
-    const byCount = matchResultToRepo(resultA, repo(), expected, truncated)
-    expect(byCount).toMatchObject({ matched: true, binding: 'partial' })
+    // Display truncated, no complete path set: visible subset + count
+    // agree -> partial match, count-only, and NO pin is earned.
+    const countOnly = diffOf(['src/a.ts'], {
+      totalFiles: 2, truncated: true, paths: undefined,
+    })
+    const byCount = matchResultToRepo(resultA, repo(), expected, countOnly)
+    expect(byCount).toMatchObject({
+      matched: true, binding: 'partial', pathVerification: 'count-only',
+    })
     expect(byCount.bindingNotes.join(' ')).toContain('count only')
-    const wrongCount = diffOf(['src/a.ts'], { totalFiles: 5, truncated: true })
-    expect(matchResultToRepo(resultA, repo(), expected, wrongCount).matched).toBe(false)
-    const pin = createPin('Klinik Gigi', resultA, repo(), expected, truncated)
-    expect(pin.binding).toBe('partial')
+    expect(reconcilePin({
+      pin: null, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: countOnly,
+    })).toBeNull()
+    expect(createPin('Klinik Gigi', resultA, repo(), expected, countOnly))
+      .toMatchObject({ binding: 'partial', pathVerification: 'count-only' })
+    // Same count, visible path mismatch: blocked (Dot PR #17 P2
+    // regression — count equality must not hide a wrong visible set).
+    const sameCountWrongVisible = diffOf(['src/evil.ts'], {
+      totalFiles: 2, truncated: true, paths: undefined,
+    })
+    const blocked = matchResultToRepo(
+      resultA, repo(), expected, sameCountWrongVisible,
+    )
+    expect(blocked.matched).toBe(false)
+    expect(blocked.pathVerification).toBe('mismatch')
+    expect(blocked.reasons.join(' ')).toContain('only observed (visible): src/evil.ts')
+    // Wrong count still blocks.
+    const wrongCount = diffOf(['src/a.ts'], {
+      totalFiles: 5, truncated: true, paths: undefined,
+    })
+    expect(matchResultToRepo(resultA, repo(), expected, wrongCount).matched)
+      .toBe(false)
+    // Truncated display WITH the bridge complete path set (computed
+    // before the cap): exact verification, full binding, pin earned.
+    const completeSet = diffOf(['src/a.ts'], {
+      totalFiles: 2, truncated: true, paths: ['src/a.ts', 'src/b.ts'],
+    })
+    expect(matchResultToRepo(resultA, repo(), expected, completeSet))
+      .toMatchObject({
+        matched: true, binding: 'full', pathVerification: 'complete',
+      })
+    const pin = reconcilePin({
+      pin: null, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: completeSet,
+    })
+    expect(pin).toMatchObject({
+      binding: 'full', pinVersion: 2, schemaVersion: 3,
+      provenance: 'run-v3', pathVerification: 'complete',
+    })
+    // A hidden-path mismatch in the complete set blocks too.
+    const hiddenWrong = diffOf(['src/a.ts'], {
+      totalFiles: 2, truncated: true, paths: ['src/a.ts', 'src/hidden.ts'],
+    })
+    const hidden = matchResultToRepo(resultA, repo(), expected, hiddenWrong)
+    expect(hidden.matched).toBe(false)
+    expect(hidden.reasons.join(' ')).toContain('only observed: src/hidden.ts')
+  })
+
+  test('recheck mismatch revokes pin+evidence; count-only/unavailable recheck downgrades stored claim', () => {
+    const expected = expectedBindingFromRecord(recordA)
+    const pin = createPin('Klinik Gigi', resultA, repo(), expected, observed)
+    expect(pin).toMatchObject({
+      pinVersion: 2, schemaVersion: 3, provenance: 'run-v3',
+      pathVerification: 'complete', binding: 'full',
+    })
+    expect(evidenceLabel({ result: resultA, repo: repo(), pin, activeRun: recordA }))
+      .toMatchObject({ label: 'Repo matched', binding: 'full' })
+    // Recheck proves reported files mismatch: pin revoked, evidence
+    // back to Agent reported (not merely stale-restorable).
+    const revoked = reconcilePin({
+      pin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: diffOf(['src/a.ts', 'src/other.ts']),
+    })
+    expect(revoked).toBeNull()
+    expect(evidenceLabel({
+      result: resultA, repo: repo(), pin: revoked, activeRun: recordA,
+    }).label).toBe('Agent reported')
+    // Count-only recheck downgrades the stored claim to partial with
+    // the weaker verification recorded; full is never left standing.
+    const downgraded = reconcilePin({
+      pin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected,
+      observedDiff: diffOf(['src/a.ts'], {
+        totalFiles: 2, truncated: true, paths: undefined,
+      }),
+    })
+    expect(downgraded).toMatchObject({
+      binding: 'partial', pathVerification: 'count-only',
+      pinVersion: 2, schemaVersion: 3, provenance: 'run-v3',
+    })
+    expect(evidenceLabel({
+      result: resultA, repo: repo(), pin: downgraded, activeRun: recordA,
+    })).toMatchObject({ label: 'Repo matched', binding: 'partial' })
+    // Identical complete recheck keeps the pin object (no churn).
+    expect(reconcilePin({
+      pin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: observed,
+    })).toBe(pin)
+    // Unavailable recheck downgrades likewise; drift (dirty tree)
+    // leaves the pin stale-but-restorable, untouched.
+    expect(reconcilePin({
+      pin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: null,
+    })).toMatchObject({ binding: 'partial', pathVerification: 'unavailable' })
+    expect(reconcilePin({
+      pin, project: 'Klinik Gigi', result: resultA,
+      repo: repo({ dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }] }),
+      expected, observedDiff: observed,
+    })).toBe(pin)
+  })
+
+  test('diff identity is exact: head commit, base sha, explicit null base vs single-commit', () => {
+    // Wrong head commit in the diff identity.
+    expect(verifyReportedPaths(resultA, diffOf(['src/a.ts', 'src/b.ts'], {
+      commit: 'c'.repeat(40),
+    })).pathVerification).toBe('mismatch')
+    // Empty-tree (null base) diff cannot verify a baseCommit run,
+    // and a single-commit diff cannot verify a v3 run at all.
+    expect(verifyReportedPaths(resultA, diffOf(['src/a.ts', 'src/b.ts'], {
+      baseCommit: null, baseKind: 'empty-tree',
+    })).pathVerification).toBe('mismatch')
+    expect(verifyReportedPaths(resultA, diffOf(['src/a.ts', 'src/b.ts'], {
+      baseCommit: null, baseKind: 'single-commit',
+    })).pathVerification).toBe('mismatch')
+    expect(verifyReportedPaths(resultA, diffOf(['src/a.ts', 'src/b.ts'], {
+      baseCommit: 'c'.repeat(40),
+    })).pathVerification).toBe('mismatch')
+    // Bracketed strict snapshot observations must agree exactly.
+    expect(sameRepoObservation(repo(), repo())).toBe(true)
+    expect(sameRepoObservation(repo(), repo({ head: 'c'.repeat(40) }))).toBe(false)
+    expect(sameRepoObservation(repo(), repo({
+      dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }],
+    }))).toBe(false)
+    expect(sameRepoObservation(repo(), repo({ repoId: 'repo-2' }))).toBe(false)
   })
 
   test('subsequent repository drift downgrades matched evidence and re-blocks Deploy', () => {
@@ -258,14 +392,27 @@ describe('S1b non-empty diff evidence', () => {
     git('add', '.'); git('commit', '-m', 'run part 2')
     const head = git('rev-parse', 'HEAD')
     // Range diff sees all three files; single-commit diff only c.txt.
-    expect(readCommitDiff(dir, head, base).diff.files.map((f) => f.path).sort())
+    const range = readCommitDiff(dir, head, base)
+    expect(range.diff.files.map((f) => f.path).sort())
       .toEqual(['a.txt', 'b.txt', 'c.txt'])
-    expect(readCommitDiff(dir, head).diff.files.map((f) => f.path))
-      .toEqual(['c.txt'])
+    const single = readCommitDiff(dir, head)
+    expect(single.diff.files.map((f) => f.path)).toEqual(['c.txt'])
     // Explicit null base diffs from the empty tree (new repository).
-    expect(readCommitDiff(dir, head, 'none').diff.files.map((f) => f.path).sort())
+    const emptyTree = readCommitDiff(dir, head, 'none')
+    expect(emptyTree.diff.files.map((f) => f.path).sort())
       .toEqual(['a.txt', 'b.txt', 'c.txt'])
-    expect(readCommitDiff(dir, head, 'none').base).toBeNull()
+    expect(emptyTree.base).toBeNull()
+    // Diff identity + complete path set ride along for exact checks.
+    expect(range.diff).toMatchObject({
+      commit: head, baseCommit: base, baseKind: 'range',
+      paths: expect.arrayContaining(['a.txt', 'b.txt', 'c.txt']),
+    })
+    expect(emptyTree.diff).toMatchObject({
+      commit: head, baseCommit: null, baseKind: 'empty-tree',
+    })
+    expect(single.diff).toMatchObject({
+      commit: head, baseCommit: null, baseKind: 'single-commit',
+    })
     // Non-hex / unknown bases are refused, never treated as refs.
     expect(() => readCommitDiff(dir, head, 'main')).toThrow()
     expect(() => readCommitDiff(dir, head, 'f'.repeat(40))).toThrow()
@@ -473,28 +620,45 @@ describe('example artifacts replay / schema-drift guard', () => {
   })
 
   // Every committed dogfood artifact must still validate against the
-  // current contract, and every result must answer a committed
-  // handoff for the same project — schema drift fails here instead
-  // of silently rotting the evidence.
+  // current contract, and every v3 result must answer a committed
+  // handoff's EXACT run (runId + digests + base, not just ctxId —
+  // S3b handoffs share a ctx across runs) — schema drift fails here
+  // instead of silently rotting the evidence.
   for (const dir of ['dogfood-m2', 'dogfood-v2'] as const) {
-    test(`examples/${dir} artifacts validate and pair by ctxId`, () => {
+    test(`examples/${dir} artifacts validate and pair by exact run`, () => {
       const names = readdirSync(new URL(`../examples/${dir}/`, import.meta.url))
         .filter((n) => n.endsWith('.json') && n !== 'results.json')
       expect(names.length).toBeGreaterThan(0)
-      const handoffs = new Map<string, { project: string }>()
-      const results: { ctxId: string; project: string; name: string }[] = []
+      const handoffs = new Map<string, { project: string; run?: unknown }>()
+      const handoffCtx = new Set<string>()
+      const results: {
+        ctxId: string; project: string; name: string; run?: unknown
+      }[] = []
       for (const name of names) {
         const raw = readJson(`../examples/${dir}/${name}`)
         if (raw.kind === 'bikinpakeai-handoff') {
           const v = validateHandoff(raw)
           expect(v.ok, `${name}: ${v.ok ? '' : v.errors.join('; ')}`).toBe(true)
-          if (v.ok) handoffs.set(v.value.ctxId, { project: v.value.project.name })
+          if (v.ok) {
+            handoffCtx.add(v.value.ctxId)
+            if (v.value.schemaVersion === 3)
+              handoffs.set(v.value.run.runId, {
+                project: v.value.project.name,
+                run: {
+                  runId: v.value.run.runId,
+                  specDigest: v.value.run.specDigest,
+                  handoffDigest: v.value.run.handoffDigest,
+                  baseCommit: v.value.run.baseCommit,
+                },
+              })
+          }
         } else if (raw.kind === 'bikinpakeai-result') {
           const v = validateResult(raw)
           expect(v.ok, `${name}: ${v.ok ? '' : v.errors.join('; ')}`).toBe(true)
           if (v.ok)
             results.push({
               ctxId: v.value.ctxId, project: v.value.project.name, name,
+              run: v.value.schemaVersion === 3 ? v.value.run : undefined,
             })
         } else {
           throw new Error(`${dir}/${name}: unexpected kind ${raw.kind}`)
@@ -502,20 +666,59 @@ describe('example artifacts replay / schema-drift guard', () => {
       }
       expect(results.length).toBeGreaterThan(0)
       for (const r of results) {
-        const handoff = handoffs.get(r.ctxId)
-        expect(handoff, `${r.name} answers uncommitted ctx ${r.ctxId}`).toBeDefined()
-        expect(r.project).toBe(handoff!.project)
+        expect(handoffCtx.has(r.ctxId), `${r.name} answers uncommitted ctx ${r.ctxId}`).toBe(true)
+        if (r.run) {
+          const run = r.run as { runId: string; headCommit: string | null }
+          const handoff = handoffs.get(run.runId)
+          expect(handoff, `${r.name} answers uncommitted run ${run.runId}`).toBeDefined()
+          expect(r.project).toBe(handoff!.project)
+          // Exact run binding, not ctx-level pairing.
+          const { headCommit: _head, ...binding } = run as Record<string, unknown>
+          expect(binding).toEqual(handoff!.run as Record<string, unknown>)
+        }
       }
       // results.json summary must reference committed scenarios only.
       const summary = readJson(`../examples/${dir}/results.json`) as {
         scenario: string
         pass: boolean
         ctxId: string
+        agentExecution?: string
       }[]
       expect(Array.isArray(summary)).toBe(true)
       for (const entry of summary) {
         expect(entry.pass).toBe(true)
-        expect(handoffs.has(entry.ctxId)).toBe(true)
+        expect(handoffCtx.has(entry.ctxId)).toBe(true)
+      }
+      if (dir === 'dogfood-v2') {
+        // Honesty guard: every v2 result is script-written with Codex
+        // identity (real codex exec was unavailable); the summary
+        // must say so per scenario, never imply a real Codex run.
+        for (const entry of summary)
+          expect(entry.agentExecution).toContain('script-written')
+        const readme = readFileSync(
+          new URL('../examples/dogfood-v2/README.md', import.meta.url),
+          'utf8',
+        )
+        expect(readme).toContain('Every')
+        expect(readme).toContain('script-written with agent identity')
+        // S3b replay at artifact level: the stale success answers the
+        // corrected run, not the newer-failure run, and replaying it
+        // against the newer failure is rejected at import.
+        const stale = readJson('../examples/dogfood-v2/s3b-stale-success-result.json')
+        const newer = readJson('../examples/dogfood-v2/s3b-newer-failure-handoff.json')
+        expect(stale.run.runId).not.toBe(newer.run.runId)
+        const replay = applyResultImport({
+          text: JSON.stringify(stale),
+          expectedCtxId: newer.ctxId,
+          expectedSpecDigest: newer.run.specDigest,
+          expectedRunId: newer.run.runId,
+          expectedHandoffDigest: newer.run.handoffDigest,
+          expectedBaseCommit: newer.run.baseCommit,
+          projectName: newer.project.name,
+          boardTaskIds: [],
+          implementation: [],
+        })
+        expect(replay.ok).toBe(false)
       }
     })
   }
