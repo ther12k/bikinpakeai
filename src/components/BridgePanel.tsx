@@ -12,6 +12,8 @@ import {
   type StrictEvidence,
 } from '../bridge-evidence'
 import type { ImportedResult } from '../result-import'
+import { useStored } from '../model'
+import { projectKey } from '../storage-keys'
 
 export type BridgeConnection = {
   repo: RepoState | null
@@ -37,8 +39,16 @@ export function useBridgeConnection(
   importedResult: ImportedResult | null,
 ): BridgeConnection {
   const [repo, setRepo] = useState<RepoState | null>(null)
-  const [pin, setPin] = useState<EvidencePin | null>(null)
-  const [strict, setStrict] = useState<StrictEvidence>(null)
+  // Strict mode + pin persist per project (PR #10): the release gate
+  // must survive reload and the v1->v2 store migration. No token here.
+  const [pin, setPin] = useStored<EvidencePin | null>(
+    projectKey('evidence-pin', project),
+    null,
+  )
+  const [strict, setStrict] = useStored<StrictEvidence>(
+    projectKey('evidence-strict', project),
+    null,
+  )
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)

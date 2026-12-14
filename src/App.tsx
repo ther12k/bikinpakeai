@@ -33,6 +33,7 @@ import {
   getStoredSessionState,
   makeId,
   nowTime,
+  setStoredWriteListener,
   stages,
   themes,
   useStored,
@@ -57,16 +58,26 @@ import { parseProjectKey, projectKey } from './storage-keys'
 import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
 import { buildHandoff } from './handoff-contract'
 import {
-  applyProjectSnapshot,
   composeProjectSnapshot,
   exportableSessionState,
   assertStoredSchemaVersion,
   migrateStoredProject,
-  serializeProjectSnapshot,
-  parseProjectSnapshot,
   snapshotOverwritesProject,
   SnapshotError,
 } from './project-snapshot'
+import {
+  getBrowserStore,
+  migrateV1Projects,
+  parseAnySnapshot,
+  recordFromV1,
+  importV1CrossStore,
+  importV2CrossStore,
+  markPendingSync,
+  reconcileStoreToCache,
+  serializeSnapshotV2,
+  syncProjectToStore,
+  type ExportKind,
+} from './project-store'
 import { ScreenPreview } from './components/ClinicPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
 import { DesignWorkspace } from './components/DesignWorkspace'
@@ -147,6 +158,111 @@ function isCreateProjectPage() {
 
 export default function App() {
   const [shared] = useState(readSharedPreview)
+  // Project store v2 boot (PR #10): migrate v1 -> IndexedDB, hydrate
+  // store-only projects into the sync cache, THEN mount the shell.
+  // No useStored consumer may run before hydration (Gemini P2):
+  // projects/active/templates read on first mount would freeze the
+  // pre-hydration cache in state/sessionStore, hiding store-only
+  // projects until a second reload and risking stale overwrites.
+  // Failure leaves local data fully usable and is surfaced.
+  const [storeReady, setStoreReady] = useState(false)
+  const [storeNotice, setStoreNotice] = useState('')
+  useEffect(() => {
+    let cancelled = false
+    const timers = new Map<string, ReturnType<typeof setTimeout>>()
+    const syncSoon = (key: string, phase: 'intent' | 'persist-failed') => {
+      const parsed = parseProjectKey(key)
+      const name =
+        parsed?.project ??
+        (() => {
+          try {
+            return JSON.parse(localStorage.getItem('studio-v1:active-project') ?? '""')
+          } catch { return '' }
+        })()
+      if (!name) return
+      if (phase === 'persist-failed') {
+        if (!cancelled)
+          setStoreNotice('An edit could not be written to browser storage (it may be full); it is kept in this session only. Export a private backup to be safe.')
+        return
+      }
+      // Durable pending intent first, synchronously (the setter
+      // journals before writing the cache): a reload inside the
+      // debounce window must commit this edit cache -> IDB at boot,
+      // never let hydration overwrite it. If the intent write fails,
+      // rethrow so the setter aborts the cache write (Dot P2).
+      try {
+        markPendingSync(localStorage, name)
+      } catch (error) {
+        if (!cancelled)
+          setStoreNotice('Could not journal a pending edit (storage may be full); the change is kept in this session only and was not written to the local cache. Export a private backup to be safe.')
+        throw error
+      }
+      clearTimeout(timers.get(name))
+      timers.set(name, setTimeout(() => {
+        let template: ProjectTemplate = 'clinic'
+        try {
+          const templates = JSON.parse(localStorage.getItem('studio-v1:project-templates') ?? '{}')
+          template = templates[name] === 'blank' ? 'blank' : 'clinic'
+        } catch { /* default */ }
+        syncProjectToStore(localStorage, name, template).catch(() => {
+          if (!cancelled)
+            setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
+        })
+      }, 400))
+    }
+    ;(async () => {
+      try {
+        const store = getBrowserStore()
+        const report = await migrateV1Projects(localStorage, store)
+        const reconciled = await reconcileStoreToCache(localStorage, store)
+        const envReview = reconciled.envReview
+        if (cancelled) return
+        const notices: string[] = []
+        if (report.migrated.length)
+          notices.push(`Migrated ${report.migrated.length} project(s) to the v2 store (UUID + IndexedDB). Local v1 data is retained.`)
+        if (report.quarantined.length)
+          notices.push(`Migration quarantined ${report.quarantined.length} corrupt entr${report.quarantined.length === 1 ? 'y' : 'ies'} (${report.quarantined.map((q) => `${q.project}/${q.key}`).join(', ')}); originals retained locally.`)
+        if (reconciled.recovered.length)
+          notices.push(`Recovered pending edit(s) for ${reconciled.recovered.join(', ')} into the project store.`)
+        if (reconciled.conflicts.length)
+          notices.push(`Pending edit(s) conflicted with a newer project store version; kept both — pending copy saved as ${reconciled.conflicts.join(', ')}.`)
+        if (reconciled.failed.length)
+          notices.push(`Project store could not write the local cache for ${reconciled.failed.map((f) => f.name).join(', ')} (storage may be full); data is safe in IndexedDB and will retry next open.`)
+        if (envReview)
+          notices.push('Restored environment values are flagged for review before use.')
+        if (notices.length) setStoreNotice(notices.join(' '))
+      } catch {
+        if (!cancelled)
+          setStoreNotice('Project store (IndexedDB) unavailable; local data remains usable and export still works.')
+      } finally {
+        if (!cancelled) {
+          setStoredWriteListener(syncSoon)
+          setStoreReady(true)
+        }
+      }
+    })()
+    return () => { cancelled = true; setStoredWriteListener(null) }
+  }, [])
+  if (shared && shared.screens.length) return <SharedView data={shared} />
+  if (!storeReady)
+    return (
+      <div className="shared-view">
+        <div className="shared-footer">
+          <BrandMark size={18} />
+          <span>Opening project store…</span>
+        </div>
+      </div>
+    )
+  return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
+}
+
+function AppShell({
+  storeNotice,
+  setStoreNotice,
+}: {
+  storeNotice: string
+  setStoreNotice: (notice: string) => void
+}) {
   const [fallbackProjects] = useState(legacyProjects)
   const [projects, setProjects] = useStored('projects', fallbackProjects)
   const [activeProject, setProject] = useStored('active-project', '')
@@ -199,9 +315,18 @@ export default function App() {
     }
     setCreating(false)
   }
-  if (shared && shared.screens.length) return <SharedView data={shared} />
+  const notice = storeNotice ? (
+    <div className="store-notice" role="status">
+      <span>{storeNotice}</span>
+      <button aria-label="Dismiss store notice" onClick={() => setStoreNotice('')}>
+        <X size={13} />
+      </button>
+    </div>
+  ) : null
   if (creating || !project) {
     return (
+      <>
+      {notice}
       <CreateProjectPage
         projects={projects}
         onCancel={project ? () => {
@@ -215,6 +340,7 @@ export default function App() {
           showWorkspace()
         }}
       />
+      </>
     )
   }
   if (versionError) {
@@ -238,6 +364,8 @@ export default function App() {
     )
   }
   return (
+    <>
+    {notice}
     <Workspace
       key={project}
       project={project}
@@ -246,6 +374,7 @@ export default function App() {
       switchProject={setProject}
       openCreatePage={openCreatePage}
     />
+    </>
   )
 }
 function SharedView({ data }: { data: SharedPreview }) {
@@ -467,18 +596,22 @@ function Workspace({
     [],
   )
   const importInput = useRef<HTMLInputElement>(null)
-  const exportProject = () => {
-    // Compose from ACTIVE in-memory state: useStored swallows storage
-    // write failures, so re-reading storage could silently export stale
-    // data. composeProjectSnapshot checks the stored schema version
-    // first and writes nothing to storage.
-    let snapshot
-    let text
+  const exportProject = async (kind: ExportKind) => {
+    // Compose from ACTIVE in-memory state (useStored writes can fail
+    // silently), sync it into the v2 store under the project's stable
+    // UUID, then export a v2 snapshot: private backup (everything,
+    // warned) or shareable (secrets/globals excluded).
     try {
-      snapshot = composeProjectSnapshot(localStorage, project, template, {
-        // Child-component state first (tech-stack, environment-vars,
-        // coding-agent, chat...): latest session values win over stale
-        // persisted ones when their storage writes failed.
+      if (
+        kind === 'private-backup' &&
+        !window.confirm(
+          'Private backup includes environment values and workspace globals. Keep this file private. Continue?',
+        )
+      ) {
+        notify('Export cancelled.')
+        return
+      }
+      const snapshot = composeProjectSnapshot(localStorage, project, template, {
         ...exportableSessionState(getStoredSessionState(), project),
         [projectKey('stage-v2', project)]: activeStage,
         [projectKey('approved-v2', project)]: approved,
@@ -503,45 +636,73 @@ function Workspace({
         [projectKey('imported-result', project)]: importedResult,
         [projectKey('handoff-ctx', project)]: handoffCtx,
       })
-      // Validate the exact file bytes with the import parser (incl. the
-      // 5 MiB limit) before downloading or claiming success.
-      text = serializeProjectSnapshot(snapshot)
+      const store = getBrowserStore()
+      const registry = await store.registry()
+      const record = recordFromV1(snapshot, registry.byName[project])
+      await store.save(record)
+      const exported = await store.export(record.projectId, kind)
+      const text = serializeSnapshotV2(exported)
+      const blob = new Blob([text], { type: 'application/json' })
+      const url = URL.createObjectURL(blob)
+      const link = document.createElement('a')
+      link.href = url
+      link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'}.${kind}.bikinpakeai.json`
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(url), 1000)
+      notify(`Exported ${project} (${kind}, schema v2)`)
     } catch (error) {
       notify(
         error instanceof SnapshotError
           ? `Export failed: ${error.message}`
           : 'Export failed: could not compose the snapshot.',
       )
-      return
     }
-    const blob = new Blob([text], {
-      type: 'application/json',
-    })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${project.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'}.bikinpakeai.json`
-    link.click()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-    notify(`Exported ${project} as JSON (schema v${snapshot.schemaVersion})`)
   }
   const importProject = async (file: File) => {
     try {
       if (file.size > 5 * 1024 * 1024)
         throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
-      const snapshot = parseProjectSnapshot(await file.text())
-      if (
-        snapshotOverwritesProject(localStorage, snapshot) &&
-        !window.confirm(
-          `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
-        )
-      ) {
-        notify('Import cancelled.')
-        return
+      const parsed = parseAnySnapshot(await file.text())
+      const store = getBrowserStore()
+      if (parsed.version === 1) {
+        const snapshot = parsed.snapshot
+        if (
+          snapshotOverwritesProject(localStorage, snapshot) &&
+          !window.confirm(
+            `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
+          )
+        ) {
+          notify('Import cancelled.')
+          return
+        }
+        await importV1CrossStore(localStorage, store, snapshot)
+      } else {
+        let outcome = await importV2CrossStore(localStorage, store, parsed.snapshot)
+        if (outcome.status === 'overlap') {
+          const replace = window.confirm(
+            `"${outcome.existing.name}" already exists here. OK = replace it, Cancel = choose keep-both/skip.`,
+          )
+          if (replace) {
+            outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'replace')
+          } else if (
+            window.confirm('Keep both projects (imported copy gets a new name)? Cancel = skip import.')
+          ) {
+            outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'keep-both')
+          } else {
+            notify('Import skipped.')
+            return
+          }
+        }
+        if (outcome.status === 'skipped' || outcome.status === 'overlap') {
+          notify('Import skipped.')
+          return
+        }
+        const record = await store.load(outcome.projectId)
+        if (!record) throw new SnapshotError('Imported project could not be read back.')
+        if (record.envReviewRequired)
+          window.alert('Imported environment values are flagged for review before use.')
       }
-      applyProjectSnapshot(localStorage, snapshot)
       clearStoredSessionState()
-      // Reload so every stored-state hook re-reads the imported project.
       window.location.reload()
     } catch (error) {
       notify(
@@ -944,10 +1105,19 @@ function Workspace({
                   icon={Download}
                   onClick={() => {
                     close()
-                    exportProject()
+                    void exportProject('private-backup')
                   }}
                 >
-                  Export project JSON
+                  Export private backup (v2)
+                </MenuItem>
+                <MenuItem
+                  icon={Download}
+                  onClick={() => {
+                    close()
+                    void exportProject('shareable')
+                  }}
+                >
+                  Export shareable project (v2)
                 </MenuItem>
                 <MenuItem
                   icon={Upload}

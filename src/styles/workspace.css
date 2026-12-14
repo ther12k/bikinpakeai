@@ -1881,3 +1881,23 @@
   background: linear-gradient(135deg, #e9e2f8, #d8cdf3);
   min-height: 120px;
 }
+.store-notice {
+  position: fixed;
+  top: 64px;
+  left: 18px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  z-index: 100;
+  max-width: min(520px, calc(100vw - 30px));
+  background: #302b3d;
+  color: white;
+  padding: 11px 13px;
+  border-radius: 8px;
+  box-shadow: 0 4px 20px #2820332a;
+  font-size: 12px;
+}
+.store-notice button {
+  color: #b8afc2;
+  display: flex;
+}

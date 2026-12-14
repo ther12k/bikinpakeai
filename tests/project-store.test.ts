@@ -1,0 +1,744 @@
+import { expect, test } from 'bun:test'
+import {
+  MemoryBackend,
+  ProjectStoreImpl,
+  cleanupV1Source,
+  importV1CrossStore,
+  importV2CrossStore,
+  markPendingSync,
+  readPendingSync,
+  syncMarkerKey,
+  migrateV1Projects,
+  reconcileStoreToCache,
+  parseAnySnapshot,
+  parseSnapshotV2,
+  recordFromV1,
+  serializeSnapshotV2,
+  syncProjectToStore,
+  type ProjectRecord,
+} from '../src/project-store'
+import {
+  collectProjectSnapshot,
+  serializeProjectSnapshot,
+  type StorageLike,
+} from '../src/project-snapshot'
+import { projectKey } from '../src/storage-keys'
+
+class MemoryStorage implements StorageLike {
+  private map = new Map<string, string>()
+  quota = Number.POSITIVE_INFINITY
+  get length() { return this.map.size }
+  key(index: number) { return [...this.map.keys()][index] ?? null }
+  getItem(key: string) { return this.map.get(key) ?? null }
+  setItem(key: string, value: string) {
+    const next = new Map(this.map); next.set(key, value)
+    const bytes = [...next.entries()].reduce((n, [k, v]) => n + k.length + v.length, 0)
+    if (bytes > this.quota) throw new Error('QuotaExceededError')
+    this.map = next
+  }
+  bytes() { return [...this.map.entries()].reduce((n, [k, v]) => n + k.length + v.length, 0) }
+  removeItem(key: string) { this.map.delete(key) }
+}
+
+function seedV1(storage: MemoryStorage, name: string, branch = 'main') {
+  const set = (key: string, value: unknown) =>
+    storage.setItem(`studio-v1:${key}`, JSON.stringify(value))
+  const projects = JSON.parse(storage.getItem('studio-v1:projects') ?? '[]')
+  if (!projects.includes(name)) set('projects', [...projects, name])
+  set('active-project', name)
+  const templates = JSON.parse(storage.getItem('studio-v1:project-templates') ?? '{}')
+  set('project-templates', { ...templates, [name]: 'blank' })
+  const pk = (base: string) => projectKey(base, name)
+  set(pk('schema-version'), 1)
+  set(pk('stage-v2'), 3)
+  set(pk('approved-v2'), [0, 1, 2])
+  set(pk('product-plan'), { overview: name, requirements: [], flows: [], scope: [], criteria: [] })
+  set(pk('task-board'), [])
+  set(pk('task-plan-version'), 'fp')
+  set(pk('plan-stage-review'), [])
+  set(pk('screens'), [])
+  set(pk('screen'), '')
+  set(pk('design'), { accent: '#7250d5', typography: 'Modern', headline: '' })
+  set(pk('branches'), [branch])
+  set(pk('branch'), branch)
+  set(pk('branch-snapshots'), {})
+  set(pk('notes'), [{ id: 'n1', text: `note ${name}`, time: '9:00 AM' }])
+  set(pk('tasks'), [true])
+  set(pk('tests'), [true])
+  set(pk('test-fix'), false)
+  set(pk('environment'), 'Production')
+  set(pk('releases'), [])
+  set(pk('preflight'), [false, false, false, false, false])
+  set(pk('published'), false)
+  set(pk('environment-vars'), [{ key: 'API_URL', value: 'https://x' }])
+  set(pk('evidence-strict'), { project: name, resultId: 'run-abc' })
+  set(pk('evidence-pin'), {
+    project: name, ctxId: 'ctx-0123abcd', resultId: 'run-abc',
+    repoId: 'repo-1', branch, head: 'abc1234', changedPaths: [],
+    observedAt: '2026-12-14T00:00:00.000Z',
+  })
+  set('environment-vars', [{ key: 'GLOBAL_SECRET', value: 'shh' }])
+  set('coding-agent', 'Pi')
+}
+
+const newStore = (quota?: number) =>
+  new ProjectStoreImpl(new MemoryBackend(quota))
+
+test('migration: v1 projects get UUIDs, state + strict pin preserved, v1 retained, idempotent', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  seedV1(storage, 'snapshots-demo', 'feature')
+  const store = newStore()
+  const report = await migrateV1Projects(storage, store)
+  expect(report.migrated.map((m) => m.name).sort()).toEqual(['demo', 'snapshots-demo'])
+  expect(report.quarantined).toEqual([])
+  const list = await store.list()
+  expect(list).toHaveLength(2)
+  expect(list[0].projectId).not.toBe(list[1].projectId)
+  const demo = await store.load(list.find((p) => p.name === 'demo')!.projectId)
+  expect(demo!.state['branch']).toBe('main')
+  expect(demo!.state['evidence-strict']).toEqual({ project: 'demo', resultId: 'run-abc' })
+  expect((demo!.state['evidence-pin'] as { head: string }).head).toBe('abc1234')
+  expect(demo!.globals['environment-vars']).toEqual([{ key: 'GLOBAL_SECRET', value: 'shh' }])
+  // v1 source retained until explicit cleanup
+  expect(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)).toBe('"main"')
+  const again = await migrateV1Projects(storage, store)
+  expect(again.migrated).toEqual([])
+  expect(again.alreadyMigrated.sort()).toEqual(['demo', 'snapshots-demo'])
+  const cleaned = await cleanupV1Source(storage, store)
+  expect(cleaned.sort()).toEqual(['demo', 'snapshots-demo'])
+  expect(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)).toBeNull()
+  expect(await store.list()).toHaveLength(2)
+})
+
+test('migration: corrupt entry quarantined with report, other data migrates, v1 kept', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  storage.setItem(`studio-v1:${projectKey('notes', 'demo')}`, '{broken')
+  const store = newStore()
+  const report = await migrateV1Projects(storage, store)
+  expect(report.migrated).toHaveLength(1)
+  expect(report.quarantined).toEqual([
+    { project: 'demo', key: 'notes', reason: 'not valid JSON' },
+  ])
+  expect(storage.getItem(`studio-v1:${projectKey('notes', 'demo')}`)).toBe('{broken')
+})
+
+test('snapshot v2 round-trip: private keeps env, shareable strips secrets + globals', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const priv = await store.export(summary.projectId, 'private-backup')
+  expect(priv.exportKind).toBe('private-backup')
+  expect(priv.state['environment-vars']).toEqual([{ key: 'API_URL', value: 'https://x' }])
+  expect(priv.globals?.['environment-vars']).toBeDefined()
+  const shareable = await store.export(summary.projectId, 'shareable')
+  expect(shareable.state['environment-vars']).toBeUndefined()
+  expect(shareable.globals).toBeUndefined()
+  expect(JSON.stringify(shareable)).not.toContain('GLOBAL_SECRET')
+  // strict pin survives both (no token in it)
+  expect(shareable.state['evidence-strict']).toEqual({ project: 'demo', resultId: 'run-abc' })
+  const text = serializeSnapshotV2(priv)
+  const parsed = parseAnySnapshot(text)
+  expect(parsed.version).toBe(2)
+  const fresh = newStore()
+  const outcome = await fresh.import(parseSnapshotV2(text))
+  expect(outcome.status).toBe('imported')
+  if (outcome.status === 'imported') expect(outcome.envReviewRequired).toBe(true)
+  const restored = await fresh.load(summary.projectId)
+  expect(restored!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+})
+
+test('shareable snapshot smuggling secrets is rejected on import', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const shareable = await store.export(summary.projectId, 'shareable')
+  const tampered = {
+    ...shareable,
+    state: { ...shareable.state, 'environment-vars': [{ key: 'K', value: 'V' }] },
+  }
+  expect(() => parseSnapshotV2(JSON.stringify(tampered))).toThrow(/secrets/)
+})
+
+test('overlap: same UUID different content prompts; keep-both / replace / skip; retry idempotent', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  // identical re-import: already restored, no duplicate
+  expect((await store.import(snap)).status).toBe('already-restored')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const overlap = await store.import(changed)
+  expect(overlap.status).toBe('overlap')
+  expect((await store.import(changed, 'skip')).status).toBe('skipped')
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  const both = await store.import(changed, 'keep-both')
+  expect(both.status).toBe('imported')
+  expect(await store.list()).toHaveLength(2)
+  expect((await store.list()).map((p) => p.name).sort()).toEqual(['demo', 'demo (2)'])
+  const replaced = await store.import(changed, 'replace')
+  expect(replaced.status).toBe('imported')
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('other')
+})
+
+test('quota: oversized restore fails atomically, destination unchanged, retry after freeing works', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const source = newStore()
+  await migrateV1Projects(storage, source)
+  const [summary] = await source.list()
+  const snap = await source.export(summary.projectId, 'private-backup')
+  const tiny = newStore(64)
+  await expect(tiny.import(snap)).rejects.toThrow(/quota/i)
+  expect(await tiny.list()).toEqual([])
+  const roomy = newStore()
+  expect((await roomy.import(snap)).status).toBe('imported')
+})
+
+test('v1 snapshot import assigns UUID; importing twice prompts instead of overwriting', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const v1 = collectProjectSnapshot(storage, 'demo', 'blank')
+  const text = serializeProjectSnapshot(v1)
+  expect(parseAnySnapshot(text).version).toBe(1)
+  const store = newStore()
+  const first = recordFromV1(v1)
+  await store.save(first)
+  const second = recordFromV1(v1)
+  expect(second.projectId).not.toBe(first.projectId)
+  const snap2 = await store.export(first.projectId, 'private-backup')
+  const outcome = await store.import(
+    { ...snap2, project: { ...snap2.project, projectId: second.projectId } },
+  )
+  expect(outcome.status).toBe('overlap') // same name, different UUID
+})
+
+test('sync write-through keeps UUID stable across edits', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  const first = await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"feature"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["feature"]')
+  const second = await syncProjectToStore(storage, 'demo', 'blank', store)
+  expect(second.projectId).toBe(first.projectId)
+  expect(second.createdAt).toBe(first.createdAt)
+  expect((await store.load(first.projectId))!.state['branch']).toBe('feature')
+})
+
+test('future snapshot version rejected visibly', () => {
+  expect(() =>
+    parseAnySnapshot(JSON.stringify({ app: 'bikinpakeai', schemaVersion: 3 })),
+  ).toThrow(/Unsupported snapshot schema version 3/)
+})
+
+test('record validation rejects invalid state shapes', async () => {
+  const store = newStore()
+  const bad = {
+    projectId: '123e4567-e89b-42d3-a456-426614174000',
+    name: 'x', template: 'blank', schemaVersion: 2,
+    createdAt: '', updatedAt: '',
+    state: { branch: 42 }, globals: {},
+  } as unknown as ProjectRecord
+  await expect(store.save(bad)).rejects.toThrow(/invalid shape/)
+})
+
+
+test('cross-store: cache quota failure rolls IDB back (existing project, second step)', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, notes: [{ id: 'n2', text: 'x'.repeat(4000), time: 't' }] } }
+  storage.quota = storage.bytes() + 10
+  await expect(importV2CrossStore(storage, store, changed, 'replace')).rejects.toThrow(/rolled back/)
+  // IDB prior restored, cache unchanged
+  expect((await store.load(summary.projectId))!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('notes', 'demo')}`)!)).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+  // retry after freeing space succeeds both stores
+  storage.quota = Number.POSITIVE_INFINITY
+  expect((await importV2CrossStore(storage, store, changed, 'replace')).status).toBe('imported')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('notes', 'demo')}`)!)[0].id).toBe('n2')
+})
+
+test('cross-store: IDB quota failure leaves cache untouched; new project cache failure leaves no record', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const source = newStore()
+  await migrateV1Projects(storage, source)
+  const [summary] = await source.list()
+  const snap = await source.export(summary.projectId, 'private-backup')
+  const freshCache = new MemoryStorage()
+  const tinyStore = newStore(64)
+  await expect(importV2CrossStore(freshCache, tinyStore, snap)).rejects.toThrow(/quota/i)
+  expect(freshCache.length).toBe(0)
+  freshCache.quota = 10
+  const roomy = newStore()
+  await expect(importV2CrossStore(freshCache, roomy, snap)).rejects.toThrow(/rolled back/)
+  expect(await roomy.list()).toEqual([])
+  expect(freshCache.getItem('studio-v1:projects')).toBeNull()
+})
+
+test('cross-store v1: cache failure rolls IDB back', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const v1 = collectProjectSnapshot(storage, 'demo', 'blank')
+  const big = { ...v1, state: { ...v1.state, [projectKey('notes', 'demo')]: [{ id: 'n2', text: 'y'.repeat(4000), time: 't' }] } }
+  storage.quota = storage.bytes() + 10
+  await expect(importV1CrossStore(storage, store, big)).rejects.toThrow(/rolled back/)
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+})
+
+test('boot reconcile: IDB primary overwrites stale cache; quota failure reported + retry', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  record.state['branch'] = 'from-idb'
+  record.state['branches'] = ['from-idb']
+  record.updatedAt = new Date(Date.now() + 1000).toISOString()
+  await store.save(record)
+  storage.quota = storage.bytes() // any growth fails; branch value longer
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  storage.quota = Number.POSITIVE_INFINITY
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.hydrated).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('from-idb')
+  const again = await reconcileStoreToCache(storage, store)
+  expect(again.hydrated).toEqual([])
+})
+
+test('already-restored requires template + globals identical too', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const diffTemplate = { ...snap, project: { ...snap.project, template: 'clinic' as const } }
+  expect((await store.import(diffTemplate)).status).toBe('overlap')
+  const diffGlobals = { ...snap, globals: { ...snap.globals, 'coding-agent': 'Other' } }
+  expect((await store.import(diffGlobals)).status).toBe('overlap')
+})
+
+test('keep-both clone remaps evidence strict/pin identity to new name', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const outcome = await importV2CrossStore(storage, store, changed, 'keep-both')
+  expect(outcome.status).toBe('imported')
+  if (outcome.status !== 'imported') return
+  const clone = (await store.load(outcome.projectId))!
+  expect(clone.name).toBe('demo (2)')
+  expect(clone.state['evidence-strict']).toEqual({ project: 'demo (2)', resultId: 'run-abc' })
+  expect((clone.state['evidence-pin'] as { project: string }).project).toBe('demo (2)')
+  // cache materialized under new name with remapped strict (gate survives reload)
+  const cached = JSON.parse(storage.getItem(`studio-v1:${projectKey('evidence-strict', 'demo (2)')}`)!)
+  expect(cached).toEqual({ project: 'demo (2)', resultId: 'run-abc' })
+})
+
+// --- Dot re-review c589434: marker-only fault, rollback failure, pending edits ---
+
+function storageDump(storage: MemoryStorage): Record<string, string> {
+  const dump: Record<string, string> = {}
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)!
+    dump[key] = storage.getItem(key)!
+  }
+  return dump
+}
+
+class MarkerFailStorage extends MemoryStorage {
+  failMarker = false
+  onMarkerFail: (() => void) | null = null
+  override setItem(key: string, value: string) {
+    if (this.failMarker && key.includes('store-sync:')) {
+      this.onMarkerFail?.()
+      throw new Error('QuotaExceededError (marker only)')
+    }
+    super.setItem(key, value)
+  }
+}
+
+test('marker-only failure: cache restored exactly, IDB rollback verified (v2 replace + v1 + new)', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store) // prior marker exists
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const cacheBefore = storageDump(storage)
+  storage.failMarker = true
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/rolled back and verified/)
+  expect(storageDump(storage)).toEqual(cacheBefore) // new cache content NOT left behind
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  // v1 import, same fault
+  const v1 = collectProjectSnapshot(storage, 'demo', 'blank')
+  const v1Changed = { ...v1, state: { ...v1.state, [projectKey('branch', 'demo')]: 'v1-other', [projectKey('branches', 'demo')]: ['v1-other'] } }
+  await expect(importV1CrossStore(storage, store, v1Changed))
+    .rejects.toThrow(/rolled back and verified/)
+  expect(storageDump(storage)).toEqual(cacheBefore)
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  // new project into empty cache
+  const fresh = new MarkerFailStorage()
+  fresh.failMarker = true
+  const roomy = newStore()
+  await expect(importV2CrossStore(fresh, roomy, snap)).rejects.toThrow(/rolled back and verified/)
+  expect(fresh.length).toBe(0)
+  expect(await roomy.list()).toEqual([])
+})
+
+test('IDB rollback failure is reported as partial commit, then boot reconcile recovers from IDB', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const cacheBefore = storageDump(storage)
+  storage.failMarker = true
+  storage.onMarkerFail = () => { failWrites = true } // rollback writes will fail
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/partially committed.*could NOT be rolled back.*IndexedDB is authoritative/s)
+  expect(storageDump(storage)).toEqual(cacheBefore) // cache pre-import
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('other') // IDB holds import
+  // recovery: next boot reconciles cache from authoritative IDB
+  storage.failMarker = false
+  failWrites = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.hydrated).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('other')
+})
+
+test('pending edit inside debounce: reload commits cache -> IDB, hydration does not overwrite', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  // edit + synchronous pending intent, then "reload" before debounce fires
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo')
+  storage.removeItem(syncMarkerKey('demo')) // even with sync marker lost
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.recovered).toEqual(['demo'])
+  expect(report.hydrated).toEqual([])
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('pending-edit')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('pending-edit')
+})
+
+test('pending edit commit failure keeps cache + intent; next boot recovers', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB quota'); return backend.putMany(e) },
+    deleteMany: (e: never[]) => backend.deleteMany(e),
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"kept"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["kept"]')
+  markPendingSync(storage, 'demo')
+  failWrites = true
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.recovered).toEqual([])
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('kept')
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  failWrites = false
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.recovered).toEqual(['demo'])
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('kept')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+})
+
+test('sync marker write failure keeps pending intent; boot recovers instead of hydrating', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"markerless"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["markerless"]')
+  markPendingSync(storage, 'demo')
+  storage.failMarker = true
+  await expect(syncProjectToStore(storage, 'demo', 'blank', store)).rejects.toThrow(/marker only/)
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  storage.failMarker = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.recovered).toEqual(['demo'])
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('markerless')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+})
+
+test('old pending intent + partial import: boot keeps both versions, IDB import not overwritten', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  // pending edit diverged from the synced revision
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo')
+  // partial import: IDB commits imported record, cache rolls back to pending edit
+  const changed = { ...snap, state: { ...snap.state, branch: 'imported', branches: ['imported'] } }
+  storage.failMarker = true
+  storage.onMarkerFail = () => { failWrites = true }
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/partially committed/)
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  // boot: stale intent must NOT overwrite the imported record
+  storage.failMarker = false
+  failWrites = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.conflicts).toEqual(['demo (pending edit)'])
+  expect(report.recovered).toEqual([])
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('imported')
+  const clone = (await store.list()).find((p) => p.name === 'demo (pending edit)')!
+  expect((await store.load(clone.projectId))!.state['branch']).toBe('pending-edit')
+  // clone materialized in the SAME boot: project list + cache entry
+  // visible to AppShell immediately, active stays on the original
+  expect(JSON.parse(storage.getItem('studio-v1:projects')!)).toContain('demo (pending edit)')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo (pending edit)')}`)!)).toBe('pending-edit')
+  expect(JSON.parse(storage.getItem('studio-v1:active-project')!)).toBe('demo')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  // retry boot: no duplicate clone
+  const again = await reconcileStoreToCache(storage, store)
+  expect(again.conflicts).toEqual([])
+  expect(await store.list()).toHaveLength(2)
+})
+
+test('intent appearing during in-flight save is kept and rebased, then recovered (incl. revision=null start)', async () => {
+  for (const withPriorIntent of [true, false]) {
+    const storage = new MemoryStorage()
+    seedV1(storage, 'demo')
+    const backend = new MemoryBackend()
+    let hook: (() => void) | null = null
+    const hooked = {
+      get: (s: never, k: string) => backend.get(s, k),
+      all: (s: never) => backend.all(s),
+      putMany: async (e: never[]) => { const r = await backend.putMany(e); hook?.(); hook = null; return r },
+      deleteMany: (e: never[]) => backend.deleteMany(e),
+    }
+    const store = new ProjectStoreImpl(hooked as never)
+    await migrateV1Projects(storage, store)
+    await syncProjectToStore(storage, 'demo', 'blank', store)
+    if (withPriorIntent) {
+      storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"edit-1"')
+      storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["edit-1"]')
+      markPendingSync(storage, 'demo')
+    }
+    hook = () => {
+      // newer edit lands while the save is in flight
+      storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"edit-2"')
+      storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["edit-2"]')
+      markPendingSync(storage, 'demo')
+    }
+    await syncProjectToStore(storage, 'demo', 'blank', store)
+    const pending = readPendingSync(storage, 'demo')
+    expect(pending).not.toBeNull() // never deleted by the finishing sync
+    const report = await reconcileStoreToCache(storage, store)
+    expect(report.conflicts).toEqual([])
+    expect(report.recovered).toEqual(['demo'])
+    const [summary] = await store.list()
+    expect((await store.load(summary.projectId))!.state['branch']).toBe('edit-2')
+    expect(readPendingSync(storage, 'demo')).toBeNull()
+  }
+})
+
+test('pending-key-only fault: journal failure aborts cache write; order is intent before edit', async () => {
+  const { createStoredSetter, setStoredWriteListener } = await import('../src/model')
+  const key = projectKey('branch', 'demo')
+  // success order
+  const order: string[] = []
+  const okStorage = new MemoryStorage()
+  seedV1(okStorage, 'demo')
+  const recording = {
+    getItem: (k: string) => okStorage.getItem(k),
+    setItem: (k: string, v: string) => { order.push(k); okStorage.setItem(k, v) },
+    removeItem: (k: string) => okStorage.removeItem(k),
+    key: (i: number) => okStorage.key(i),
+    get length() { return okStorage.length },
+  }
+  setStoredWriteListener((k, phase) => {
+    if (phase === 'intent') markPendingSync(recording, 'demo')
+  })
+  try {
+    const latest = { current: 'main' }
+    const setValue = createStoredSetter<string>(key, latest, () => {}, () => recording)
+    setValue('journaled')
+    expect(order[0]).toContain('store-pending:')
+    expect(order[1]).toContain(':branch')
+    expect(JSON.parse(okStorage.getItem(`studio-v1:${key}`)!)).toBe('journaled')
+
+    // pending-key-only fault: cache must stay at prior value
+    class PendingFailStorage extends MemoryStorage {
+      override setItem(k: string, v: string) {
+        if (k.includes('store-pending:')) throw new Error('QuotaExceededError (pending only)')
+        super.setItem(k, v)
+      }
+    }
+    const fault = new PendingFailStorage()
+    seedV1(fault, 'demo')
+    let notice = false
+    setStoredWriteListener((k, phase) => {
+      if (phase !== 'intent') return
+      try { markPendingSync(fault, 'demo') } catch (e) { notice = true; throw e }
+    })
+    const latest2 = { current: 'main' }
+    const setValue2 = createStoredSetter<string>(key, latest2, () => {}, () => fault)
+    setValue2('unjournaled')
+    expect(notice).toBe(true)
+    expect(latest2.current).toBe('unjournaled') // session advances
+    expect(JSON.parse(fault.getItem(`studio-v1:${key}`)!)).toBe('main') // cache untouched
+
+    // persist failure after intent: listener is told, intent kept
+    class BranchFailStorage extends MemoryStorage {
+      failBranch = false
+      override setItem(k: string, v: string) {
+        if (this.failBranch && k.endsWith(':branch')) throw new Error('QuotaExceededError (branch only)')
+        super.setItem(k, v)
+      }
+    }
+    const branchFault = new BranchFailStorage()
+    seedV1(branchFault, 'demo')
+    branchFault.failBranch = true
+    const phases: string[] = []
+    setStoredWriteListener((k, phase) => {
+      phases.push(phase)
+      if (phase === 'intent') markPendingSync(branchFault, 'demo')
+    })
+    const latest3 = { current: 'main' }
+    createStoredSetter<string>(key, latest3, () => {}, () => branchFault)('session-only')
+    expect(phases).toEqual(['intent', 'persist-failed'])
+    expect(readPendingSync(branchFault, 'demo')).not.toBeNull()
+  } finally {
+    setStoredWriteListener(null)
+  }
+})
+
+test('legacy pending intent shape (no baseDigest/superseded) recovers, not conflicts', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"legacy-pending"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["legacy-pending"]')
+  storage.setItem('studio-v1:store-pending:demo', JSON.stringify({
+    revision: 'old-1', baseProjectId: null, baseUpdatedAt: null,
+    since: new Date(Date.now() + 1000).toISOString(),
+  }))
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.conflicts).toEqual([])
+  expect(report.recovered).toEqual(['demo'])
+})
+
+test('store-only project hydrates into empty cache at boot (visible first boot, no second reload)', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const emptyCache = new MemoryStorage() // localStorage evicted, IDB intact
+  const report = await reconcileStoreToCache(emptyCache, store)
+  expect(report.hydrated).toEqual(['demo'])
+  expect(JSON.parse(emptyCache.getItem('studio-v1:projects')!)).toEqual(['demo'])
+  expect(JSON.parse(emptyCache.getItem('studio-v1:active-project')!)).toBe('demo')
+  expect(JSON.parse(emptyCache.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('main')
+})
+
+test('rename-replace drops stale registry alias for same UUID', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  await store.save({ ...record, name: 'renamed' })
+  const registry = await store.registry()
+  expect(registry.byName).toEqual({ renamed: summary.projectId })
+})
+
+test('conflict clone hydration failure: retry same boot path, no duplicate clone', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  // IDB moves ahead (imported revision), cache keeps stale pending edit
+  await store.save({ ...record, state: { ...record.state, branch: 'imported', branches: ['imported'] }, updatedAt: new Date(Date.now() + 5000).toISOString() })
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo') // base = pre-import marker
+  storage.failMarker = true // clone materialization will fail
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.conflicts).toEqual([])
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  expect(await store.list()).toHaveLength(2) // deterministic clone saved
+  storage.failMarker = false
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.conflicts).toEqual(['demo (pending edit)'])
+  expect(await store.list()).toHaveLength(2) // reused, not duplicated
+  expect(JSON.parse(storage.getItem('studio-v1:projects')!)).toContain('demo (pending edit)')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('imported')
+})

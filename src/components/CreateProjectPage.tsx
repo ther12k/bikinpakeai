@@ -3,11 +3,15 @@ import { ArrowLeft, ArrowRight, Check, FolderPlus, Upload } from 'lucide-react'
 import { clearStoredSessionState, type ProjectTemplate } from '../model'
 import { BrandMark, Tooth } from './UI'
 import {
-  applyProjectSnapshot,
-  parseProjectSnapshot,
   snapshotOverwritesProject,
   SnapshotError,
 } from '../project-snapshot'
+import {
+  getBrowserStore,
+  parseAnySnapshot,
+  importV1CrossStore,
+  importV2CrossStore,
+} from '../project-store'
 
 const sampleName = 'Klinik Gigi'
 const startingPoints = [
@@ -168,18 +172,42 @@ export function CreateProjectPage({
               if (!file) return
               try {
                 if (file.size > 5 * 1024 * 1024)
-        throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
-      const snapshot = parseProjectSnapshot(await file.text())
-                if (
-                  snapshotOverwritesProject(localStorage, snapshot) &&
-                  !window.confirm(
-                    `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
-                  )
-                ) {
-                  setImportError('Import cancelled.')
-                  return
+                  throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
+                const parsed = parseAnySnapshot(await file.text())
+                const store = getBrowserStore()
+                if (parsed.version === 1) {
+                  const snapshot = parsed.snapshot
+                  if (
+                    snapshotOverwritesProject(localStorage, snapshot) &&
+                    !window.confirm(
+                      `Importing will replace the existing "${snapshot.project.name}" project in this browser. Continue?`,
+                    )
+                  ) {
+                    setImportError('Import cancelled.')
+                    return
+                  }
+                  await importV1CrossStore(localStorage, store, snapshot)
+                } else {
+                  let outcome = await importV2CrossStore(localStorage, store, parsed.snapshot)
+                  if (outcome.status === 'overlap') {
+                    if (window.confirm(`"${outcome.existing.name}" already exists here. OK = replace it, Cancel = choose keep-both/skip.`)) {
+                      outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'replace')
+                    } else if (window.confirm('Keep both projects (imported copy gets a new name)? Cancel = skip import.')) {
+                      outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'keep-both')
+                    } else {
+                      setImportError('Import skipped.')
+                      return
+                    }
+                  }
+                  if (outcome.status === 'skipped' || outcome.status === 'overlap') {
+                    setImportError('Import skipped.')
+                    return
+                  }
+                  const record = await store.load(outcome.projectId)
+                  if (!record) throw new SnapshotError('Imported project could not be read back.')
+                  if (record.envReviewRequired)
+                    window.alert('Imported environment values are flagged for review before use.')
                 }
-                applyProjectSnapshot(localStorage, snapshot)
                 clearStoredSessionState()
                 window.location.reload()
               } catch (error) {

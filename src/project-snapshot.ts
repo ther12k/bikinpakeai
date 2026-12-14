@@ -74,6 +74,10 @@ export const PROJECT_KEY_BASES = [
   'environment-vars',
   'imported-result',
   'handoff-ctx',
+  // Bridge evidence strict mode + pin (PR #10): persisted per project
+  // so the release gate survives reload/migration. Never a token.
+  'evidence-strict',
+  'evidence-pin',
 ] as const
 
 // Workspace-global keys that still describe the project being exported
@@ -693,6 +697,20 @@ function checkEntry(base: string, key: string, value: unknown): void {
         fail(`${key}.importedAt must be an ISO 8601 date-time string.`)
       break
     }
+    case 'evidence-strict':
+      if (value !== null &&
+        (!isRecord(value) || typeof value.project !== 'string' ||
+          !(value.resultId === null || typeof value.resultId === 'string')))
+        fail(`${key} must be null or { project, resultId }.`)
+      break
+    case 'evidence-pin':
+      if (value !== null &&
+        (!isRecord(value) ||
+          !['project', 'ctxId', 'resultId', 'repoId', 'branch', 'head', 'observedAt']
+            .every((f) => typeof value[f] === 'string') ||
+          !isStringArray(value.changedPaths)))
+        fail(`${key} must be null or a complete evidence pin.`)
+      break
     case 'handoff-ctx':
       if (value === null || value === '') break
       if (typeof value !== 'string' || !/^ctx-[0-9a-f]{8}$/.test(value))
@@ -765,6 +783,8 @@ export function defaultStoredEntry(base: string): unknown {
     case 'task-view':
       return 'board'
     case 'imported-result':
+    case 'evidence-strict':
+    case 'evidence-pin':
       return null
     case 'screen':
     case 'task-plan-version':

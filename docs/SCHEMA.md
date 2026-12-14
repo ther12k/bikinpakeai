@@ -1,4 +1,11 @@
-# Stored-state schema (schemaVersion 1)
+# Stored-state schema (v1 cache + v2 store)
+
+PR #10: IndexedDB (`bikinpakeai-v2`) is the primary store with UUID
+project identity; the `localStorage` layout below is the synchronous
+write-through cache, hydrated from IndexedDB at boot and synced back
+on every edit. Snapshot export is schema v2 (`private-backup` includes
+environment/globals with a warning; `shareable` excludes them);
+v1 snapshots still import. See PROJECT-SCHEMA-V2.md.
 
 M1 Task 2 schema trace: the state bikinpakeai actually persists today,
 documented as-is. No speculative redesign — `schemaVersion: 1` stamps the
