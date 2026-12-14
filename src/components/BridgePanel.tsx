@@ -22,6 +22,7 @@ import {
   type PendingResult,
 } from '../result-watch'
 import { useStored } from '../model'
+import type { PreviewProbe } from '../preview-probe'
 import { projectKey } from '../storage-keys'
 
 export type BridgeConnection = {
@@ -39,6 +40,9 @@ export type BridgeConnection = {
   /** Bridge-observed diff of the pending/imported result's commit. */
   commitDiff: { commit: string; diff: DiffSummary; forSha: string } | null
   commitDiffError: string
+  /** Last bridge preview probe (session only, cleared on disconnect). */
+  previewProbe: PreviewProbe | null
+  probePreview: (url: string) => Promise<void>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<void>
@@ -79,6 +83,7 @@ export function useBridgeConnection(
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
   const [commitDiffError, setCommitDiffError] = useState('')
+  const [previewProbe, setPreviewProbe] = useState<PreviewProbe | null>(null)
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
   const dismissed = useRef(new Set<string>())
@@ -123,6 +128,7 @@ export function useBridgeConnection(
       setRepo(null)
       setPendingResult(null)
       setCommitDiff(null)
+      setPreviewProbe(null)
       fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
     }
@@ -194,6 +200,7 @@ export function useBridgeConnection(
     setRepo(null)
     setPendingResult(null)
     setCommitDiff(null)
+    setPreviewProbe(null)
     fetchedKey.current = ''
     setError('')
     if (active)
@@ -328,6 +335,37 @@ export function useBridgeConnection(
     return () => { cancelled = true }
   }, [repo, diffSha])
 
+  const probePreview = useCallback(async (url: string) => {
+    const active = session.current
+    if (!active) {
+      setError('Connect the bridge before probing a preview.')
+      return
+    }
+    setBusy(true)
+    try {
+      const res = await fetch(`${active.baseUrl}/api/preview/probe`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${active.token}`,
+          'content-type': 'application/json',
+        },
+        // Explicit user action in Testing confirms this exact URL/port.
+        body: JSON.stringify({ url, confirmed: true }),
+      })
+      const body = await res.json().catch(() => null)
+      if (session.current?.gen !== active.gen) return
+      if (!res.ok || !body?.probe)
+        throw new Error(body?.error ?? `preview probe failed (${res.status})`)
+      setPreviewProbe(body.probe as PreviewProbe)
+      setError('')
+    } catch (e) {
+      if (session.current?.gen === active.gen)
+        setError(e instanceof Error ? e.message : 'Preview probe failed.')
+    } finally {
+      if (session.current?.gen === active.gen) setBusy(false)
+    }
+  }, [])
+
   const label = evidenceLabel({ result: importedResult, repo, pin })
   return {
     repo,
@@ -364,6 +402,8 @@ export function useBridgeConnection(
     },
     commitDiff,
     commitDiffError,
+    previewProbe,
+    probePreview,
     connect,
     disconnect,
     refresh,
