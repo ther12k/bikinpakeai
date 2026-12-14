@@ -53,6 +53,7 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import { canRecordRelease, createReleaseRecord } from './release-metadata'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
@@ -789,22 +790,43 @@ function Workspace({
   useEffect(() => {
     if (!publishing) return
     const t = setTimeout(() => {
+      // Re-check the strict gate at record time: a disconnect or HEAD
+      // move during publishing must not mint a strict release record
+      // on downgraded evidence.
+      if (
+        !canRecordRelease({
+          repoMatchRequired: bridge.repoMatchRequired,
+          evidenceLabel: bridge.label.label,
+        })
+      ) {
+        setPublishing(false)
+        notify(
+          'Release not recorded: bridge evidence is no longer Repo matched.',
+        )
+        return
+      }
       setReleases((old) => [
-        {
+        createReleaseRecord({
           version: `v0.4.${old.length - (isSample ? initialReleases.length : 0) + 1}`,
           env: environment,
-          date: 'Just now',
-        },
+          project,
+          branch,
+          result: resultExpired ? null : importedResult,
+          evidenceLabel: bridge.label.label,
+          repoMatchRequired: bridge.repoMatchRequired,
+          previewProbe: bridge.previewProbe,
+          repoHead: bridge.repo?.head ?? null,
+        }),
         ...old,
       ])
       setPublished(true)
       setPublishing(false)
       setStaleStages((old) => old.filter((step) => step !== 5))
       setApproved((a) => [...new Set([...a, 5])])
-      notify('Your local release is ready to preview')
+      notify('Release recorded locally with its evidence metadata')
     }, 1600)
     return () => clearTimeout(t)
-  }, [publishing, environment, isSample, setReleases, setPublished, setStaleStages, setApproved, notify])
+  }, [publishing, environment, isSample, project, branch, importedResult, resultExpired, bridge, setReleases, setPublished, setStaleStages, setApproved, notify])
   const navigateStage = (n: number) => {
     if (n >= 2 && (!hasBoard || boardStale || pendingTaskReviews > 0 || !approved.includes(1))) {
       setStage(1)
