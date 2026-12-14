@@ -891,7 +891,9 @@ export function TestingWorkspace({
                   ? `${previewState.label}: ${previewState.detail}${probe.title ? ` Title: “${probe.title}”.` : ''} ${probe.latencyMs} ms. Use Open in browser to view it — the workspace does not auto-embed a live preview.`
                   : rawProbe
                     ? 'URL changed since the last probe — probe again for this URL.'
-                    : previewState.detail}
+                    : bridge?.error
+                      ? `Probe error: ${bridge.error}`
+                      : previewState.detail}
           </p>
         </div>
         <div className="test-canvas">

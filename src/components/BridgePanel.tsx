@@ -80,6 +80,7 @@ export function useBridgeConnection(
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)
   const generation = useRef(0)
+  const probeSeq = useRef(0)
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
   const [commitDiffError, setCommitDiffError] = useState('')
@@ -125,6 +126,8 @@ export function useBridgeConnection(
       if (session.current?.gen !== active.gen) return
       // Bridge went away: visible disconnected state, pin goes stale.
       session.current = null
+      probeSeq.current++
+      setBusy(false)
       setRepo(null)
       setPendingResult(null)
       setCommitDiff(null)
@@ -197,6 +200,8 @@ export function useBridgeConnection(
     // cannot restore Repo matched after disconnect.
     session.current = null
     generation.current++
+    probeSeq.current++
+    setBusy(false)
     setRepo(null)
     setPendingResult(null)
     setCommitDiff(null)
@@ -335,7 +340,6 @@ export function useBridgeConnection(
     return () => { cancelled = true }
   }, [repo, diffSha])
 
-  const probeSeq = useRef(0)
   const probePreview = useCallback(async (url: string) => {
     const active = session.current
     if (!active) {
