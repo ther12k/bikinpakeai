@@ -335,12 +335,17 @@ export function useBridgeConnection(
     return () => { cancelled = true }
   }, [repo, diffSha])
 
+  const probeSeq = useRef(0)
   const probePreview = useCallback(async (url: string) => {
     const active = session.current
     if (!active) {
       setError('Connect the bridge before probing a preview.')
       return
     }
+    // Hide the previous result as soon as a new probe starts; a
+    // failure must not leave the old success/badge visible.
+    const seq = ++probeSeq.current
+    setPreviewProbe(null)
     setBusy(true)
     try {
       const res = await fetch(`${active.baseUrl}/api/preview/probe`, {
@@ -353,16 +358,16 @@ export function useBridgeConnection(
         body: JSON.stringify({ url, confirmed: true }),
       })
       const body = await res.json().catch(() => null)
-      if (session.current?.gen !== active.gen) return
+      if (session.current?.gen !== active.gen || probeSeq.current !== seq) return
       if (!res.ok || !body?.probe)
         throw new Error(body?.error ?? `preview probe failed (${res.status})`)
       setPreviewProbe(body.probe as PreviewProbe)
       setError('')
     } catch (e) {
-      if (session.current?.gen === active.gen)
+      if (session.current?.gen === active.gen && probeSeq.current === seq)
         setError(e instanceof Error ? e.message : 'Preview probe failed.')
     } finally {
-      if (session.current?.gen === active.gen) setBusy(false)
+      if (session.current?.gen === active.gen && probeSeq.current === seq) setBusy(false)
     }
   }, [])
 

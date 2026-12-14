@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified is earned narrowly by the PR #12 preview probe (below). Companion docs:
+Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains reserved (PR #12 preview probe is transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -135,14 +135,12 @@ single imported-result slot migrates as one historical run.
 - **Locally verified** requires executing the required checks against
   the matched revision through a user-approved, allowlisted mechanism.
   Commands from result/task files are never executed automatically.
-  PR #12 ships the narrow first form: the bridge's read-only HTTP probe
-  of the user-confirmed loopback preview URL is an executed check, and
-  the preview surface is labeled **Locally verified** only when the
-  probe passes against the same clean HEAD the run is Repo matched to
-  (HEAD move / dirty tree / unmatched run downgrades to "Preview
-  reachable"). It does not raise the run's release gate, which still
-  requires Repo matched; full required-check execution remains future
-  work and must not be claimed from a probe alone.
+  PR #12's bridge HTTP probe of the user-confirmed loopback preview
+  URL is transport-only: it proves something answered, not that the
+  app serves the matched revision, so its ceiling is "Preview
+  reachable" (final 2xx required) and it never raises the run label
+  or release gate. **Locally verified** stays reserved for app
+  evidence bound to the revision via future required-check execution.
 
 ## Privacy: snapshots and environment data
 

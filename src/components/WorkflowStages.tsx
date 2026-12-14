@@ -787,15 +787,24 @@ export function TestingWorkspace({
     projectKey('preview-url', project),
     'http://127.0.0.1:5173',
   )
-  const probe = bridge?.previewProbe ?? null
   const previewCheck = validatePreviewUrl(previewUrl)
+  // A probe result is bound to the exact normalized URL it probed:
+  // editing the URL hides the old result immediately.
+  const rawProbe = bridge?.previewProbe ?? null
+  const probe =
+    rawProbe && previewCheck.ok && rawProbe.url === previewCheck.url.toString()
+      ? rawProbe
+      : null
   const previewState = previewEvidence({
     probe,
     repoHead: bridge?.repo?.head ?? null,
     evidenceLabel: bridge?.label.label ?? 'Simulated',
   })
   const showRealPreview = Boolean(
-    probe?.reachable && probe.status !== null && probe.status < 400,
+    probe?.reachable &&
+      probe.status !== null &&
+      probe.status >= 200 &&
+      probe.status < 300,
   )
   const badge = runBadge(importedResult)
   const realRows = importedResult?.verification ?? []
@@ -879,22 +888,17 @@ export function TestingWorkspace({
               : !previewCheck.ok
                 ? previewCheck.error
                 : probe
-                  ? `${previewState.label}: ${previewState.detail}${probe.title ? ` Title: “${probe.title}”.` : ''} ${probe.latencyMs} ms.`
-                  : previewState.detail}
+                  ? `${previewState.label}: ${previewState.detail}${probe.title ? ` Title: “${probe.title}”.` : ''} ${probe.latencyMs} ms. Use Open in browser to view it — the workspace does not auto-embed a live preview.`
+                  : rawProbe
+                    ? 'URL changed since the last probe — probe again for this URL.'
+                    : previewState.detail}
           </p>
         </div>
         <div className="test-canvas">
           <div className="preview-browser">
-            <BrowserChrome address={showRealPreview && probe ? probe.finalUrl : 'localhost:3000'} />
+            <BrowserChrome address="localhost:3000" />
             <div className="preview-scroll">
-              {showRealPreview && probe ? (
-                <iframe
-                  className="real-preview-frame"
-                  src={probe.finalUrl}
-                  title={probe.title ?? 'Localhost preview'}
-                  sandbox="allow-scripts allow-forms allow-popups"
-                />
-              ) : screen ? (
+              {screen ? (
                 <ScreenPreview
                   key={`${screen.id}-${refresh}`}
                   template={template}

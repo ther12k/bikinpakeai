@@ -149,11 +149,14 @@ Start bridge → pair → bind repo → show branch → show HEAD
   (`src/preview-probe.ts`): http(s) loopback host literal + explicit
   port, no credentials/fragment, bridge's own port refused. One GET, no
   forwarded headers/body, 3 s timeout, redirects manual and
-  same-origin only (max 3), response read bounded to 64 KB for
-  `<title>` — the body is never returned. The probe pins repo
-  HEAD/branch/dirty at probe time. Testing embeds the preview in a
-  sandboxed iframe (`allow-scripts allow-forms allow-popups`, no
-  same-origin) with an open-in-browser link; the URL is stored per
+  same-origin only (max 3), one shared 3 s deadline, response read
+  bounded to 64 KB for `<title>` — the body is never returned. The
+  probe pins repo HEAD/branch/dirty at probe time, is bound to the
+  exact normalized URL (editing hides the old result), and its label
+  ceiling is "Preview reachable" (final 2xx) — transport only, never
+  Locally verified. Testing does not auto-embed the live preview
+  (an iframe load would escape the bridge redirect policy); it shows
+  text status plus explicit Open in browser. The URL is stored per
   project on-device only and never exported in snapshots.
 
 ## Protocol sketch (bridge protocol v1)

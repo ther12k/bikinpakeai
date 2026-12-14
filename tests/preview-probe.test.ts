@@ -71,10 +71,10 @@ const probe = (over: Partial<PreviewProbe>): PreviewProbe => ({
 })
 
 describe('preview evidence label', () => {
-  test('Locally verified only on Repo matched clean same HEAD', () => {
+  test('transport probe ceiling is Preview reachable, never Locally verified', () => {
     expect(
       previewEvidence({ probe: probe({}), repoHead: 'a'.repeat(40), evidenceLabel: 'Repo matched' }).label,
-    ).toBe('Locally verified')
+    ).toBe('Preview reachable')
     // Unmatched run: reachable, never verified.
     expect(
       previewEvidence({ probe: probe({}), repoHead: 'a'.repeat(40), evidenceLabel: 'Agent reported' }).label,
@@ -95,6 +95,10 @@ describe('preview evidence label', () => {
     ).toBe('Preview offline')
     expect(
       previewEvidence({ probe: probe({ status: 500 }), repoHead: 'a'.repeat(40), evidenceLabel: 'Repo matched' }).label,
+    ).toBe('Preview offline')
+    // Final 3xx without usable Location is not a working preview.
+    expect(
+      previewEvidence({ probe: probe({ status: 302 }), repoHead: 'a'.repeat(40), evidenceLabel: 'Repo matched' }).label,
     ).toBe('Preview offline')
   })
 })

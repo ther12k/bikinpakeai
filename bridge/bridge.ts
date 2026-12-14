@@ -274,12 +274,14 @@ export async function probePreview(
   if (!checked.ok) return { ...base, error: checked.error }
   let url = checked.url
   const started = Date.now()
+  // One shared deadline across redirect hops + body read (not per-hop).
+  const deadline = started + PROBE_TIMEOUT_MS
   try {
     for (let hop = 0; ; hop++) {
       const res = await fetch(url, {
         method: 'GET',
         redirect: 'manual',
-        signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
         headers: { accept: 'text/html,*/*;q=0.1' },
       })
       const location = res.headers.get('location')
@@ -311,8 +313,10 @@ export async function probePreview(
           while (total < MAX_PROBE_BYTES) {
             const { done, value } = await reader.read()
             if (done) break
-            total += value.byteLength
-            html += decoder.decode(value, { stream: true })
+            // Decode only the remaining prefix: never past the cap.
+            const slice = value.subarray(0, MAX_PROBE_BYTES - total)
+            total += slice.byteLength
+            html += decoder.decode(slice, { stream: true })
             if (/<\/title>/i.test(html)) break
           }
         } finally {

@@ -106,15 +106,17 @@ export function extractTitle(html: string): string | null {
 }
 
 export type PreviewEvidence =
-  | { label: 'Locally verified'; detail: string }
   | { label: 'Preview reachable'; detail: string }
   | { label: 'Preview offline'; detail: string }
   | { label: 'Not probed'; detail: string }
 
-/** "Locally verified" is earned only by an actually-executed probe that
- * passed against the same HEAD the run is Repo matched to. A reachable
- * preview on an unmatched/dirty/moved revision is just reachable —
- * it never raises the run's evidence label or the release gate. */
+/** A transport probe proves only that something answered on the
+ * user-confirmed loopback URL — not that the responding app serves the
+ * matched revision. The ceiling is therefore "Preview reachable";
+ * "Locally verified" is reserved for app evidence bound to the
+ * revision (future required-check execution). Success requires a
+ * final 2xx; a 3xx without a usable Location is not a working preview.
+ * The probe never raises the run's evidence label or release gate. */
 export function previewEvidence(input: {
   probe: PreviewProbe | null
   repoHead: string | null
@@ -126,28 +128,21 @@ export function previewEvidence(input: {
       label: 'Not probed',
       detail: 'Start your dev server, enter its loopback URL, and probe it via the bridge.',
     }
-  if (!probe.reachable || probe.status === null || probe.status >= 400)
+  if (!probe.reachable || probe.status === null || probe.status < 200 || probe.status >= 300)
     return {
       label: 'Preview offline',
       detail: probe.error
         ? `Probe failed: ${probe.error}`
         : `Probe returned HTTP ${probe.status}.`,
     }
-  if (
-    input.evidenceLabel === 'Repo matched' &&
-    input.repoHead !== null &&
-    probe.repoHead === input.repoHead &&
-    !probe.dirty
-  )
-    return {
-      label: 'Locally verified',
-      detail: `Bridge probe passed (HTTP ${probe.status}) against matched HEAD ${probe.repoHead.slice(0, 7)}.`,
-    }
   return {
     label: 'Preview reachable',
     detail:
-      input.repoHead !== null && probe.repoHead !== input.repoHead
-        ? 'Preview answered, but HEAD moved since the probe — re-probe to verify the current revision.'
-        : 'Preview answered; Locally verified requires a Repo matched run on a clean tree at the probed HEAD.',
+      input.evidenceLabel === 'Repo matched' &&
+      input.repoHead !== null &&
+      probe.repoHead === input.repoHead &&
+      !probe.dirty
+        ? `Bridge probe passed (HTTP ${probe.status}) while HEAD ${probe.repoHead.slice(0, 7)} was Repo matched — transport only, not proof the app serves that revision.`
+        : 'Preview answered on the confirmed loopback URL — transport only, not revision verification.',
   }
 }
