@@ -1,0 +1,800 @@
+// Project store v2 (M2 PR #10, docs/PROJECT-SCHEMA-V2.md).
+//
+// IndexedDB is the primary durable project store: every project has a
+// stable UUID, state is keyed by base (never by project name), and
+// writes are single transactions. The existing components are
+// synchronous, so localStorage remains a write-through cache that is
+// hydrated from IndexedDB at boot and synced back on every edit; JSON
+// snapshots (v2, plus v1 import forever) are the portable
+// backup / cross-origin restore path.
+
+import type { ProjectTemplate } from './model'
+import {
+  GLOBAL_KEYS,
+  MAX_SNAPSHOT_BYTES,
+  PROJECT_KEY_BASES,
+  REQUIRED_STATE_BASES,
+  SNAPSHOT_APP,
+  SnapshotError,
+  collectProjectSnapshot,
+  defaultStoredEntry,
+  isValidStoredEntry,
+  parseProjectSnapshot,
+  type ProjectSnapshot,
+  type StorageLike,
+} from './project-snapshot'
+import { STORAGE_PREFIX, parseProjectKey, projectKey } from './storage-keys'
+
+export const STORE_SCHEMA_VERSION = 2
+export type ExportKind = 'private-backup' | 'shareable'
+
+export type ProjectRecord = {
+  projectId: string
+  name: string
+  template: ProjectTemplate
+  schemaVersion: typeof STORE_SCHEMA_VERSION
+  createdAt: string
+  updatedAt: string
+  /** Workspace state keyed by base (`branch`, `product-plan`, ...). */
+  state: Record<string, unknown>
+  /** Workspace-global entries captured with the project (private only). */
+  globals: Record<string, unknown>
+  /** Restored environment values must be reviewed before use. */
+  envReviewRequired?: boolean
+}
+
+export type ProjectSummary = Pick<
+  ProjectRecord,
+  'projectId' | 'name' | 'template' | 'updatedAt'
+>
+
+export type ProjectSnapshotV2 = {
+  app: typeof SNAPSHOT_APP
+  schemaVersion: typeof STORE_SCHEMA_VERSION
+  exportedAt: string
+  exportKind: ExportKind
+  project: { projectId: string; name: string; template: ProjectTemplate }
+  state: Record<string, unknown>
+  globals?: Record<string, unknown>
+}
+
+export interface ProjectStore {
+  load(projectId: string): Promise<ProjectRecord | null>
+  save(project: ProjectRecord): Promise<void>
+  list(): Promise<ProjectSummary[]>
+  export(projectId: string, kind: ExportKind): Promise<ProjectSnapshotV2>
+  import(
+    snapshot: ProjectSnapshotV2,
+    resolution?: OverlapResolution,
+  ): Promise<ImportOutcome>
+}
+
+export type OverlapResolution = 'keep-both' | 'replace' | 'skip'
+export type ImportOutcome =
+  | { status: 'imported'; projectId: string; envReviewRequired: boolean }
+  | { status: 'already-restored'; projectId: string }
+  | { status: 'skipped'; projectId: string }
+  | {
+      status: 'overlap'
+      existing: ProjectSummary
+      reason: 'uuid' | 'name'
+    }
+
+export const newProjectId = (): string =>
+  globalThis.crypto?.randomUUID?.() ??
+  `00000000-0000-4000-8000-${Math.random().toString(16).slice(2, 14).padEnd(12, '0')}`
+
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const isProjectId = (value: unknown): value is string =>
+  typeof value === 'string' && UUID_RE.test(value)
+
+const CHAT_BASE_RE = /^chat-[A-Za-z]+$/
+export const isStateBase = (base: string): boolean =>
+  (PROJECT_KEY_BASES as readonly string[]).includes(base) ||
+  CHAT_BASE_RE.test(base)
+
+/** Bases whose values may carry secrets; never in a shareable export. */
+const SECRET_BASES = new Set(['environment-vars'])
+const SECRET_KEY_RE = /(token|secret|password|credential|api[-_]?key)/i
+
+function stripSecrets(
+  entries: Record<string, unknown>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(entries).filter(
+      ([key]) => !SECRET_BASES.has(key) && !SECRET_KEY_RE.test(key),
+    ),
+  )
+}
+
+const hasEnvValues = (record: {
+  state: Record<string, unknown>
+  globals?: Record<string, unknown>
+}): boolean => {
+  const rows = (value: unknown) => Array.isArray(value) && value.length > 0
+  return rows(record.state['environment-vars']) || rows(record.globals?.['environment-vars'])
+}
+
+// --- storage backends -----------------------------------------------------
+
+export type StoreName =
+  | 'projects'
+  | 'specs'
+  | 'workspace'
+  | 'runs'
+  | 'repoBindings'
+  | 'evidence'
+  | 'meta'
+
+export type PutEntry = { store: StoreName; key: string; value: unknown }
+
+/**
+ * Minimal transactional backend. `putMany` is atomic: either every
+ * entry lands or none does (quota failure leaves the destination
+ * unchanged, per the cross-origin restore gate).
+ */
+export interface StoreBackend {
+  get(store: StoreName, key: string): Promise<unknown>
+  all(store: StoreName): Promise<unknown[]>
+  putMany(entries: PutEntry[]): Promise<void>
+  deleteMany(entries: { store: StoreName; key: string }[]): Promise<void>
+}
+
+export class StoreQuotaError extends SnapshotError {}
+
+const STORE_NAMES: StoreName[] = [
+  'projects',
+  'specs',
+  'workspace',
+  'runs',
+  'repoBindings',
+  'evidence',
+  'meta',
+]
+
+/** In-memory backend for tests; optional byte quota + failure injection. */
+export class MemoryBackend implements StoreBackend {
+  private data = new Map<string, unknown>()
+  constructor(private quotaBytes = Number.POSITIVE_INFINITY) {}
+  private id = (store: StoreName, key: string) => `${store}:${key}`
+  async get(store: StoreName, key: string) {
+    const value = this.data.get(this.id(store, key))
+    return value === undefined ? undefined : structuredClone(value)
+  }
+  async all(store: StoreName) {
+    return [...this.data.entries()]
+      .filter(([id]) => id.startsWith(`${store}:`))
+      .map(([, value]) => structuredClone(value))
+  }
+  async putMany(entries: PutEntry[]) {
+    const next = new Map(this.data)
+    for (const entry of entries)
+      next.set(this.id(entry.store, entry.key), structuredClone(entry.value))
+    const bytes = new TextEncoder().encode(
+      JSON.stringify([...next.values()]),
+    ).length
+    if (bytes > this.quotaBytes)
+      throw new StoreQuotaError(
+        'Storage quota exceeded; nothing was written. Free space and retry.',
+      )
+    this.data = next
+  }
+  async deleteMany(entries: { store: StoreName; key: string }[]) {
+    for (const entry of entries) this.data.delete(this.id(entry.store, entry.key))
+  }
+}
+
+/** Real IndexedDB backend (browser). One DB, conceptual stores per RFC. */
+export class IndexedDbBackend implements StoreBackend {
+  private db: Promise<IDBDatabase> | null = null
+  constructor(private name = 'bikinpakeai-v2') {}
+  private open(): Promise<IDBDatabase> {
+    this.db ??= new Promise((resolve, reject) => {
+      const request = indexedDB.open(this.name, 1)
+      request.onupgradeneeded = () => {
+        for (const store of STORE_NAMES)
+          if (!request.result.objectStoreNames.contains(store))
+            request.result.createObjectStore(store)
+      }
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    return this.db
+  }
+  private async transact<T>(
+    stores: StoreName[],
+    mode: IDBTransactionMode,
+    run: (tx: IDBTransaction) => Promise<T>,
+  ): Promise<T> {
+    const db = await this.open()
+    const tx = db.transaction(stores, mode)
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve()
+      tx.onabort = () =>
+        reject(
+          tx.error?.name === 'QuotaExceededError'
+            ? new StoreQuotaError(
+                'Storage quota exceeded; nothing was written. Free space and retry.',
+              )
+            : (tx.error ?? new Error('IndexedDB transaction aborted')),
+        )
+      tx.onerror = () => reject(tx.error)
+    })
+    try {
+      const result = await run(tx)
+      await done
+      return result
+    } catch (error) {
+      try { tx.abort() } catch { /* already finished */ }
+      throw error
+    }
+  }
+  private request<T>(request: IDBRequest<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+  }
+  async get(store: StoreName, key: string) {
+    return this.transact([store], 'readonly', (tx) =>
+      this.request(tx.objectStore(store).get(key)),
+    )
+  }
+  async all(store: StoreName) {
+    return this.transact([store], 'readonly', (tx) =>
+      this.request(tx.objectStore(store).getAll()),
+    ) as Promise<unknown[]>
+  }
+  async putMany(entries: PutEntry[]) {
+    const stores = [...new Set(entries.map((e) => e.store))]
+    await this.transact(stores, 'readwrite', async (tx) => {
+      for (const entry of entries)
+        tx.objectStore(entry.store).put(entry.value, entry.key)
+    })
+  }
+  async deleteMany(entries: { store: StoreName; key: string }[]) {
+    const stores = [...new Set(entries.map((e) => e.store))]
+    await this.transact(stores, 'readwrite', async (tx) => {
+      for (const entry of entries) tx.objectStore(entry.store).delete(entry.key)
+    })
+  }
+}
+
+// --- the store --------------------------------------------------------------
+
+const META_REGISTRY = 'registry'
+
+type Registry = {
+  /** name -> projectId mapping recorded at migration/creation. */
+  byName: Record<string, string>
+  activeProjectId?: string
+  migratedAt?: string
+}
+
+export class ProjectStoreImpl implements ProjectStore {
+  constructor(private backend: StoreBackend) {}
+
+  async registry(): Promise<Registry> {
+    const raw = (await this.backend.get('meta', META_REGISTRY)) as
+      | Registry
+      | undefined
+    return raw ?? { byName: {} }
+  }
+
+  async load(projectId: string): Promise<ProjectRecord | null> {
+    const record = (await this.backend.get('workspace', projectId)) as
+      | ProjectRecord
+      | undefined
+    return record ?? null
+  }
+
+  async list(): Promise<ProjectSummary[]> {
+    const records = (await this.backend.all('workspace')) as ProjectRecord[]
+    return records
+      .map(({ projectId, name, template, updatedAt }) => ({
+        projectId,
+        name,
+        template,
+        updatedAt,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }
+
+  /** Atomic save: identity, workspace, run, and evidence in one write. */
+  async save(project: ProjectRecord): Promise<void> {
+    validateRecord(project)
+    const registry = await this.registry()
+    registry.byName[project.name] = project.projectId
+    const entries: PutEntry[] = [
+      {
+        store: 'projects',
+        key: project.projectId,
+        value: {
+          projectId: project.projectId,
+          name: project.name,
+          template: project.template,
+          createdAt: project.createdAt,
+          updatedAt: project.updatedAt,
+        },
+      },
+      { store: 'workspace', key: project.projectId, value: project },
+      { store: 'meta', key: META_REGISTRY, value: registry },
+    ]
+    const result = project.state['imported-result']
+    if (result)
+      entries.push({ store: 'runs', key: project.projectId, value: result })
+    const strict = project.state['evidence-strict']
+    const pin = project.state['evidence-pin']
+    if (strict !== undefined || pin !== undefined)
+      entries.push({
+        store: 'evidence',
+        key: project.projectId,
+        value: { strict: strict ?? null, pin: pin ?? null },
+      })
+    await this.backend.putMany(entries)
+  }
+
+  async export(
+    projectId: string,
+    kind: ExportKind,
+  ): Promise<ProjectSnapshotV2> {
+    const record = await this.load(projectId)
+    if (!record) throw new SnapshotError(`Unknown project ${projectId}.`)
+    const snapshot: ProjectSnapshotV2 = {
+      app: SNAPSHOT_APP,
+      schemaVersion: STORE_SCHEMA_VERSION,
+      exportedAt: new Date().toISOString(),
+      exportKind: kind,
+      project: {
+        projectId: record.projectId,
+        name: record.name,
+        template: record.template,
+      },
+      state:
+        kind === 'shareable' ? stripSecrets(record.state) : { ...record.state },
+      ...(kind === 'private-backup'
+        ? { globals: { ...record.globals } }
+        : {}),
+    }
+    // Self-validate the exact file text, incl. the 5 MiB cap.
+    serializeSnapshotV2(snapshot)
+    return snapshot
+  }
+
+  /**
+   * Restore with overlap reconciliation (cross-origin gate): an existing
+   * UUID or name prompts (returned as `overlap`) unless the caller
+   * passes a resolution. Re-importing identical content is idempotent
+   * (`already-restored`), so retrying a failed restore never duplicates.
+   * The write itself is one atomic transaction.
+   */
+  async import(
+    snapshot: ProjectSnapshotV2,
+    resolution?: OverlapResolution,
+  ): Promise<ImportOutcome> {
+    const incoming = recordFromSnapshot(snapshot)
+    const existingById = await this.load(incoming.projectId)
+    const summaries = await this.list()
+    const existingByName = summaries.find(
+      (s) => s.name === incoming.name && s.projectId !== incoming.projectId,
+    )
+    if (
+      existingById &&
+      JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
+      existingById.name === incoming.name
+    )
+      return { status: 'already-restored', projectId: incoming.projectId }
+    const overlap = existingById
+      ? { existing: summaryOf(existingById), reason: 'uuid' as const }
+      : existingByName
+        ? { existing: existingByName, reason: 'name' as const }
+        : null
+    if (overlap && !resolution)
+      return { status: 'overlap', ...overlap }
+    if (overlap && resolution === 'skip')
+      return { status: 'skipped', projectId: overlap.existing.projectId }
+    if (overlap && resolution === 'keep-both') {
+      incoming.projectId = newProjectId()
+      incoming.name = uniqueName(incoming.name, summaries.map((s) => s.name))
+    }
+    if (overlap && resolution === 'replace' && overlap.reason === 'name') {
+      // Replace the named project, keeping its UUID identity.
+      incoming.projectId = overlap.existing.projectId
+      const prior = await this.load(incoming.projectId)
+      if (prior) incoming.createdAt = prior.createdAt
+    }
+    incoming.envReviewRequired = hasEnvValues(incoming) || undefined
+    await this.save(incoming)
+    return {
+      status: 'imported',
+      projectId: incoming.projectId,
+      envReviewRequired: Boolean(incoming.envReviewRequired),
+    }
+  }
+}
+
+const summaryOf = (record: ProjectRecord): ProjectSummary => ({
+  projectId: record.projectId,
+  name: record.name,
+  template: record.template,
+  updatedAt: record.updatedAt,
+})
+
+function uniqueName(name: string, taken: string[]): string {
+  if (!taken.includes(name)) return name
+  for (let i = 2; ; i++) {
+    const candidate = `${name} (${i})`
+    if (!taken.includes(candidate)) return candidate
+  }
+}
+
+function validateRecord(record: ProjectRecord): void {
+  if (!isProjectId(record.projectId))
+    throw new SnapshotError('Project record has no valid UUID.')
+  if (!record.name.trim() || record.name.trim().length > 50)
+    throw new SnapshotError('Project name must be 1-50 characters.')
+  for (const [base, value] of Object.entries(record.state)) {
+    if (!isStateBase(base))
+      throw new SnapshotError(`Unexpected state base "${base}".`)
+    if (base !== 'schema-version' && !isValidStoredEntry(base, value))
+      throw new SnapshotError(`State "${base}" has an invalid shape.`)
+  }
+  for (const [key, value] of Object.entries(record.globals)) {
+    if (!(GLOBAL_KEYS as readonly string[]).includes(key))
+      throw new SnapshotError(`Unexpected global key "${key}".`)
+    if (!isValidStoredEntry(key, value))
+      throw new SnapshotError(`Global "${key}" has an invalid shape.`)
+  }
+}
+
+function recordFromSnapshot(snapshot: ProjectSnapshotV2): ProjectRecord {
+  const now = new Date().toISOString()
+  return {
+    projectId: snapshot.project.projectId,
+    name: snapshot.project.name,
+    template: snapshot.project.template,
+    schemaVersion: STORE_SCHEMA_VERSION,
+    createdAt: now,
+    updatedAt: now,
+    state: { ...snapshot.state, 'schema-version': STORE_SCHEMA_VERSION },
+    globals: { ...(snapshot.globals ?? {}) },
+  }
+}
+
+// --- snapshot v2 parse/serialize --------------------------------------------
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+
+export function parseSnapshotV2(text: string): ProjectSnapshotV2 {
+  if (new TextEncoder().encode(text).length > MAX_SNAPSHOT_BYTES)
+    throw new SnapshotError('Snapshot file is larger than 5 MB and cannot be imported.')
+  let data: unknown
+  try {
+    data = JSON.parse(text)
+  } catch {
+    throw new SnapshotError('Snapshot file is not valid JSON.')
+  }
+  if (!isRecord(data) || data.app !== SNAPSHOT_APP)
+    throw new SnapshotError('This file is not a bikinpakeai project snapshot.')
+  if (data.schemaVersion !== STORE_SCHEMA_VERSION)
+    throw new SnapshotError(
+      `Unsupported snapshot schema version ${String(data.schemaVersion)}; this build imports versions 1 and ${STORE_SCHEMA_VERSION}.`,
+    )
+  if (!['private-backup', 'shareable'].includes(data.exportKind as string))
+    throw new SnapshotError('Snapshot exportKind must be "private-backup" or "shareable".')
+  if (
+    !isRecord(data.project) ||
+    !isProjectId(data.project.projectId) ||
+    typeof data.project.name !== 'string' ||
+    !data.project.name.trim() ||
+    data.project.name.trim().length > 50 ||
+    !['blank', 'clinic'].includes(data.project.template as string)
+  )
+    throw new SnapshotError('Snapshot project needs a UUID, name and template.')
+  if (
+    typeof data.exportedAt !== 'string' ||
+    Number.isNaN(Date.parse(data.exportedAt))
+  )
+    throw new SnapshotError('Snapshot exportedAt must be an ISO 8601 date-time string.')
+  if (!isRecord(data.state))
+    throw new SnapshotError('Snapshot state must be an object.')
+  const state: Record<string, unknown> = {}
+  for (const [base, value] of Object.entries(data.state)) {
+    if (!isStateBase(base))
+      throw new SnapshotError(`Snapshot contains an unexpected state base "${base}".`)
+    if (base === 'schema-version') {
+      if (value !== STORE_SCHEMA_VERSION)
+        throw new SnapshotError(`state.schema-version must be ${STORE_SCHEMA_VERSION}.`)
+    } else if (!isValidStoredEntry(base, value)) {
+      throw new SnapshotError(`Snapshot state "${base}" has an invalid shape.`)
+    }
+    state[base] = value
+  }
+  const missing = REQUIRED_STATE_BASES.filter(
+    (base) => base !== 'schema-version' && !(base in state),
+  )
+  if (missing.length)
+    throw new SnapshotError(
+      `Snapshot is missing required project state: ${missing.join(', ')}.`,
+    )
+  // A shareable export must not smuggle secrets back in on import.
+  if (data.exportKind === 'shareable') {
+    for (const base of Object.keys(state))
+      if (SECRET_BASES.has(base) || SECRET_KEY_RE.test(base))
+        throw new SnapshotError(
+          `Shareable snapshot must not contain "${base}"; refusing to import secrets from it.`,
+        )
+    if (data.globals !== undefined)
+      throw new SnapshotError('Shareable snapshot must not contain globals.')
+  }
+  let globals: Record<string, unknown> | undefined
+  if (data.globals !== undefined) {
+    if (!isRecord(data.globals))
+      throw new SnapshotError('Snapshot globals must be an object.')
+    globals = {}
+    for (const [key, value] of Object.entries(data.globals)) {
+      if (!(GLOBAL_KEYS as readonly string[]).includes(key))
+        throw new SnapshotError(`Snapshot contains an unexpected global key "${key}".`)
+      if (!isValidStoredEntry(key, value))
+        throw new SnapshotError(`Snapshot global "${key}" has an invalid shape.`)
+      globals[key] = value
+    }
+  }
+  return {
+    app: SNAPSHOT_APP,
+    schemaVersion: STORE_SCHEMA_VERSION,
+    exportedAt: data.exportedAt,
+    exportKind: data.exportKind as ExportKind,
+    project: {
+      projectId: data.project.projectId,
+      name: data.project.name.trim(),
+      template: data.project.template as ProjectTemplate,
+    },
+    state,
+    ...(globals ? { globals } : {}),
+  }
+}
+
+export function serializeSnapshotV2(snapshot: ProjectSnapshotV2): string {
+  const text = JSON.stringify(snapshot, null, 2)
+  parseSnapshotV2(text)
+  return text
+}
+
+/** Parse either snapshot version; v1 is supported indefinitely. */
+export function parseAnySnapshot(
+  text: string,
+): { version: 1; snapshot: ProjectSnapshot } | { version: 2; snapshot: ProjectSnapshotV2 } {
+  let head: unknown
+  try {
+    head = JSON.parse(text)
+  } catch {
+    throw new SnapshotError('Snapshot file is not valid JSON.')
+  }
+  if (isRecord(head) && head.schemaVersion === STORE_SCHEMA_VERSION)
+    return { version: 2, snapshot: parseSnapshotV2(text) }
+  return { version: 1, snapshot: parseProjectSnapshot(text) }
+}
+
+/** Convert a v1 snapshot into a v2 record (UUID assigned on import). */
+export function recordFromV1(
+  snapshot: ProjectSnapshot,
+  projectId: string = newProjectId(),
+): ProjectRecord {
+  const state: Record<string, unknown> = {}
+  const globals: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(snapshot.state)) {
+    if ((GLOBAL_KEYS as readonly string[]).includes(key)) globals[key] = value
+    else {
+      const parsed = parseProjectKey(key)
+      if (parsed) state[parsed.base] = value
+    }
+  }
+  // Materialize required bases: a freshly created project may only
+  // have a few cache keys written, but the v2 record (and its export)
+  // must always be a complete project.
+  for (const base of REQUIRED_STATE_BASES)
+    if (!(base in state)) state[base] = defaultStoredEntry(base)
+  const now = new Date().toISOString()
+  const record: ProjectRecord = {
+    projectId,
+    name: snapshot.project.name,
+    template: snapshot.project.template,
+    schemaVersion: STORE_SCHEMA_VERSION,
+    createdAt: now,
+    updatedAt: now,
+    state: { ...state, 'schema-version': STORE_SCHEMA_VERSION },
+    globals,
+  }
+  record.envReviewRequired = hasEnvValues(record) || undefined
+  return record
+}
+
+/** Convert a v2 record back to the v1 snapshot shape for cache hydration. */
+export function recordToV1Snapshot(record: ProjectRecord): ProjectSnapshot {
+  const state: Record<string, unknown> = { ...record.globals }
+  for (const [base, value] of Object.entries(record.state))
+    if (base !== 'schema-version')
+      state[projectKey(base, record.name)] = value
+  state[projectKey('schema-version', record.name)] = 1
+  return {
+    app: SNAPSHOT_APP,
+    schemaVersion: 1,
+    exportedAt: new Date().toISOString(),
+    project: { name: record.name, template: record.template },
+    state,
+  }
+}
+
+// --- v1 -> v2 migration -------------------------------------------------------
+
+export type MigrationReport = {
+  migrated: { name: string; projectId: string }[]
+  /** Corrupt/unsupported entries: reported, v1 source retained. */
+  quarantined: { project: string; key: string; reason: string }[]
+  alreadyMigrated: string[]
+}
+
+function readJson(storage: StorageLike, key: string): unknown {
+  try {
+    const raw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+    return raw === null ? undefined : JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Migrate every v1 localStorage project into the store. Idempotent
+ * (name->UUID mapping is recorded), verified by re-reading each record,
+ * and non-destructive: v1 source data is retained until the user
+ * explicitly cleans it up. A failed project leaves v1 fully usable.
+ */
+export async function migrateV1Projects(
+  storage: StorageLike,
+  store: ProjectStoreImpl,
+): Promise<MigrationReport> {
+  const report: MigrationReport = { migrated: [], quarantined: [], alreadyMigrated: [] }
+  const projects = readJson(storage, 'projects')
+  const names = Array.isArray(projects)
+    ? projects.filter((n): n is string => typeof n === 'string')
+    : []
+  const templates = (readJson(storage, 'project-templates') ?? {}) as Record<
+    string,
+    ProjectTemplate
+  >
+  const registry = await store.registry()
+  for (const name of names) {
+    const knownId = registry.byName[name]
+    if (knownId && (await store.load(knownId))) {
+      report.alreadyMigrated.push(name)
+      continue
+    }
+    // Quarantine scan: corrupt entries are reported, never silently
+    // dropped. collectProjectSnapshot defaults/omits them (and its
+    // repair pass would overwrite the raw), so corrupt raws are backed
+    // up here and restored afterwards — v1 stays recoverable as-is.
+    const corruptRaws = new Map<string, string>()
+    for (let i = 0; i < storage.length; i++) {
+      const full = storage.key(i)
+      if (!full?.startsWith(STORAGE_PREFIX)) continue
+      const parsed = parseProjectKey(full.slice(STORAGE_PREFIX.length))
+      if (!parsed || parsed.project !== name || !isStateBase(parsed.base))
+        continue
+      let value: unknown
+      try {
+        value = JSON.parse(storage.getItem(full) ?? 'null')
+      } catch {
+        report.quarantined.push({ project: name, key: parsed.base, reason: 'not valid JSON' })
+        corruptRaws.set(full, storage.getItem(full)!)
+        continue
+      }
+      if (parsed.base !== 'schema-version' && !isValidStoredEntry(parsed.base, value)) {
+        report.quarantined.push({ project: name, key: parsed.base, reason: 'invalid shape for its base' })
+        corruptRaws.set(full, storage.getItem(full)!)
+      }
+    }
+    let snapshot: ProjectSnapshot
+    try {
+      snapshot = collectProjectSnapshot(
+        storage,
+        name,
+        templates[name] === 'blank' ? 'blank' : 'clinic',
+      )
+    } catch (error) {
+      report.quarantined.push({
+        project: name,
+        key: 'schema-version',
+        reason: error instanceof Error ? error.message : 'unsupported version',
+      })
+      continue
+    }
+    for (const [full, raw] of corruptRaws)
+      try { storage.setItem(full, raw) } catch { /* report already records it */ }
+    const record = recordFromV1(snapshot, knownId ?? newProjectId())
+    try {
+      await store.save(record)
+    } catch (error) {
+      report.quarantined.push({
+        project: name,
+        key: '(store)',
+        reason: error instanceof Error ? error.message : 'store write failed',
+      })
+      continue
+    }
+    const reread = await store.load(record.projectId)
+    if (!reread || JSON.stringify(reread.state) !== JSON.stringify(record.state)) {
+      report.quarantined.push({
+        project: name,
+        key: '(verify)',
+        reason: 'migrated record did not verify on re-read; v1 retained',
+      })
+      continue
+    }
+    report.migrated.push({ name, projectId: record.projectId })
+  }
+  return report
+}
+
+/**
+ * Explicit cleanup of retained v1 source data — only for projects whose
+ * migration verified. Never called automatically.
+ */
+export async function cleanupV1Source(
+  storage: StorageLike,
+  store: ProjectStoreImpl,
+): Promise<string[]> {
+  const registry = await store.registry()
+  const cleaned: string[] = []
+  for (const [name, projectId] of Object.entries(registry.byName)) {
+    if (!(await store.load(projectId))) continue
+    const keys: string[] = []
+    for (let i = 0; i < storage.length; i++) {
+      const full = storage.key(i)
+      if (!full?.startsWith(STORAGE_PREFIX)) continue
+      const parsed = parseProjectKey(full.slice(STORAGE_PREFIX.length))
+      if (parsed?.project === name) keys.push(full)
+    }
+    for (const key of keys) storage.removeItem(key)
+    cleaned.push(name)
+  }
+  return cleaned
+}
+
+// --- browser singleton + cache sync -------------------------------------------
+
+let browserStore: ProjectStoreImpl | null = null
+export function getBrowserStore(): ProjectStoreImpl {
+  browserStore ??= new ProjectStoreImpl(new IndexedDbBackend())
+  return browserStore
+}
+
+/**
+ * Sync one project from the localStorage cache into IndexedDB
+ * (write-through). Identity comes from the recorded name->UUID
+ * mapping; a brand-new project gets its UUID here.
+ */
+export async function syncProjectToStore(
+  storage: StorageLike,
+  name: string,
+  template: ProjectTemplate,
+  store: ProjectStoreImpl = getBrowserStore(),
+): Promise<ProjectRecord> {
+  const registry = await store.registry()
+  const snapshot = collectProjectSnapshot(storage, name, template)
+  const existing = registry.byName[name]
+    ? await store.load(registry.byName[name])
+    : null
+  const record = recordFromV1(
+    snapshot,
+    existing?.projectId ?? registry.byName[name] ?? newProjectId(),
+  )
+  if (existing) {
+    record.createdAt = existing.createdAt
+    record.envReviewRequired = existing.envReviewRequired
+  }
+  await store.save(record)
+  return record
+}

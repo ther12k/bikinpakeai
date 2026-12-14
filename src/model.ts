@@ -135,6 +135,18 @@ export function clearStoredSessionState(): void {
 }
 
 /**
+ * Write-through hook (PR #10): project-store registers here so every
+ * persisted edit also syncs the project into IndexedDB. Listener
+ * errors must never break editing; the store surfaces its own failures.
+ */
+let storedWriteListener: ((key: string) => void) | null = null
+export function setStoredWriteListener(
+  listener: ((key: string) => void) | null,
+): void {
+  storedWriteListener = listener
+}
+
+/**
  * Resolve a stored entry on mount, extracted for regression tests.
  *
  * Read-compat: state written before PR #7 used the ambiguous
@@ -272,6 +284,11 @@ export function createStoredSetter<T>(
       if (tombstone) store.removeItem?.(`${STORAGE_PREFIX}${tombstone}`)
     } catch {
       /* Storage is optional in private browsing. */
+    }
+    try {
+      storedWriteListener?.(key)
+    } catch {
+      /* Sync failures are reported by the store, not the editor. */
     }
     setState(next)
   }

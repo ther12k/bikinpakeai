@@ -1,7 +1,13 @@
 # Project schema v2 RFC (M2)
 
-Status: **RFC — design only.** Current state is documented in
-[SCHEMA.md](SCHEMA.md) (schemaVersion 1, `localStorage`). Companion
+Status: **Implemented (PR #10)** — `src/project-store.ts`: UUID identity,
+IndexedDB primary store (projects/specs/workspace/runs/repoBindings/
+evidence/meta), v1 migration with quarantine report + retained v1
+source, snapshot v2 private-backup/shareable, overlap reconciliation,
+atomic quota failure. localStorage remains a synchronous write-through
+cache hydrated from IndexedDB at boot (components are synchronous);
+JSON snapshots stay the cross-origin path. v1 state is documented in
+[SCHEMA.md](SCHEMA.md). Companion
 docs: [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md).
 
