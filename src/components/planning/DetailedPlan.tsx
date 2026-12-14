@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { makeId, useStored, type ProjectTemplate, type Screen } from '../../model'
+import { projectKey } from '../../storage-keys'
 import {
   planBranchesFor,
   scopeNames,
@@ -131,13 +132,13 @@ function BlockDiagram({
   project: string
   screens: Screen[]
 }) {
-  const [actors, setActors] = useStored<Block[]>(`diagram-actors-${project}`, [
+  const [actors, setActors] = useStored<Block[]>(projectKey('diagram-actors', project), [
     { id: 'patients', label: 'Patients', note: 'Book & manage visits' },
     { id: 'staff', label: 'Clinic staff', note: 'Manage the schedule' },
     { id: 'dentists', label: 'Dentists', note: 'Record treatments' },
   ])
   const [appBlocks, setAppBlocks] = useStored<Block[]>(
-    `diagram-app-${project}`,
+    projectKey('diagram-app', project),
     [
       {
         id: 'ui',
@@ -156,7 +157,7 @@ function BlockDiagram({
       },
     ],
   )
-  const [infra, setInfra] = useStored<Block[]>(`diagram-infra-${project}`, [
+  const [infra, setInfra] = useStored<Block[]>(projectKey('diagram-infra', project), [
     { id: 'storage', label: 'Browser storage', note: 'Local workspace data' },
     { id: 'api', label: 'Clinic API', note: 'Future integration' },
     { id: 'notify', label: 'Notifications', note: 'Future integration' },

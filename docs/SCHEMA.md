@@ -12,7 +12,8 @@ value. There is no backend, database, or account state.
 
 ## Versioning & migration
 
-- Per project: `studio-v1:schema-version-<project>` holds `1`.
+- Per project: `studio-v1:p:<len>:<project>:schema-version` holds `1`
+  (canonical key spelling below).
 - State written before M1 Task 2 has no version key (**v0**). On workspace
   load, `migrateStoredProject` stamps v0 state as `1` — the shape did not
   change, so migration is lossless. A version other than 1 is rejected with
@@ -31,7 +32,38 @@ value. There is no backend, database, or account state.
 | `environment-vars` | rows | Clinic sample env vars (global, legacy); exported |
 | `treatment-notes` | rows | Clinic preview notes (global, legacy); exported |
 
-## Per-project keys (`<base>-<project name>`)
+## Per-project keys (`p:<project length>:<project>:<base>`)
+
+Canonical keys length-prefix the project segment (`src/storage-keys.ts`),
+so the split is exact for any project name. The pre-PR#7 spelling
+`<base>-<project name>` was ambiguous — `branch-snapshots` for project
+"demo" and `branch` for project "snapshots-demo" were the same key, as
+were the global `environment-vars` and `environment` for project "vars".
+Legacy keys are still read as a fallback and migrated on load: each is
+copied to its canonical key only when its shape is valid for the
+destination base (colliding bases have disjoint shapes, e.g.
+`branch-snapshots` object vs `branch` string), so the compatible
+claimant keeps the raw value and an incompatible destination gets its
+default instead of state the export parser would reject; an
+already-poisoned canonical entry is repaired the same way. A legacy
+entry is deleted only once every project that could claim it is
+resolved: its canonical entry parses and is shape-valid for its base,
+or it has a valid tombstone (below). A corrupt canonical entry — e.g.
+migration's repair write failed on quota — is not resolved, so the
+valid legacy copy is retained until the owner can repair from it,
+whether the owner or another claimant migrates/imports first. The
+global `environment-vars` entry is never adopted as project "vars"'s
+`environment`.
+
+When a complete import omits optional state whose legacy copy must be
+retained for another colliding claimant, import stores a tombstone
+marker (`p:<len>:<project>:tombstone-<base>` = `true`) instead of
+deleting the shared legacy entry. Migration, the `useStored` fallback,
+and export collection all honor a well-formed (`true`) marker, so the
+deleted state cannot resurrect on reload or re-export; a corrupt or
+non-`true` marker is not a deletion record and blocks neither
+recovery nor cleanup. A later import (or edit) that re-creates the
+entry clears it. Markers are never exported.
 
 | Base | Stage | Shape |
 | --- | --- | --- |
@@ -90,11 +122,14 @@ project page) produces one file:
   "schemaVersion": 1,
   "exportedAt": "2026-12-14T00:00:00.000Z",
   "project": { "name": "Klinik Gigi", "template": "clinic" },
-  "state": { "stage-v2-Klinik Gigi": 2, "product-plan-Klinik Gigi": { } }
+  "state": { "p:11:Klinik Gigi:stage-v2": 2, "p:11:Klinik Gigi:product-plan": { } }
 }
 ```
 
-`state` keys are the unprefixed storage keys above. Import validates the
+`state` keys are the unprefixed storage keys above. Snapshots exported
+before PR #7 carry legacy `<base>-<project>` state keys; import accepts
+and normalizes them to canonical keys (both spellings of one entry in a
+single file is rejected as ambiguous). Import validates the
 whole envelope before writing anything (`src/project-snapshot.ts`):
 app tag, exact `schemaVersion`, project name/template, a whitelist of
 state keys for that project, deep per-entry shape checks (array/object

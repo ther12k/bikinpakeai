@@ -12,6 +12,7 @@ import {
   Workflow,
 } from 'lucide-react'
 import { makeId, useStored, type ProjectTemplate, type Screen } from '../model'
+import { projectKey } from '../storage-keys'
 import { scopeNames, type BranchId, type ProjectPlan } from '../planning'
 import { MindMap } from './planning/MindMap'
 import { DetailedPlan } from './planning/DetailedPlan'
@@ -45,7 +46,7 @@ export function PlanningWorkspace({
   onTasks,
   taskCount,
 }: Props) {
-  const [view, setView] = useStored<PlanningView>(`planning-view-${project}`, 'map')
+  const [view, setView] = useStored<PlanningView>(projectKey('planning-view', project), 'map')
   const [editor, setEditor] = useState<Editor | null>(null)
   const [fullscreen, setFullscreen] = useState(false)
   const [openFlow, setOpenFlow] = useState<string | null>(null)

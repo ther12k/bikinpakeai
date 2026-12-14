@@ -32,6 +32,7 @@ import {
   X,
 } from 'lucide-react'
 import { makeId, useStored } from '../model'
+import { projectKey } from '../storage-keys'
 import {
   boardColumns,
   taskCode,
@@ -84,7 +85,7 @@ export function TaskWorkspace({
   requirementCount,
 }: Props) {
   const [view, setView] = useStored<'board' | 'list'>(
-    `task-view-${project}`,
+    projectKey('task-view', project),
     'board',
   )
   const [query, setQuery] = useState('')

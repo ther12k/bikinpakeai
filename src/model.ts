@@ -1,5 +1,18 @@
 import { useCallback, useRef, useState, type SetStateAction } from 'react'
 import {
+  STORAGE_PREFIX,
+  legacyFallbackKey,
+  parseProjectKey,
+  tombstoneKeyFor,
+} from './storage-keys'
+// project-snapshot imports only the ProjectTemplate *type* from this
+// module, so this runtime import creates no cycle.
+import {
+  GLOBAL_KEYS,
+  isValidStoredEntry,
+  isValidTombstoneRaw,
+} from './project-snapshot'
+import {
   House,
   CalendarDays,
   CircleCheck,
@@ -121,16 +134,102 @@ export function clearStoredSessionState(): void {
   sessionStore.clear()
 }
 
+/**
+ * Resolve a stored entry on mount, extracted for regression tests.
+ *
+ * Read-compat: state written before PR #7 used the ambiguous
+ * `<base>-<project>` spelling. A legacy value is adopted (and copied to
+ * the canonical key so colliding projects diverge) only when its shape
+ * is valid for this key's base (Dot P2-01) — `branch-snapshots/demo`
+ * needs an object, `branch/snapshots-demo` a string, and the shared
+ * legacy entry belongs to whichever claimant it fits. An incompatible
+ * destination resolves to `initial` and materializes it canonically;
+ * a canonical entry already poisoned by the pre-fix copy is repaired
+ * the same way (a shape-valid legacy copy wins over it). The legacy
+ * entry itself is never deleted here — it may be the only copy
+ * another colliding project can still read; migrateStoredProject
+ * removes it once every claimant is resolved. A tombstone (entry
+ * deleted by an import, P2-02) blocks the legacy fallback entirely
+ * and resolves to `initial` without materializing anything, unless a
+ * shape-valid canonical entry exists (the user re-created it).
+ * Keys with no known state shape (registry/preferences) keep the
+ * plain parse-or-initial behavior.
+ */
+export function resolveStoredValue<T>(
+  key: string,
+  initial: T,
+  storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>,
+): T {
+  const parsed = parseProjectKey(key)
+  const base =
+    parsed?.base ??
+    ((GLOBAL_KEYS as readonly string[]).includes(key) ? key : null)
+  const shapeValid = (value: unknown) =>
+    base === null || isValidStoredEntry(base, value)
+  const tryWrite = (write: () => void) => {
+    try {
+      write()
+    } catch {
+      /* Best-effort; the resolved value still loads from memory. */
+    }
+  }
+  const parse = (raw: string): { ok: boolean; value: unknown } => {
+    try {
+      return { ok: true, value: JSON.parse(raw) }
+    } catch {
+      return { ok: false, value: undefined }
+    }
+  }
+  try {
+    const canonicalRaw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+    if (canonicalRaw !== null) {
+      const { ok, value } = parse(canonicalRaw)
+      if (ok && shapeValid(value)) return value as T
+      // Poisoned/corrupt canonical: fall through to legacy repair.
+    }
+    const tombstone = tombstoneKeyFor(key)
+    if (
+      tombstone &&
+      // Only a well-formed (`true`) marker is a deletion record; a
+      // corrupt marker must not block recovery from the legacy copy.
+      isValidTombstoneRaw(storage.getItem(`${STORAGE_PREFIX}${tombstone}`))
+    ) {
+      if (canonicalRaw !== null)
+        tryWrite(() => storage.removeItem(`${STORAGE_PREFIX}${key}`))
+      return initial
+    }
+    const legacy = legacyFallbackKey(key)
+    const legacyRaw = legacy
+      ? storage.getItem(`${STORAGE_PREFIX}${legacy}`)
+      : null
+    if (legacyRaw !== null) {
+      const { ok, value } = parse(legacyRaw)
+      if (ok && shapeValid(value)) {
+        tryWrite(() => storage.setItem(`${STORAGE_PREFIX}${key}`, legacyRaw))
+        return value as T
+      }
+      // Incompatible with this base: it is the colliding claimant's
+      // value. Default here, keep the raw legacy entry for its owner.
+      tryWrite(() =>
+        storage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(initial)),
+      )
+      return initial
+    }
+    if (canonicalRaw !== null)
+      // Poisoned canonical with no legacy copy to repair from.
+      tryWrite(() =>
+        storage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(initial)),
+      )
+    return initial
+  } catch {
+    return initial
+  }
+}
+
 export function useStored<T>(key: string, initial: T) {
   const [value, setState] = useState<T>(() => {
     if (sessionStore.has(key)) return sessionStore.get(key) as T
-    let resolved = initial
-    try {
-      const old = localStorage.getItem(`studio-v1:${key}`)
-      if (old) resolved = JSON.parse(old) as T
-    } catch {
-      resolved = initial
-    }
+    const resolved = resolveStoredValue(key, initial, localStorage)
     sessionStore.set(key, resolved)
     return resolved
   })
@@ -152,7 +251,8 @@ export function createStoredSetter<T>(
   key: string,
   latest: { current: T },
   setState: (next: T) => void,
-  storage: () => Pick<Storage, 'setItem'>,
+  storage: () => Pick<Storage, 'setItem'> &
+    Partial<Pick<Storage, 'removeItem'>>,
 ) {
   return (update: SetStateAction<T>) => {
     const next =
@@ -163,7 +263,13 @@ export function createStoredSetter<T>(
     sessionStore.set(key, next)
     // Commit before navigating: a preview screen may unmount in the same event.
     try {
-      storage().setItem(`studio-v1:${key}`, JSON.stringify(next))
+      const store = storage()
+      store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
+      // The value exists again: clear any import tombstone (P2-02).
+      // Only after a successful persist — if the write failed, the
+      // marker must stay so a reload cannot resurrect the legacy copy.
+      const tombstone = tombstoneKeyFor(key)
+      if (tombstone) store.removeItem?.(`${STORAGE_PREFIX}${tombstone}`)
     } catch {
       /* Storage is optional in private browsing. */
     }

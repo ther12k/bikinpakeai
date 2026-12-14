@@ -53,7 +53,8 @@ import {
   HANDOFF_MARKDOWN_FILENAME,
 } from '../handoff-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
-import { copyTextToClipboard } from '../clipboard'
+import { copyAgentPrompt } from '../clipboard'
+import { projectKey } from '../storage-keys'
 import {
   applyResultImport,
   implTaskId,
@@ -183,12 +184,16 @@ export function DevelopmentWorkspace({
     }
     return handoff
   }
-  const copyAgentPrompt = async () => {
+  const copyPrompt = async () => {
     const handoff = validatedHandoff()
     if (!handoff) return
-    const copied = await copyTextToClipboard(renderHandoffMarkdown(handoff))
+    // onExportHandoff fires only on a successful copy (see clipboard.ts).
+    const copied = await copyAgentPrompt({
+      text: renderHandoffMarkdown(handoff),
+      ctxId: handoff.ctxId,
+      onExportHandoff,
+    })
     if (copied) {
-      onExportHandoff(handoff.ctxId)
       notify(`Copied agent prompt (${handoff.ctxId}) — paste it into ${agent}`)
     } else {
       notify('Clipboard unavailable — download handoff.md instead')
@@ -290,13 +295,15 @@ export function DevelopmentWorkspace({
             replies with <code>bikinpakeai-result.v1.json</code>.
           </p>
           <button
+            type="button"
             className="secondary-btn full-width"
-            onClick={() => void copyAgentPrompt()}
+            onClick={() => void copyPrompt()}
           >
             <Copy size={13} />
             Copy agent prompt
           </button>
           <button
+            type="button"
             className="secondary-btn full-width"
             onClick={() => exportHandoff('markdown')}
           >
@@ -304,6 +311,7 @@ export function DevelopmentWorkspace({
             Download handoff.md
           </button>
           <button
+            type="button"
             className="secondary-btn full-width"
             onClick={() => exportHandoff('json')}
           >
@@ -311,6 +319,7 @@ export function DevelopmentWorkspace({
             Download bikinpakeai-handoff.v1.json
           </button>
           <button
+            type="button"
             className="secondary-btn full-width"
             onClick={() => resultInput.current?.click()}
           >
@@ -1109,7 +1118,7 @@ export function DeployWorkspace({
 }) {
   const [kind, setKind] = useState<ScreenKind>('home')
   const isClinic = template === 'clinic'
-  const [vars, setVars] = useStored(isClinic ? 'environment-vars' : `environment-vars-${project}`, [
+  const [vars, setVars] = useStored(isClinic ? 'environment-vars' : projectKey('environment-vars', project), [
     { key: 'APP_NAME', value: project },
     ...(isClinic ? [{
       key: 'APP_URL',

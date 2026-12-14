@@ -52,6 +52,7 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import { parseProjectKey, projectKey } from './storage-keys'
 import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
 import { buildHandoff } from './handoff-contract'
 import {
@@ -121,7 +122,12 @@ function legacyProjects() {
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const key = localStorage.key(i)
-      if (key?.startsWith('studio-v1:') && key.endsWith(`-${sampleProject}`)) {
+      if (!key?.startsWith('studio-v1:')) continue
+      const unprefixed = key.slice('studio-v1:'.length)
+      if (
+        parseProjectKey(unprefixed)?.project === sampleProject ||
+        unprefixed.endsWith(`-${sampleProject}`)
+      ) {
         return [sampleProject]
       }
     }
@@ -292,13 +298,13 @@ function Workspace({
   openCreatePage: () => void
 }) {
   const isSample = template === 'clinic'
-  const [stage, setStage] = useStored(`stage-v2-${project}`, 0)
+  const [stage, setStage] = useStored(projectKey('stage-v2', project), 0)
   const [approved, setApproved] = useStored<number[]>(
-    `approved-v2-${project}`,
+    projectKey('approved-v2', project),
     [],
   )
   const [rawPlan, setPlan] = useStored<ProjectPlan>(
-    `product-plan-${project}`,
+    projectKey('product-plan', project),
     createInitialPlan(project, template),
   )
   const plan: ProjectPlan = {
@@ -306,11 +312,11 @@ function Workspace({
     criteria: rawPlan.criteria ?? (isSample ? [...acceptanceCriteria] : []),
   }
   const [boardTasks, setBoardTasks] = useStored<BoardTask[]>(
-    `task-board-${project}`,
+    projectKey('task-board', project),
     [],
   )
   const [generatedFingerprint, setGeneratedFingerprint] = useStored(
-    `task-plan-version-${project}`,
+    projectKey('task-plan-version', project),
     '',
   )
   const [generating, setGenerating] = useState(false)
@@ -318,14 +324,14 @@ function Workspace({
   const currentPlanFingerprint = planFingerprint(plan)
   const boardStale = hasBoard && generatedFingerprint !== currentPlanFingerprint
   const pendingTaskReviews = boardTasks.filter((task) => task.sourceReview).length
-  const [staleStages, setStaleStages] = useStored<number[]>(`plan-stage-review-${project}`, [])
+  const [staleStages, setStaleStages] = useStored<number[]>(projectKey('plan-stage-review', project), [])
   const [screens, setScreens] = useStored<Screen[]>(
-    `screens-${project}`,
+    projectKey('screens', project),
     createInitialScreens(template),
   )
-  const [current, setCurrent] = useStored(`screen-${project}`, isSample ? 'home' : '')
+  const [current, setCurrent] = useStored(projectKey('screen', project), isSample ? 'home' : '')
   const [settings, setSettings] = useStored<DesignSettings>(
-    `design-${project}`,
+    projectKey('design', project),
     createInitialDesignSettings(template),
   )
   const [preferences, setPreferences] = useStored<Preferences>('preferences', {
@@ -333,27 +339,27 @@ function Workspace({
     grid: true,
     reduceMotion: false,
   })
-  const [branches, setBranches] = useStored(`branches-${project}`, ['main'])
-  const [branch, setBranch] = useStored(`branch-${project}`, 'main')
+  const [branches, setBranches] = useStored(projectKey('branches', project), ['main'])
+  const [branch, setBranch] = useStored(projectKey('branch', project), 'main')
   const [snapshots, setSnapshots] = useStored<
     Record<string, { settings: DesignSettings; screens: Screen[] }>
-  >(`branch-snapshots-${project}`, {})
-  const [notes, setNotes] = useStored<Note[]>(`notes-${project}`, [])
+  >(projectKey('branch-snapshots', project), {})
+  const [notes, setNotes] = useStored<Note[]>(projectKey('notes', project), [])
   const [dialog, setDialog] = useState<DialogName>(null)
   const [toast, setToast] = useState('')
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [tasks, setTasks] = useStored(
-    `tasks-${project}`,
+    projectKey('tasks', project),
     taskNames.map((_, i) => isSample && i < 5),
   )
   const [building, setBuilding] = useState(false)
   // M1 Task 4: real run result imported in Development (null = none yet,
   // every Dev/Testing surface stays labeled Simulated).
   const [importedResult, setImportedResult] = useStored<ImportedResult | null>(
-    `imported-result-${project}`,
+    projectKey('imported-result', project),
     null,
   )
-  const [handoffCtx, setHandoffCtx] = useStored(`handoff-ctx-${project}`, '')
+  const [handoffCtx, setHandoffCtx] = useStored(projectKey('handoff-ctx', project), '')
   // Lifted from DevelopmentWorkspace so the Workspace can compute the
   // current spec ctx and expire an imported result after any spec
   // change (branch/stack/design/plan), not just at import time.
@@ -365,22 +371,22 @@ function Workspace({
     'Tailwind CSS',
   ])
   const [results, setResults] = useStored<(boolean | null)[]>(
-    `tests-${project}`,
+    projectKey('tests', project),
     isSample ? [true, true, true, true, false, null, null, null] : Array<boolean | null>(8).fill(null),
   )
   const [testing, setTesting] = useState(false)
-  const [fixed, setFixed] = useStored(`test-fix-${project}`, false)
+  const [fixed, setFixed] = useStored(projectKey('test-fix', project), false)
   const [environment, setEnvironment] = useStored(
-    `environment-${project}`,
+    projectKey('environment', project),
     'Production',
   )
   const [releases, setReleases] = useStored(
-    `releases-${project}`,
+    projectKey('releases', project),
     isSample ? initialReleases : [],
   )
-  const [checks, setChecks] = useStored(`preflight-${project}`, Array<boolean>(5).fill(isSample))
+  const [checks, setChecks] = useStored(projectKey('preflight', project), Array<boolean>(5).fill(isSample))
   const [publishing, setPublishing] = useState(false)
-  const [published, setPublished] = useStored(`published-${project}`, false)
+  const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
     ? screens.find((s) => s.kind === previewKind) ?? screens[0]
@@ -465,28 +471,28 @@ function Workspace({
         // coding-agent, chat...): latest session values win over stale
         // persisted ones when their storage writes failed.
         ...exportableSessionState(getStoredSessionState(), project),
-        [`stage-v2-${project}`]: activeStage,
-        [`approved-v2-${project}`]: approved,
-        [`product-plan-${project}`]: plan,
-        [`task-board-${project}`]: boardTasks,
-        [`task-plan-version-${project}`]: generatedFingerprint,
-        [`plan-stage-review-${project}`]: staleStages,
-        [`screens-${project}`]: screens,
-        [`screen-${project}`]: current,
-        [`design-${project}`]: settings,
-        [`branches-${project}`]: branches,
-        [`branch-${project}`]: branch,
-        [`branch-snapshots-${project}`]: snapshots,
-        [`notes-${project}`]: notes,
-        [`tasks-${project}`]: tasks,
-        [`tests-${project}`]: results,
-        [`test-fix-${project}`]: fixed,
-        [`environment-${project}`]: environment,
-        [`releases-${project}`]: releases,
-        [`preflight-${project}`]: checks,
-        [`published-${project}`]: published,
-        [`imported-result-${project}`]: importedResult,
-        [`handoff-ctx-${project}`]: handoffCtx,
+        [projectKey('stage-v2', project)]: activeStage,
+        [projectKey('approved-v2', project)]: approved,
+        [projectKey('product-plan', project)]: plan,
+        [projectKey('task-board', project)]: boardTasks,
+        [projectKey('task-plan-version', project)]: generatedFingerprint,
+        [projectKey('plan-stage-review', project)]: staleStages,
+        [projectKey('screens', project)]: screens,
+        [projectKey('screen', project)]: current,
+        [projectKey('design', project)]: settings,
+        [projectKey('branches', project)]: branches,
+        [projectKey('branch', project)]: branch,
+        [projectKey('branch-snapshots', project)]: snapshots,
+        [projectKey('notes', project)]: notes,
+        [projectKey('tasks', project)]: tasks,
+        [projectKey('tests', project)]: results,
+        [projectKey('test-fix', project)]: fixed,
+        [projectKey('environment', project)]: environment,
+        [projectKey('releases', project)]: releases,
+        [projectKey('preflight', project)]: checks,
+        [projectKey('published', project)]: published,
+        [projectKey('imported-result', project)]: importedResult,
+        [projectKey('handoff-ctx', project)]: handoffCtx,
       })
       // Validate the exact file bytes with the import parser (incl. the
       // 5 MiB limit) before downloading or claiming success.

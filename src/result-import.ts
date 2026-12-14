@@ -104,11 +104,18 @@ export const isResultExpired = (
   currentCtxId: string,
 ) => Boolean(imported) && imported!.ctxId !== currentCtxId
 
+/**
+ * Testing passes only for a COMPLETED result whose verification all
+ * passed (PR #7, Astra Check B). A partial/failed result with passing
+ * checks is contradictory evidence — the agent itself says the work is
+ * not done — so it must never make the project release-ready.
+ */
 export const realTestsPassed = (
   imported: ImportedResult | null,
   currentCtxId: string,
 ) =>
   Boolean(imported) &&
+  imported!.status === 'completed' &&
   !isResultExpired(imported, currentCtxId) &&
   (imported!.verification?.length ?? 0) > 0 &&
   imported!.verification.every((v) => v.status === 'passed')

@@ -1,4 +1,5 @@
 import { makeId, type ProjectTemplate } from './model'
+import { STORAGE_PREFIX, legacyProjectKey, projectKey } from './storage-keys'
 
 export type Priority = 'High' | 'Medium' | 'Low'
 export type BranchId =
@@ -104,7 +105,10 @@ export function inferBranch(text: string): BranchId {
 export function initialPlan(project: string): ProjectPlan {
   const read = <T>(key: string, fallback: T): T => {
     try {
-      const raw = localStorage.getItem(`studio-v1:${key}-${project}`)
+      // Canonical key first, legacy `<key>-<project>` seed as fallback.
+      const raw =
+        localStorage.getItem(`${STORAGE_PREFIX}${projectKey(key, project)}`) ??
+        localStorage.getItem(`${STORAGE_PREFIX}${legacyProjectKey(key, project)}`)
       return raw ? (JSON.parse(raw) as T) : fallback
     } catch {
       return fallback

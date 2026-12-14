@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { makeId, nowTime, useStored, type Message, type ProjectTemplate, type Screen } from '../model'
+import { projectKey } from '../storage-keys'
 import { CheckLine, Dropdown, MenuItem } from './UI'
 
 type Props = {
@@ -22,7 +23,7 @@ type Props = {
 export function AgentPanel({ mode, project, screens, onRequest, template = 'clinic' }: Props) {
   const isDesign = mode === 'Design'
   const [messages, setMessages] = useStored<Message[]>(
-    `chat-${mode}-${project}`,
+    projectKey(`chat-${mode}`, project),
     template === 'blank' ? [] : [
       {
         id: 'brief',
