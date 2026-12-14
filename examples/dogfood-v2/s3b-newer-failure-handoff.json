@@ -1,0 +1,166 @@
+{
+  "kind": "bikinpakeai-handoff",
+  "schemaVersion": 3,
+  "ctxId": "ctx-a757ffe5",
+  "run": {
+    "runId": "run-43a2738d-295e-44c2-a3c6-8b65a2cf1b8d",
+    "projectId": "failed-alone-sample",
+    "repositoryId": "857f0c97c926d384",
+    "specDigest": "sha256:a8eac49d5848a60dd6282a341c918d94ad0cb509389f6836656bee7313fb5e8c",
+    "handoffDigest": "sha256:48008ffd96ab3e7102f72c3b4a6033e5622263f624928dbf373eb25f952209e9",
+    "baseCommit": "24857c1f587d6c2776ff309467b8889d90457de7",
+    "createdAt": "2026-12-14T22:41:19.504Z"
+  },
+  "project": {
+    "id": "failed-alone-sample",
+    "name": "Failed Alone Sample",
+    "template": "blank"
+  },
+  "agent": {
+    "preferred": "Claude Code",
+    "supported": [
+      "Pi",
+      "Claude Code",
+      "Codex",
+      "OpenCode"
+    ]
+  },
+  "repository": {
+    "suggestedSlug": "studio/failed-alone-sample",
+    "branch": "main",
+    "stack": {
+      "Frontend": "React + Vite",
+      "Services": "Local services",
+      "Database": "Browser storage",
+      "Styling": "Tailwind CSS"
+    }
+  },
+  "plan": {
+    "overview": "",
+    "acceptanceCriteria": []
+  },
+  "tasks": [
+    {
+      "id": "p6i9o2pi",
+      "title": "Define the MVP scope",
+      "description": "Document the product goals and decide what belongs in the first version.",
+      "status": "todo",
+      "priority": "High",
+      "area": "Research",
+      "assignee": "you",
+      "acceptance": [
+        "Document the product goals and initial scope"
+      ],
+      "source": "Product overview & scope"
+    },
+    {
+      "id": "15ynfht2",
+      "title": "Review the task breakdown",
+      "description": "Review the generated tasks for Failed Alone Sample, clarify priorities, and approve the handoff to Design.",
+      "status": "progress",
+      "priority": "High",
+      "area": "Research",
+      "assignee": "you",
+      "acceptance": [
+        "Review task priorities and ownership",
+        "Approve the board for design"
+      ],
+      "source": "Planning handoff"
+    }
+  ],
+  "implementation": [
+    {
+      "id": "impl-01",
+      "title": "Set up project and dependencies",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-02",
+      "title": "Build the approved screens",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-03",
+      "title": "Add shared layout and navigation",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-04",
+      "title": "Check responsive layouts",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-05",
+      "title": "Set up the service layer",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-06",
+      "title": "Handle user input",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-07",
+      "title": "Handle empty and error states",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-08",
+      "title": "Configure local data storage",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-09",
+      "title": "Connect frontend and data services",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-10",
+      "title": "Verify the main user flows",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    }
+  ],
+  "design": {
+    "settings": {
+      "accent": "#7250d5",
+      "typography": "Modern",
+      "headline": ""
+    },
+    "screens": []
+  },
+  "instructions": [
+    "You are implementing \"Failed Alone Sample\" from a bikinpakeai handoff (ctx-a757ffe5, run run-43a2738d-295e-44c2-a3c6-8b65a2cf1b8d).",
+    "Read bikinpakeai-handoff.v3.json for the machine-readable task list; task ids are stable — report results against them.",
+    "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
+    "Run the project verification (typecheck, tests, build) and record every command with its real result.",
+    "Write bikinpakeai-result.v3.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 3, and ctxId \"ctx-a757ffe5\".",
+    "Echo the run binding exactly: run.runId \"run-43a2738d-295e-44c2-a3c6-8b65a2cf1b8d\", run.specDigest \"sha256:a8eac49d5848a60dd6282a341c918d94ad0cb509389f6836656bee7313fb5e8c\", run.handoffDigest copied from run.handoffDigest in bikinpakeai-handoff.v3.json, and run.baseCommit \"24857c1f587d6c2776ff309467b8889d90457de7\". Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).",
+    "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
+    "Never claim a task or check passed without having run it; report partial/failed honestly."
+  ],
+  "result": {
+    "filename": "bikinpakeai-result.v3.json",
+    "contract": "docs/HANDOFF-CONTRACT.md (bikinpakeai-result v3)"
+  },
+  "exportedAt": "2026-12-14T22:41:19.504Z"
+}

@@ -861,11 +861,22 @@ function Workspace({
     const request = publishRequest.current
     const t = setTimeout(() => {
       void (async () => {
-        // Strict records need a fresh bridge observation, not a cached
-        // label; manual records need no bridge.
+        // Strict records need a fresh bridge snapshot, not a cached
+        // label: repo observation bracketed around the observed run
+        // diff fetch (repo -> diff -> repo must agree), so the diff
+        // is provably observed against the recorded snapshot and the
+        // reported files re-verify completely (PR #17 S1b). Manual
+        // records need no bridge.
+        const snapshot =
+          request?.repoMatchRequired && request.result
+            ? await liveRef.current.bridge?.fetchStrictSnapshot(
+                request.result,
+              ) ?? null
+            : null
         const freshRepo = request?.repoMatchRequired
-          ? await liveRef.current.bridge?.refresh() ?? null
+          ? snapshot?.repo ?? null
           : liveRef.current.bridge?.repo ?? null
+        const freshDiff = snapshot?.diff ?? null
         // Re-read identity + full gate AFTER the await, immediately
         // before persisting; edits during refresh must abort.
         const live = liveRef.current
@@ -887,6 +898,7 @@ function Workspace({
                 activeRunId: live.activeRunId,
               },
               freshRepo,
+              freshDiff,
             })
           : { ok: false as const, reason: 'publish request was superseded' }
         publishRequest.current = null

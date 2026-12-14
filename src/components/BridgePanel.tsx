@@ -3,19 +3,20 @@ import { FolderGit2, Link2, Unlink } from 'lucide-react'
 import {
   evidenceLabel,
   matchResultToRepo,
-  createPin,
   bindStrictOnImport,
   evidenceGateRequired,
   expectedBindingFromPin,
   expectedBindingFromRecord,
+  reconcilePin,
   resultId,
+  sameRepoObservation,
   type DiffSummary,
   type EvidencePin,
   type ExpectedRunBinding,
   type RepoState,
   type StrictEvidence,
 } from '../bridge-evidence'
-import type { ExportedRunRecord } from '../run-contract'
+import { sameCommit, type ExportedRunRecord } from '../run-contract'
 import type { AppliedResult, ImportedResult } from '../result-import'
 import type { Validation } from '../handoff-contract'
 import {
@@ -44,8 +45,28 @@ export type BridgeConnection = {
   pendingResult: PendingResult | null
   acceptPendingResult: () => void
   dismissPendingResult: () => void
-  /** Bridge-observed diff of the pending/imported result's commit. */
-  commitDiff: { commit: string; diff: DiffSummary; forSha: string } | null
+  /** Bridge-observed diff of the pending/imported result's run
+   * (base..head for v3, single commit for legacy). */
+  commitDiff: {
+    commit: string
+    diff: DiffSummary
+    forSha: string
+    forBase: string | null | undefined
+    /** Repo observation the diff was fetched against; a pin is only
+     * reconciled while the current observation still agrees. */
+    repoId: string
+    repoHead: string
+  } | null
+  /** Fresh observed run diff for a result (release gate); null when
+   * unavailable — strict release fails closed on null. */
+  fetchObservedDiff: (result: ImportedResult) => Promise<DiffSummary | null>
+  /** Strict-release snapshot: repo observation bracketed around the
+   * diff fetch (repo -> diff -> repo, both observations must agree),
+   * so the diff is provably observed against the recorded snapshot.
+   * Null on any drift/unavailability — strict release fails closed. */
+  fetchStrictSnapshot: (
+    result: ImportedResult,
+  ) => Promise<{ repo: RepoState; diff: DiffSummary } | null>
   commitDiffError: string
   /** Last bridge preview probe (session only, cleared on disconnect). */
   previewProbe: PreviewProbe | null
@@ -58,6 +79,41 @@ export type BridgeConnection = {
 }
 
 const POLL_MS = 5000
+
+/** A bridge diff response verifies a result only when its resolved
+ * identity is exact: same head commit, and base exactly as requested
+ * — explicit null base must come back as the empty-tree diff, a base
+ * sha as that range, legacy as the single-commit diff (Dot PR #17
+ * P3). Anything else is treated as unavailable, never as evidence. */
+function diffIdentityOk(
+  body: { commit?: unknown; base?: unknown; diff?: DiffSummary } | null,
+  sha: string,
+  base: string | null | undefined,
+): body is { commit: string; base: string | null; diff: DiffSummary } {
+  if (!body?.diff || typeof body.commit !== 'string') return false
+  if (!sameCommit(body.commit, sha)) return false
+  const diff = body.diff
+  if (diff.commit !== undefined && diff.commit !== body.commit) return false
+  if (base === undefined)
+    return (
+      body.base === null &&
+      (diff.baseKind === undefined || diff.baseKind === 'single-commit')
+    )
+  if (base === null)
+    return (
+      body.base === null &&
+      (diff.baseKind === undefined || diff.baseKind === 'empty-tree') &&
+      (diff.baseCommit === undefined || diff.baseCommit === null)
+    )
+  return (
+    typeof body.base === 'string' &&
+    sameCommit(body.base, base) &&
+    (diff.baseKind === undefined || diff.baseKind === 'range') &&
+    (diff.baseCommit === undefined ||
+      (typeof diff.baseCommit === 'string' &&
+        sameCommit(diff.baseCommit, base)))
+  )
+}
 
 /** Bridge session lives at App level so evidence survives stage switches.
  * Token is memory-only: never stored, never in snapshots/exports. */
@@ -97,6 +153,10 @@ export function useBridgeConnection(
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
   const [commitDiffError, setCommitDiffError] = useState('')
+  const [commitDiffErrorFor, setCommitDiffErrorFor] = useState<{
+    sha: string
+    base: string | null | undefined
+  } | null>(null)
   const [previewProbe, setPreviewProbe] = useState<PreviewProbe | null>(null)
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
@@ -136,14 +196,13 @@ export function useBridgeConnection(
         project,
         resultId: importedResult ? resultId(importedResult) : null,
       })
-      const expected = expectedBindingFor()
-      if (
-        importedResult &&
-        matchResultToRepo(importedResult, state, expected).matched
-      )
-        setPin(createPin(project, importedResult, state, expected))
+      // Pin earning waits for the observed run diff (PR #17 S1b):
+      // repo state alone no longer raises Repo matched, so a result
+      // whose reported changed files mismatch the observed diff can
+      // never be pinned. The pin effect below runs when the diff
+      // for the imported result arrives.
     },
-    [importedResult, project, expectedBindingFor],
+    [importedResult, project],
   )
 
   const refresh = useCallback(async (): Promise<RepoState | null> => {
@@ -181,20 +240,52 @@ export function useBridgeConnection(
     return () => clearInterval(timer)
   }, [repo, refresh])
 
-  // A result accepted/imported while connected earns its pin from the
-  // current observation immediately, not at the next poll. A newer
-  // exported run re-runs this check against the new binding, so the
-  // old result cannot keep (or re-earn) its pin for the new run.
+  // A result accepted/imported while connected earns its pin only
+  // on a COMPLETE verification of the full reported file set
+  // against the observed run diff for its exact commit/base, fetched
+  // against the current repo observation (Dot PR #17 P2). A recheck
+  // proving a path mismatch revokes the pin; a count-only or
+  // unavailable recheck downgrades its stored claim. A newer
+  // exported run re-runs this against the new binding, so the old
+  // result cannot keep (or re-earn) its pin for the new run.
   const activeRunId = options?.activeRun?.runId ?? null
   useEffect(() => {
-    const expected = expectedBindingFor()
-    if (
-      repo &&
-      importedResult &&
-      matchResultToRepo(importedResult, repo, expected).matched
-    )
-      setPin(createPin(project, importedResult, repo, expected))
-  }, [repo, project, importedResult, activeRunId, expectedBindingFor])
+    if (!repo || !importedResult?.commit) return
+    const forBase =
+      importedResult.schemaVersion === 3
+        ? importedResult.run.baseCommit
+        : undefined
+    const diffReady =
+      commitDiff &&
+      commitDiff.forSha === importedResult.commit.sha &&
+      commitDiff.forBase === forBase &&
+      commitDiff.repoId === repo.repoId &&
+      commitDiff.repoHead === repo.head
+    const errorForResult =
+      commitDiffError &&
+      commitDiffErrorFor?.sha === importedResult.commit.sha &&
+      commitDiffErrorFor?.base === forBase
+    if (!diffReady && !errorForResult) return
+    const next = reconcilePin({
+      pin: pinRef.current,
+      project,
+      result: importedResult,
+      repo,
+      expected: expectedBindingFor(),
+      observedDiff: diffReady ? commitDiff.diff : null,
+    })
+    if (JSON.stringify(next) !== JSON.stringify(pinRef.current))
+      setPin(next)
+  }, [
+    repo,
+    project,
+    importedResult,
+    commitDiff,
+    commitDiffError,
+    commitDiffErrorFor,
+    activeRunId,
+    expectedBindingFor,
+  ])
 
   // Bind strict mode to a newly imported run immediately while the
   // bridge is active, not at the next observation/fetch.
@@ -350,41 +441,70 @@ export function useBridgeConnection(
   // Observed commit diff for the run under review (or accepted run).
   // A pending run owns the diff slot: no commit means no diff, never
   // the accepted run's older observed diff compared to new files.
-  const diffSha = pendingResult
-    ? (pendingResult.applied?.result.commit?.sha ?? null)
-    : (importedResult?.commit?.sha ?? null)
+  const diffResult = pendingResult
+    ? (pendingResult.applied?.result ?? null)
+    : importedResult
+  const diffSha = diffResult?.commit?.sha ?? null
+  // v3: observed diff is the run range base..head ('none' = explicit
+  // null base, diff from the empty tree). Legacy: single commit.
+  const diffBase =
+    diffResult?.schemaVersion === 3 ? diffResult.run.baseCommit : undefined
+  const repoId = repo?.repoId ?? null
+  const repoHead = repo?.head ?? null
   useEffect(() => {
     // Clear previous run/SHA evidence before loading the new one.
+    // Keyed by repo identity + HEAD (not the poll object): the diff
+    // for an exact commit/base is rechecked when the observation it
+    // was fetched against changes, not cleared on every poll.
     setCommitDiff(null)
     setCommitDiffError('')
-    if (!repo || !diffSha) return
+    setCommitDiffErrorFor(null)
+    if (!repoId || !repoHead || !diffSha) return
     const active = session.current
     if (!active) return
     let cancelled = false
+    const fail = (message: string) => {
+      setCommitDiff(null)
+      setCommitDiffError(message)
+      setCommitDiffErrorFor({ sha: diffSha, base: diffBase })
+    }
     void (async () => {
       try {
+        const baseParam =
+          diffBase === undefined
+            ? ''
+            : `&base=${encodeURIComponent(diffBase ?? 'none')}`
         const res = await fetch(
-          `${active.baseUrl}/api/repo/commit-diff?sha=${encodeURIComponent(diffSha)}`,
+          `${active.baseUrl}/api/repo/commit-diff?sha=${encodeURIComponent(diffSha)}${baseParam}`,
           { headers: { authorization: `Bearer ${active.token}` } },
         )
         const body = await res.json().catch(() => null)
         if (cancelled || session.current?.gen !== active.gen) return
         if (!res.ok || !body?.diff) {
-          setCommitDiff(null)
-          setCommitDiffError('Reported commit was not found in the bound repository.')
+          fail('Reported commit was not found in the bound repository.')
+          return
+        }
+        if (!diffIdentityOk(body, diffSha, diffBase)) {
+          fail('Bridge diff identity did not match the reported commit/base — treated as unavailable.')
           return
         }
         setCommitDiffError('')
-        setCommitDiff({ commit: body.commit, diff: body.diff, forSha: diffSha })
+        setCommitDiffErrorFor(null)
+        setCommitDiff({
+          commit: body.commit,
+          diff: body.diff,
+          forSha: diffSha,
+          forBase: diffBase,
+          repoId,
+          repoHead,
+        })
       } catch {
-        if (!cancelled && session.current?.gen === active.gen) {
-          setCommitDiff(null)
-          setCommitDiffError('Could not fetch the observed commit diff from the bridge.')
-        }
+        if (!cancelled && session.current?.gen === active.gen)
+          fail('Could not fetch the observed commit diff from the bridge.')
       }
     })()
     return () => { cancelled = true }
-  }, [repo, diffSha])
+  }, [repoId, repoHead, diffSha, diffBase])
 
   const probePreview = useCallback(async (url: string) => {
     const active = session.current
@@ -420,6 +540,48 @@ export function useBridgeConnection(
       if (session.current?.gen === active.gen && probeSeq.current === seq) setBusy(false)
     }
   }, [])
+
+  const fetchObservedDiff = useCallback(
+    async (result: ImportedResult): Promise<DiffSummary | null> => {
+      const active = session.current
+      if (!active || !result.commit) return null
+      const baseParam =
+        result.schemaVersion === 3
+          ? `&base=${encodeURIComponent(result.run.baseCommit ?? 'none')}`
+          : ''
+      try {
+        const res = await fetch(
+          `${active.baseUrl}/api/repo/commit-diff?sha=${encodeURIComponent(result.commit.sha)}${baseParam}`,
+          { headers: { authorization: `Bearer ${active.token}` } },
+        )
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen) return null
+        if (!res.ok || !body?.diff) return null
+        const base =
+          result.schemaVersion === 3 ? result.run.baseCommit : undefined
+        if (!diffIdentityOk(body, result.commit.sha, base)) return null
+        return body.diff as DiffSummary
+      } catch {
+        return null
+      }
+    },
+    [],
+  )
+
+  const fetchStrictSnapshot = useCallback(
+    async (
+      result: ImportedResult,
+    ): Promise<{ repo: RepoState; diff: DiffSummary } | null> => {
+      const before = await refresh()
+      if (!before) return null
+      const diff = await fetchObservedDiff(result)
+      if (!diff) return null
+      const after = await refresh()
+      if (!after || !sameRepoObservation(before, after)) return null
+      return { repo: after, diff }
+    },
+    [refresh, fetchObservedDiff],
+  )
 
   const label = evidenceLabel({
     result: importedResult,
@@ -464,6 +626,8 @@ export function useBridgeConnection(
     },
     commitDiff,
     commitDiffError,
+    fetchObservedDiff,
+    fetchStrictSnapshot,
     previewProbe,
     probePreview,
     connect,
@@ -488,7 +652,19 @@ export function BridgePanel({
   const { repo, label } = bridge
   const mismatch =
     repo && importedResult
-      ? matchResultToRepo(importedResult, repo, bridge.expectedBinding)
+      ? matchResultToRepo(
+          importedResult,
+          repo,
+          bridge.expectedBinding,
+          bridge.commitDiff &&
+            bridge.commitDiff.forSha === importedResult.commit?.sha &&
+            bridge.commitDiff.forBase ===
+              (importedResult.schemaVersion === 3
+                ? importedResult.run.baseCommit
+                : undefined)
+            ? bridge.commitDiff.diff
+            : undefined,
+        )
       : null
   return (
     <div className="bridge-panel">
@@ -639,7 +815,7 @@ export function BridgePanel({
           {bridge.commitDiff && bridge.commitDiff.forSha === (bridge.pendingResult ? bridge.pendingResult.applied?.result.commit?.sha : importedResult?.commit?.sha) && (
             <>
               <p className="handoff-note" role="status">
-                Observed commit diff {bridge.commitDiff.commit.slice(0, 7)}:{' '}
+                Observed run diff {bridge.commitDiff.commit.slice(0, 7)}:{' '}
                 {bridge.commitDiff.diff.totalFiles} file(s),{' '}
                 +{bridge.commitDiff.diff.additions} −{bridge.commitDiff.diff.deletions}
                 {bridge.commitDiff.diff.truncated ? ' (list truncated)' : ''}
@@ -653,9 +829,11 @@ export function BridgePanel({
                 const reported = (
                   bridge.pendingResult?.applied?.result ?? importedResult
                 )?.changedFiles.map((f) => f.path) ?? []
+                const completePaths = bridge.commitDiff.diff.paths
                 const cmp = compareChangedFiles(
                   reported,
-                  bridge.commitDiff.diff.files.map((f) => f.path),
+                  completePaths ??
+                    bridge.commitDiff.diff.files.map((f) => f.path),
                 )
                 return cmp.onlyReported.length || cmp.onlyObserved.length ? (
                   <p className="handoff-note" role="status">
@@ -666,15 +844,15 @@ export function BridgePanel({
                     {cmp.onlyObserved.length
                       ? ` only observed: ${cmp.onlyObserved.join(', ')}.`
                       : ''}
-                    {bridge.commitDiff.diff.truncated
-                      ? ' Comparison incomplete: observed file list truncated.'
+                    {bridge.commitDiff.diff.truncated && !completePaths
+                      ? ' Comparison incomplete: observed file list truncated with no complete path set (count-only; pin/strict release held).'
                       : ''}
                   </p>
                 ) : (
                   <p className="handoff-note" role="status">
-                    {bridge.commitDiff.diff.truncated
-                      ? 'Visible reported/observed entries match; comparison incomplete: observed file list truncated.'
-                      : 'Reported changed files match the observed commit diff.'}
+                    {bridge.commitDiff.diff.truncated && !completePaths
+                      ? 'Visible reported/observed entries match by subset + count only; comparison incomplete: no complete path set (pin/strict release held).'
+                      : 'Reported changed files match the observed run diff (complete path set verified).'}
                   </p>
                 )
               })()}

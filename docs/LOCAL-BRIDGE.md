@@ -118,8 +118,11 @@ Start bridge → pair → bind repo → show branch → show HEAD
   the same spec, branch switches mid-run, missing/inconsistent commit
   references, uncommitted changes, bridge disconnect/reconnect.
 - Workspace shows actual git changes (observed) next to agent-reported
-  changed files; the two sets may legitimately differ and both are
-  labeled.
+  changed files. Since PR #17 the comparison gates evidence: Repo
+  matched requires the reported set to equal the observed run diff
+  (`/api/repo/commit-diff?sha=<head>&base=<base|none>`; legacy v1
+  omits `base` for the single-commit diff), and a mismatch is shown
+  with the differing paths instead of earning the label.
 - Handoff write (not yet implemented; bridge stays read-only):
   workspace may ask the bridge to write `handoff.md` /
   `bikinpakeai-handoff.v3.json` into the bound repo (named files only,
@@ -132,8 +135,13 @@ Start bridge → pair → bind repo → show branch → show HEAD
   (symlinks refused), regular file only, 2 MB cap. It is excluded
   from dirty/changed-files/diff — it is transport, not source — and
   reported separately. Observed diff is git numstat (working tree vs
-  HEAD, and per-commit via a validated hex sha), file list capped at
-  200 with totals over all files. A detected result is fetched once
+  HEAD, and per-commit via a validated hex sha), display file list
+  capped at 200 with totals over all files, plus the complete path
+  set (computed before the cap, itself capped at 10,000) and the
+  resolved diff identity (`commit`, `baseCommit`, `baseKind`:
+  range / empty-tree for explicit null base / single-commit) so the
+  workspace verifies the full reported set exactly and rejects a
+  diff describing another commit/base. A detected result is fetched once
   per content identity, validated like manual import, quarantined
   with reasons on failure, and applied only on explicit user accept;
   re-detecting the accepted run's exact content does not re-prompt.

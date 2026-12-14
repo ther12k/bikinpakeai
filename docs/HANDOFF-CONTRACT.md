@@ -189,6 +189,11 @@ Rules for agents:
 2. Never claim a task or check passed without running it; use
    `partial`/`failed` and `blocked` honestly.
 3. `commit.sha` is 7–40 hex chars, or `commit` is `null` when uncommitted.
+   `changedFiles` must list exactly the files changed between
+   `run.baseCommit` and `run.headCommit` (the whole run range, not
+   only the last commit; result transport files excluded) — the
+   bridge-observed run diff is checked against it before Repo
+   matched is earned (PR #17).
 4. Validation is strict (`src/handoff-contract.ts`): wrong `kind` or
    `schemaVersion`, missing fields, bad enum values, duplicate task ids,
    malformed run bindings, or digest mismatches are rejected with

@@ -103,6 +103,16 @@ const resultFor = (handoff: HandoffV3, over: Record<string, unknown> = {}) => ({
   ...over,
 })
 
+const observedDiffFor = (r: { changedFiles: { path: string }[] }) => ({
+  files: r.changedFiles.map((f) => ({
+    path: f.path, additions: 1, deletions: 0, binary: false,
+  })),
+  totalFiles: r.changedFiles.length,
+  additions: r.changedFiles.length,
+  deletions: 0,
+  truncated: false,
+})
+
 describe('run-contract primitives', () => {
   test('sha256 matches FIPS test vectors (incl. multi-block)', () => {
     expect(sha256Hex('')).toBe(
@@ -658,6 +668,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     const resultA = appliedA.value.result
     const pinA = createPin(
       'Klinik Gigi', resultA, repo, expectedBindingFromRecord(recordA),
+      observedDiffFor(resultA),
     )
     expect(pinA.binding).toBe('full')
     expect(pinA.repositoryId).toBe('repo-1')
@@ -692,6 +703,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     const pinB = createPin(
       'Klinik Gigi', appliedB.value.result, repo,
       expectedBindingFromRecord(recordB),
+      observedDiffFor(appliedB.value.result),
     )
     const after = readiness(appliedB.value.result, activeB, pinB)
     expect(after).toMatchObject({ expired: false, buildDone: true, testsDone: true })
@@ -792,8 +804,11 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     const applied = importFor(handoffA)
     if (!applied.ok) throw new Error('import A failed')
     const result = applied.value.result
+    // Full binding now also requires the observed run diff to verify
+    // the reported changed files (PR #17 S1b).
+    const observedDiff = observedDiffFor(result)
     const full = matchResultToRepo(
-      result, repo, expectedBindingFromRecord(recordA),
+      result, repo, expectedBindingFromRecord(recordA), observedDiff,
     )
     expect(full).toMatchObject({ matched: true, binding: 'full', bindingNotes: [] })
     const wrongRepo = matchResultToRepo(result, repo, {
@@ -851,6 +866,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     // repository was unknown at export.
     const fullPin = createPin(
       'Klinik Gigi', result, repo, expectedBindingFromRecord(recordA),
+      observedDiffFor(result),
     )
     expect(fullPin.binding).toBe('full')
     expect(
@@ -962,6 +978,25 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(
       isValidStoredEntry('evidence-pin', { ...pin, repositoryId: 42 }),
     ).toBe(false)
+    // Pin v2: provenance/schemaVersion/pathVerification cross-checked;
+    // a v2 'full' claim requires complete path verification.
+    const pinV2 = {
+      ...pin, pinVersion: 2, schemaVersion: 3,
+      pathVerification: 'complete',
+    }
+    expect(isValidStoredEntry('evidence-pin', pinV2)).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, pathVerification: 'count-only',
+    })).toBe(false) // full + count-only cannot be stored/imported
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, binding: 'partial', pathVerification: 'count-only',
+    })).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, schemaVersion: 1,
+    })).toBe(false) // schema 1 cannot carry run-v3 provenance
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pinV2, pathVerification: 'verified-ish',
+    })).toBe(false)
   })
 })
 

@@ -133,26 +133,81 @@ describe('release record flow decision', () => {
       result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
       previewProbe: probe, deployReady: true, ...over,
     })
+  // Result reports no changed files; the fresh observed run diff is
+  // empty to match (PR #17 S1b).
+  const emptyDiff = {
+    files: [], totalFiles: 0, additions: 0, deletions: 0, truncated: false,
+  }
   const current = {
     project: 'Demo', env: 'Production', branch: 'main',
     ctxId: 'ctx-12345678', resultId: resultId(result),
     deployReady: true, repoMatchRequired: true,
   }
   test('strict records only on fresh matching observation', () => {
-    expect(decideRecordRelease({ request: request(), current, freshRepo: repo() }))
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo(), freshDiff: emptyDiff }))
       .toEqual({ ok: true, evidenceLabel: 'Repo matched' })
     // Cached label is not enough: no fresh observation, dirty, HEAD moved.
-    expect(decideRecordRelease({ request: request(), current, freshRepo: null }).ok).toBe(false)
-    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ dirty: true, changedFiles: [{ path: 'x', status: 'modified' }] }) }).ok).toBe(false)
-    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ head: 'b'.repeat(40) }) }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: null, freshDiff: null }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ dirty: true, changedFiles: [{ path: 'x', status: 'modified' }] }), freshDiff: emptyDiff }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ head: 'b'.repeat(40) }), freshDiff: emptyDiff }).ok).toBe(false)
+    // PR #17 S1b: fresh observed diff must re-verify reported files;
+    // unavailable (null) or mismatched diff fails closed.
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo(), freshDiff: null }).ok).toBe(false)
+    expect(decideRecordRelease({
+      request: request(), current, freshRepo: repo(),
+      freshDiff: {
+        files: [{ path: 'src/other.ts', additions: 1, deletions: 0, binary: false }],
+        totalFiles: 1, additions: 1, deletions: 0, truncated: false,
+      },
+    }).ok).toBe(false)
+  })
+  test('strict release held on count-only evidence; complete path set under truncated display records', () => {
+    // Result reports two files; fresh diff display is truncated.
+    const twoFiles = {
+      ...result,
+      changedFiles: [
+        { path: 'src/a.ts', change: 'modified' },
+        { path: 'src/b.ts', change: 'added' },
+      ],
+    } as unknown as ImportedResult
+    const req = request({ result: twoFiles })
+    const cur = { ...current, resultId: resultId(twoFiles) }
+    const visible = [{ path: 'src/a.ts', additions: 1, deletions: 0, binary: false }]
+    // Count-only (visible subset + count agree, no complete set):
+    // partial match, but strict release is HELD (Dot PR #17 P2).
+    const held = decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: visible, totalFiles: 2, additions: 2, deletions: 0,
+        truncated: true,
+      },
+    })
+    expect(held.ok).toBe(false)
+    if (!held.ok) expect(held.reason).toContain('count-only')
+    // Same-count visible mismatch fails the fresh match outright.
+    expect(decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: [{ path: 'src/evil.ts', additions: 1, deletions: 0, binary: false }],
+        totalFiles: 2, additions: 2, deletions: 0, truncated: true,
+      },
+    }).ok).toBe(false)
+    // Truncated display WITH complete path set: fully re-verified.
+    expect(decideRecordRelease({
+      request: req, current: cur, freshRepo: repo(),
+      freshDiff: {
+        files: visible, paths: ['src/a.ts', 'src/b.ts'],
+        totalFiles: 2, additions: 2, deletions: 0, truncated: true,
+      },
+    })).toEqual({ ok: true, evidenceLabel: 'Repo matched' })
   })
   test('identity drift since click aborts', () => {
     for (const drift of [
       { env: 'Staging' }, { branch: 'feat/x' }, { ctxId: 'ctx-87654321' },
       { resultId: 'run-other' }, { project: 'Other' },
     ])
-      expect(decideRecordRelease({ request: request(), current: { ...current, ...drift }, freshRepo: repo() }).ok).toBe(false)
-    expect(decideRecordRelease({ request: request({ deployReady: false }), current, freshRepo: repo() }).ok).toBe(false)
+      expect(decideRecordRelease({ request: request(), current: { ...current, ...drift }, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request({ deployReady: false }), current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
   })
   test('fresh observation must match recorded repository; newer run aborts', () => {
     const bound = request({
@@ -163,18 +218,21 @@ describe('release record flow decision', () => {
       request: bound,
       current: { ...current, activeRunId: 'run-a' },
       freshRepo: repo(),
+      freshDiff: emptyDiff,
     }).ok).toBe(true)
     // Same HEAD in a different repository is not the exported repo.
     expect(decideRecordRelease({
       request: bound,
       current: { ...current, activeRunId: 'run-a' },
       freshRepo: repo({ repoId: 'repo-2' }),
+      freshDiff: emptyDiff,
     }).ok).toBe(false)
     // Exporting run B during the publish await supersedes the capture.
     expect(decideRecordRelease({
       request: bound,
       current: { ...current, activeRunId: 'run-b' },
       freshRepo: repo(),
+      freshDiff: emptyDiff,
     }).ok).toBe(false)
   })
   test('manual request records without bridge', () => {
@@ -187,17 +245,18 @@ describe('release record flow decision', () => {
       request: manual,
       current: { ...current, env: 'Staging', resultId: null, repoMatchRequired: false },
       freshRepo: null,
+      freshDiff: null,
     })).toEqual({ ok: true, evidenceLabel: 'Simulated' })
   })
   test('post-await gate drift aborts: preflight lost, manual-to-strict', () => {
-    expect(decideRecordRelease({ request: request(), current: { ...current, deployReady: false }, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current: { ...current, deployReady: false }, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
     const manual = capturePublishRequest({
       project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
       result, evidenceLabel: 'Agent reported', repoMatchRequired: false,
       previewProbe: null, deployReady: true,
     })
     // Bridge connected during refresh: strict now required, abort.
-    expect(decideRecordRelease({ request: manual, current, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: manual, current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
   })
   test('expired run dropped at click records Simulated and round-trips', () => {
     const req = capturePublishRequest({
@@ -229,7 +288,7 @@ describe('release record flow decision', () => {
     const ownerB = createPublishOwner('Other')
     expect(ownerB.cancelled).toBe(false)
     // Delayed A continuation must not persist release/approval for A.
-    expect(decideRecordRelease({ request: reqA, current, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: reqA, current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
     // B's own request is unaffected.
     const reqB = capturePublishRequest({
       owner: ownerB,
@@ -241,6 +300,7 @@ describe('release record flow decision', () => {
       request: reqB,
       current: { ...current, project: 'Other' },
       freshRepo: repo(),
+      freshDiff: emptyDiff,
     }).ok).toBe(true)
   })
   test('StrictMode setup/cleanup/setup: fresh owner, old request stays cancelled', () => {
@@ -258,7 +318,7 @@ describe('release record flow decision', () => {
     expect(holder.current).not.toBe(owner1)
     expect(holder.current.cancelled).toBe(false)
     // Request captured under first setup remains cancelled.
-    expect(decideRecordRelease({ request: req1, current, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: req1, current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
     // Publish after replay uses fresh owner and records.
     const req2 = capturePublishRequest({
       owner: holder.current,
@@ -266,9 +326,9 @@ describe('release record flow decision', () => {
       result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
       previewProbe: probe, deployReady: true,
     })
-    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(true)
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(true)
     cleanup2() // real unmount
-    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo(), freshDiff: emptyDiff }).ok).toBe(false)
   })
   test('version allocation never collides with imported history', () => {
     expect(nextReleaseVersion([])).toBe('v0.4.1')

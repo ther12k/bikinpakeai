@@ -1,0 +1,45 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 3,
+  "ctxId": "ctx-e0d599b0",
+  "run": {
+    "runId": "run-e98fdb55-8b9f-4f63-941c-044512d3798d",
+    "specDigest": "sha256:3290610e2ca9c445d7491886680cde62a5833d2c2cca3225aeefa379425f991d",
+    "handoffDigest": "sha256:7dae6e5e61fdf1be1dfe10bb3cb9432243510bc1d34dd079f9e98c59d99dcd5d",
+    "baseCommit": "bc038409d16e48257adef14fecacb368967a21aa",
+    "headCommit": "6c9bddcca8895f1eda6d3529896de41a9e8b33f5"
+  },
+  "project": {
+    "name": "Evidence Closure Sample"
+  },
+  "agent": {
+    "name": "Codex"
+  },
+  "status": "completed",
+  "summary": "Added v2 feature line and feature.txt",
+  "tasks": [],
+  "changedFiles": [
+    {
+      "path": "app.txt",
+      "change": "modified"
+    },
+    {
+      "path": "feature.txt",
+      "change": "added"
+    }
+  ],
+  "commit": {
+    "sha": "6c9bddcca8895f1eda6d3529896de41a9e8b33f5",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "cat app.txt",
+      "status": "passed"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Dogfood v2 S1b: script-written result (Codex exec unavailable)"
+  ]
+}

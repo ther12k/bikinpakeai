@@ -49,6 +49,10 @@ const isResultFilename = (name: string): boolean =>
 /** Matches MAX_RESULT_BYTES in src/handoff-contract.ts. */
 export const MAX_RESULT_BYTES = 2 * 1024 * 1024
 const MAX_DIFF_FILES = 200
+/** Complete path set cap: paths are returned whole (before the
+ * display cap) so the workspace can verify the reported set exactly;
+ * beyond this the set is omitted and verification is count-only. */
+const MAX_DIFF_PATHS = 10_000
 const MAX_PROBE_BYTES = 64 * 1024
 const PROBE_TIMEOUT_MS = 3000
 const MAX_PROBE_REDIRECTS = 3
@@ -118,6 +122,12 @@ export type DiffSummary = {
   additions: number
   deletions: number
   truncated: boolean
+  /** Complete observed path set before the display cap; absent when
+   * over MAX_DIFF_PATHS (verification then degrades to count-only). */
+  paths?: string[]
+  commit?: string
+  baseCommit?: string | null
+  baseKind?: 'range' | 'empty-tree' | 'single-commit'
 }
 
 /** Parse `git diff/show --numstat -z`. Rename entries carry an empty
@@ -147,6 +157,9 @@ export function parseNumstat(raw: string): DiffSummary {
   }
   return {
     files: all.slice(0, MAX_DIFF_FILES),
+    ...(all.length <= MAX_DIFF_PATHS
+      ? { paths: all.map((f) => f.path) }
+      : {}),
     totalFiles: all.length,
     additions: all.reduce((n, f) => n + (f.additions ?? 0), 0),
     deletions: all.reduce((n, f) => n + (f.deletions ?? 0), 0),
@@ -167,14 +180,49 @@ export function readWorkingDiff(repo: string): DiffSummary {
 }
 
 /** Observed diff of one commit already in the bound repo. The sha is
- * validated as hex and resolved by git; no other ref/path is accepted. */
-export function readCommitDiff(repo: string, sha: string) {
+ * validated as hex and resolved by git; no other ref/path is accepted.
+ * With `base` (PR #17 S1b) the observed diff is the whole run range
+ * base..head, so a multi-commit run's reported changed files are
+ * checked against everything the run changed, not just its last
+ * commit. `base: 'none'` is an explicit null base (new repository):
+ * the diff runs from the empty tree. Legacy results have no base and
+ * keep the single-commit diff. */
+export function readCommitDiff(repo: string, sha: string, base?: string) {
   if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error('invalid commit sha')
   const commit = git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).trim()
-  const diff = parseNumstat(
-    git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
-  )
-  return { commit, diff }
+  if (base === undefined) {
+    const diff = {
+      ...parseNumstat(
+        git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
+      ),
+      commit,
+      baseCommit: null,
+      baseKind: 'single-commit' as const,
+    }
+    return { commit, base: null as string | null, diff }
+  }
+  const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
+  let baseCommit: string | null
+  let from: string
+  if (base === 'none') {
+    baseCommit = null
+    from = EMPTY_TREE
+  } else {
+    if (!/^[0-9a-f]{7,40}$/i.test(base)) throw new Error('invalid base sha')
+    baseCommit = git(repo, ['rev-parse', '--verify', `${base}^{commit}`]).trim()
+    from = baseCommit
+  }
+  const diff = {
+    ...parseNumstat(
+      git(repo, ['diff', '--numstat', '-z', `${from}..${commit}`, ...excludeResult]),
+    ),
+    commit,
+    baseCommit,
+    baseKind: (baseCommit === null ? 'empty-tree' : 'range') as
+      | 'empty-tree'
+      | 'range',
+  }
+  return { commit, base: baseCommit, diff }
 }
 
 export type ResultFileMeta = {
@@ -547,7 +595,15 @@ export function createBridge(options: BridgeOptions) {
       }
       if (req.method === 'GET' && url.pathname === '/api/repo/commit-diff') {
         try {
-          return json(readCommitDiff(repo, url.searchParams.get('sha') ?? ''), 200, origin)
+          return json(
+            readCommitDiff(
+              repo,
+              url.searchParams.get('sha') ?? '',
+              url.searchParams.get('base') ?? undefined,
+            ),
+            200,
+            origin,
+          )
         } catch {
           return json({ error: 'commit not found in bound repository' }, 404, origin)
         }

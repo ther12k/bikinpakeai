@@ -38,8 +38,35 @@ export type DiffSummary = {
   totalFiles: number
   additions: number
   deletions: number
+  /** Display list (`files`) was capped; says nothing about `paths`. */
   truncated: boolean
+  /** Complete observed path set, computed by the bridge BEFORE the
+   * display cap (Dot PR #17 P2): present only when the bridge could
+   * return every path, so a truncated display list can still be
+   * verified exactly. Absent = only the visible subset + total count
+   * are provable (count-only verification, never full). */
+  paths?: string[]
+  /** Resolved commit this diff describes (commit-diff observations). */
+  commit?: string
+  /** Resolved base commit; null for empty-tree and single-commit. */
+  baseCommit?: string | null
+  /** How the diff range was formed: v3 `base..head`, v3 null base
+   * from the empty tree, or the legacy single-commit diff. Exact
+   * null-base identity matters — a single-commit diff must never
+   * stand in for an empty-tree (null base) run diff. */
+  baseKind?: 'range' | 'empty-tree' | 'single-commit'
 }
+
+/** How completely the reported changed-file set was verified against
+ * the observed diff. Only 'complete' earns a pin or a strict release;
+ * 'count-only' (truncated, no complete path set) may match partially
+ * but is held at both gates. */
+export type PathVerification =
+  | 'complete'
+  | 'count-only'
+  | 'unchecked'
+  | 'unavailable'
+  | 'mismatch'
 
 /** Metadata for the one allowlisted result file at the repo root. */
 export type ResultFileMeta = {
@@ -99,6 +126,22 @@ export type EvidencePin = {
   /** How much of the run binding was actually enforceable when this
    * pin was earned. Absent on older pins = unknown, shown as partial. */
   binding?: RunBindingCompleteness
+  /** Pin format version. 2 = earned only on a complete reported-file
+   * verification, with schemaVersion/pathVerification recorded.
+   * Absent = pin written before PR #17's recheck rules. */
+  pinVersion?: 2
+  /** Result schema the pin matched (3 = run-v3, 1 = legacy-v1);
+   * recorded alongside provenance so the two can be cross-checked
+   * on snapshot import instead of trusting either alone. */
+  schemaVersion?: 1 | 3
+  /** Path verification behind this pin. New pins are earned only
+   * with 'complete'; a later count-only/unavailable recheck
+   * downgrades the stored value (and binding) instead of leaving a
+   * stale full claim. Absent on pins written before PR #17: such a
+   * pin stays readable (compat) but is historical/partial at label
+   * time — even if it stores binding 'full' — until a recheck
+   * proves the exact reported path set and records 'complete'. */
+  pathVerification?: PathVerification
 }
 
 /** 'full' only when runId, recorded base, and recorded repository were
@@ -155,6 +198,8 @@ export type RepoMatch = {
   binding: RunBindingCompleteness
   /** What could not be checked (empty only for a full binding). */
   bindingNotes: string[]
+  /** Reported-file verification completeness (see PathVerification). */
+  pathVerification: PathVerification
 }
 
 /**
@@ -165,10 +210,177 @@ export type RepoMatch = {
  * the match can still be earned on observed HEAD/tree, but it is a
  * partial binding and is labeled as such, never as full.
  */
+/** Result transport files are never source changes; the bridge
+ * excludes them from observed diffs, so a result listing one does not
+ * count as a reported source change either. */
+const RESULT_TRANSPORT_FILES = new Set([
+  'bikinpakeai-result.v3.json',
+  'bikinpakeai-result.v1.json',
+])
+
+/** Reported source paths (transport files excluded), deduped+sorted. */
+export const reportedPaths = (result: ImportedResult): string[] =>
+  [
+    ...new Set(
+      result.changedFiles
+        .map((f) => f.path)
+        .filter((p) => !RESULT_TRANSPORT_FILES.has(p)),
+    ),
+  ].sort()
+
+/**
+ * Verify the full reported changed-file set against an observed diff.
+ * A truncated display list is NOT count-only when the bridge returned
+ * the complete path set computed before its display cap (`paths`):
+ * that set is compared exactly. Without it, the visible subset must
+ * still be contained in the reported set and the counts must agree —
+ * a same-count mismatch in the visible entries blocks (Dot PR #17
+ * P2) — but the result is only 'count-only': it earns no pin and a
+ * strict release is held. Diff identity, when recorded, must describe
+ * exactly this result's head commit and base (explicit null base =
+ * empty-tree diff, never a single-commit diff).
+ */
+export function verifyReportedPaths(
+  result: ImportedResult,
+  observedDiff: DiffSummary | null | undefined,
+): { pathVerification: PathVerification; reasons: string[]; bindingNotes: string[] } {
+  const reasons: string[] = []
+  const bindingNotes: string[] = []
+  if (observedDiff === undefined) {
+    bindingNotes.push(
+      'observed run diff not checked — reported changed files are unverified',
+    )
+    return { pathVerification: 'unchecked', reasons, bindingNotes }
+  }
+  if (observedDiff === null) {
+    reasons.push(
+      'observed run diff unavailable — reported changed files cannot be verified against the repository',
+    )
+    return { pathVerification: 'unavailable', reasons, bindingNotes }
+  }
+  const diff = observedDiff
+  // Exact diff identity (freshness/identity, Dot PR #17 P3): a diff
+  // for another commit, another base, or the wrong range kind does
+  // not verify this result, however well its paths happen to match.
+  if (diff.commit !== undefined) {
+    if (!result.commit || !sameCommit(diff.commit, result.commit.sha))
+      reasons.push(
+        `observed diff describes commit ${diff.commit.slice(0, 7)}, not the reported commit ${result.commit?.sha.slice(0, 7) ?? 'none'}`,
+      )
+  }
+  if (diff.baseKind !== undefined) {
+    const baseConsistent =
+      diff.baseKind === 'range'
+        ? typeof diff.baseCommit === 'string'
+        : diff.baseCommit === null
+    if (!baseConsistent)
+      reasons.push('observed diff base identity is inconsistent')
+    else if (result.schemaVersion === 3) {
+      if (diff.baseKind === 'single-commit')
+        reasons.push(
+          'observed diff is a single-commit diff, not the v3 base..head run diff',
+        )
+      else if (diff.baseKind === 'empty-tree' && result.run.baseCommit !== null)
+        reasons.push(
+          'observed diff used the empty tree (null base) but the result reports a baseCommit',
+        )
+      else if (
+        diff.baseKind === 'range' &&
+        (result.run.baseCommit === null ||
+          !sameCommit(diff.baseCommit!, result.run.baseCommit))
+      )
+        reasons.push(
+          `observed diff base ${diff.baseCommit!.slice(0, 7)} != reported baseCommit ${result.run.baseCommit?.slice(0, 7) ?? 'null'}`,
+        )
+    } else if (diff.baseKind !== 'single-commit')
+      reasons.push(
+        'observed diff is a run-range diff, not the legacy single-commit diff',
+      )
+  }
+  const reported = reportedPaths(result)
+  const visible = [...new Set(diff.files.map((f) => f.path))].sort()
+  const inconsistent = (why: string) =>
+    reasons.push(`observed run diff is inconsistent — ${why}`)
+  if (
+    !Number.isInteger(diff.totalFiles) ||
+    diff.totalFiles < 0 ||
+    visible.length !== diff.files.length ||
+    diff.files.length > diff.totalFiles ||
+    (!diff.truncated && diff.files.length !== diff.totalFiles) ||
+    (diff.truncated && diff.files.length >= diff.totalFiles)
+  )
+    inconsistent(
+      `visible list ${diff.files.length} file(s), total ${diff.totalFiles}, truncated=${diff.truncated}`,
+    )
+  const compareExact = (observed: string[]) => {
+    const onlyReported = reported.filter((p) => !observed.includes(p))
+    const onlyObserved = observed.filter((p) => !reported.includes(p))
+    if (onlyReported.length || onlyObserved.length)
+      reasons.push(
+        `reported changed files differ from observed run diff${
+          onlyReported.length
+            ? ` — only reported: ${onlyReported.join(', ')}`
+            : ''
+        }${
+          onlyObserved.length
+            ? ` — only observed: ${onlyObserved.join(', ')}`
+            : ''
+        }`,
+      )
+  }
+  let pathVerification: PathVerification
+  if (diff.paths !== undefined) {
+    // Complete set from before the display cap: compare exactly,
+    // even when the display list is truncated.
+    const complete = [...new Set(diff.paths)].sort()
+    if (complete.length !== diff.paths.length || complete.length !== diff.totalFiles)
+      inconsistent(
+        `complete path set has ${diff.paths.length} entr(ies) for ${diff.totalFiles} observed file(s)`,
+      )
+    else if (visible.some((p) => !complete.includes(p)))
+      inconsistent('visible paths are not a subset of the complete path set')
+    else compareExact(complete)
+    pathVerification = reasons.length ? 'mismatch' : 'complete'
+  } else if (!diff.truncated) {
+    compareExact(visible)
+    pathVerification = reasons.length ? 'mismatch' : 'complete'
+  } else {
+    // Count-only fallback (old bridge / path set over its cap): the
+    // visible subset is still provable and must be reported; hidden
+    // paths are not, so this can never be complete verification.
+    const visibleNotReported = visible.filter((p) => !reported.includes(p))
+    if (diff.totalFiles !== reported.length)
+      reasons.push(
+        `reported ${reported.length} changed file(s) != observed run diff ${diff.totalFiles} file(s) (list truncated)`,
+      )
+    if (visibleNotReported.length)
+      reasons.push(
+        `reported changed files differ from observed run diff — only observed (visible): ${visibleNotReported.join(', ')} (list truncated)`,
+      )
+    if (reasons.length) pathVerification = 'mismatch'
+    else {
+      pathVerification = 'count-only'
+      bindingNotes.push(
+        'observed run diff list truncated with no complete path set — reported changed files checked by visible subset + count only, not fully verified',
+      )
+    }
+  }
+  if (reasons.length && pathVerification !== 'mismatch')
+    pathVerification = 'mismatch'
+  return { pathVerification, reasons, bindingNotes }
+}
+
 export function matchResultToRepo(
   result: ImportedResult,
   repo: RepoState,
   expected?: ExpectedRunBinding,
+  /** Bridge-observed diff for this run: base..head for v3 (empty tree
+   * when base is null), the single commit diff for legacy v1.
+   * `undefined` = caller did not fetch it (match stays partial and
+   * the reported file list is unverified); `null` = caller tried and
+   * it is unavailable, which fails closed — Repo matched must not be
+   * earned on an unverifiable reported file list (PR #17 S1b). */
+  observedDiff?: DiffSummary | null,
 ): RepoMatch {
   const reasons: string[] = []
   const bindingNotes: string[] = []
@@ -269,11 +481,17 @@ export function matchResultToRepo(
         'baseCommit equals headCommit but the result claims changed files on a clean tree — contradictory run binding',
       )
   }
+  // Reported-vs-observed changed files (PR #17 S1b): a result whose
+  // file list does not describe the observed run diff must not earn
+  // Repo matched, however correct its commit/run binding is.
+  const pathCheck = verifyReportedPaths(result, observedDiff)
+  reasons.push(...pathCheck.reasons)
+  bindingNotes.push(...pathCheck.bindingNotes)
   const binding: RunBindingCompleteness =
     bindingNotes.length === 0 ? 'full' : 'partial'
   if (!result.commit) {
     reasons.push('result reports no commit — nothing to match against HEAD')
-    return { matched: false, reasons, binding, bindingNotes }
+    return { matched: false, reasons, binding, bindingNotes, pathVerification: pathCheck.pathVerification }
   }
   if (!commitMatchesHead(result.commit.sha, repo.head))
     reasons.push(
@@ -291,7 +509,7 @@ export function matchResultToRepo(
     reasons.push(
       'working tree is dirty — Repo matched requires a clean tree at the reported commit',
     )
-  return { matched: reasons.length === 0, reasons, binding, bindingNotes }
+  return { matched: reasons.length === 0, reasons, binding, bindingNotes, pathVerification: pathCheck.pathVerification }
 }
 
 /** Fingerprint of one exact result/run; a new result for the same ctx
@@ -329,44 +547,136 @@ export function resultId(result: ImportedResult): string {
 }
 
 /** Pin one matched observation. Callers earn the pin through
- * matchResultToRepo with the same `expected` binding; the pin records
- * how complete that binding was so the label stays honest after a
- * disconnect/reload, when the export record may no longer be at hand. */
+ * reconcilePin/matchResultToRepo with the same `expected` binding;
+ * the pin records provenance, result schema version, binding
+ * completeness, and path verification so the label stays honest
+ * after a disconnect/reload, when the export record may no longer
+ * be at hand. Full binding requires COMPLETE path verification —
+ * a truncated display list with the bridge's complete path set
+ * qualifies; count-only/unchecked never does. */
 export const createPin = (
   project: string,
   result: ImportedResult,
   repo: RepoState,
   expected?: ExpectedRunBinding,
-): EvidencePin => ({
-  project,
-  ctxId: result.ctxId,
-  resultId: resultId(result),
-  repoId: repo.repoId,
-  branch: repo.branch,
-  head: repo.head,
-  changedPaths: sortedPaths(repo.changedFiles),
-  observedAt: repo.observedAt,
-  binding:
-    result.schemaVersion === 3 &&
-    expected?.runId === result.run.runId &&
-    expected.baseCommit !== undefined &&
-    Boolean(expected.repositoryId)
-      ? 'full'
-      : 'partial',
-  ...(expected && 'repositoryId' in expected
-    ? { repositoryId: expected.repositoryId ?? null }
-    : {}),
-  ...(result.schemaVersion === 3
-    ? {
-        provenance: 'run-v3' as const,
-        runId: result.run.runId,
-        baseCommit: result.run.baseCommit,
-        headCommit: result.run.headCommit,
-        specDigest: result.run.specDigest,
-        handoffDigest: result.run.handoffDigest,
-      }
-    : { provenance: 'legacy-v1' as const }),
-})
+  observedDiff?: DiffSummary | null,
+): EvidencePin => {
+  const pathVerification = verifyReportedPaths(result, observedDiff)
+    .pathVerification
+  return {
+    project,
+    ctxId: result.ctxId,
+    resultId: resultId(result),
+    repoId: repo.repoId,
+    branch: repo.branch,
+    head: repo.head,
+    changedPaths: sortedPaths(repo.changedFiles),
+    observedAt: repo.observedAt,
+    pinVersion: 2,
+    schemaVersion: result.schemaVersion,
+    pathVerification,
+    binding:
+      result.schemaVersion === 3 &&
+      expected?.runId === result.run.runId &&
+      expected.baseCommit !== undefined &&
+      Boolean(expected.repositoryId) &&
+      pathVerification === 'complete'
+        ? 'full'
+        : 'partial',
+    ...(expected && 'repositoryId' in expected
+      ? { repositoryId: expected.repositoryId ?? null }
+      : {}),
+    ...(result.schemaVersion === 3
+      ? {
+          provenance: 'run-v3' as const,
+          runId: result.run.runId,
+          baseCommit: result.run.baseCommit,
+          headCommit: result.run.headCommit,
+          specDigest: result.run.specDigest,
+          handoffDigest: result.run.handoffDigest,
+        }
+      : { provenance: 'legacy-v1' as const }),
+  }
+}
+
+/**
+ * Reconcile the stored pin with a fresh recheck of the imported
+ * result (Dot PR #17 P2). A pin is EARNED only when the match holds
+ * AND the full reported file set was completely verified. A recheck
+ * that proves the reported files mismatch the observed diff REVOKES
+ * this result's pin (evidence falls back to Agent reported; it is
+ * not merely stale, because the same commit/base can never verify).
+ * A recheck that can only verify by count, or not at all, DOWNGRADES
+ * an existing pin's stored claim to partial with the weaker
+ * verification recorded. Other non-matches (dirty tree, HEAD move,
+ * branch/repo switch) leave the pin stale-but-restorable, and a pin
+ * belonging to a different result is never touched here.
+ */
+export function reconcilePin(input: {
+  pin: EvidencePin | null
+  project: string
+  result: ImportedResult
+  repo: RepoState
+  expected?: ExpectedRunBinding
+  observedDiff: DiffSummary | null
+}): EvidencePin | null {
+  const { pin, result } = input
+  const ownPin = pin && pin.resultId === resultId(result) ? pin : null
+  const match = matchResultToRepo(
+    result,
+    input.repo,
+    input.expected,
+    input.observedDiff,
+  )
+  if (match.pathVerification === 'mismatch')
+    return ownPin ? null : pin
+  if (match.matched && match.pathVerification === 'complete') {
+    const candidate = createPin(
+      input.project,
+      result,
+      input.repo,
+      input.expected,
+      input.observedDiff,
+    )
+    // No churn on every poll: an identical pin (bar observedAt)
+    // is kept as-is instead of rewriting stored state.
+    if (
+      ownPin &&
+      JSON.stringify({ ...candidate, observedAt: ownPin.observedAt }) ===
+        JSON.stringify(ownPin)
+    )
+      return ownPin
+    return candidate
+  }
+  if (
+    ownPin &&
+    (match.pathVerification === 'count-only' ||
+      match.pathVerification === 'unavailable')
+  )
+    return {
+      ...ownPin,
+      pinVersion: 2,
+      schemaVersion: result.schemaVersion,
+      provenance: result.schemaVersion === 3 ? 'run-v3' : 'legacy-v1',
+      pathVerification: match.pathVerification,
+      binding: 'partial',
+    }
+  // Not earned (count-only/unchecked with no pin), or a stale-making
+  // drift: keep whatever pin exists; evidenceLabel judges currency.
+  return pin
+}
+
+/** Two repo observations describe the same evidence snapshot (same
+ * repository, branch, HEAD, and dirty set). Used to bracket the
+ * strict-release diff fetch: repo state before and after must agree,
+ * or the diff was not observed against the recorded snapshot. */
+export const sameRepoObservation = (a: RepoState, b: RepoState): boolean =>
+  a.repoId === b.repoId &&
+  a.branch === b.branch &&
+  a.head === b.head &&
+  a.dirty === b.dirty &&
+  JSON.stringify(sortedPaths(a.changedFiles)) ===
+    JSON.stringify(sortedPaths(b.changedFiles))
 
 /**
  * A pin is current only while the connected repo still matches it AND
@@ -438,22 +748,36 @@ export function evidenceLabel(input: {
     // must be known and matched (a stored pin claim never overrides a
     // record that says the repository was unknown). Without a record,
     // the completeness stored when the pin was earned governs.
+    // Full requires COMPLETE path verification recorded on the pin
+    // (Dot PR #17 P2). A pin stored before path verification was
+    // recorded (no pathVerification field) may carry binding 'full',
+    // but that claim predates reported-file checking: on reload,
+    // before any recheck diff arrives, it must not present as full
+    // or claim the reported files were verified. It stays readable
+    // as historical/partial until reconcilePin re-verifies the exact
+    // reported path set and records 'complete'. The export record
+    // alone cannot upgrade it either.
+    const pathVerified = input.pin.pathVerification === 'complete'
     const full = input.activeRun
       ? Boolean(
           input.activeRun.repositoryId &&
             input.pin.runId === input.activeRun.runId &&
-            input.pin.repoId === input.activeRun.repositoryId,
+            input.pin.repoId === input.activeRun.repositoryId &&
+            input.pin.binding === 'full' &&
+            pathVerified,
         )
-      : input.pin.binding === 'full'
+      : input.pin.binding === 'full' && pathVerified
     return {
       label: 'Repo matched',
       stale: false,
       binding: full ? 'full' : 'partial',
       bindingNote: full
-        ? 'full run binding (run, base, and repository checked against the export record)'
+        ? 'full run binding (run, base, and repository checked against the export record; reported changed files verified against the observed run diff)'
         : input.pin.provenance === 'legacy-v1'
           ? 'partial binding — legacy v1 result, no run binding; Repo matched binds the observed HEAD/tree only'
-          : 'partial run binding — repository identity was not recorded at export, so Repo matched binds the observed HEAD/tree only',
+          : input.pin.pathVerification === undefined
+            ? 'partial/historical binding — this pin predates reported-file verification and has not been re-verified against the observed run diff yet, so Repo matched binds the observed HEAD/tree only'
+            : 'partial run binding — repository identity was not recorded at export and/or the observed run diff was not fully verified, so Repo matched binds the observed HEAD/tree only',
     }
   }
   // Had a match for this exact run but the pin no longer describes the
