@@ -5,6 +5,12 @@
 
 import type { ProjectTemplate } from './model'
 import { isIsoDateTime, validateResult } from './handoff-contract'
+import {
+  isDigest,
+  isExportedRunRecord,
+  isNullableCommit,
+  isRunId,
+} from './run-contract'
 import { validateReleaseMetadata } from './release-metadata'
 import {
   STORAGE_PREFIX,
@@ -75,6 +81,11 @@ export const PROJECT_KEY_BASES = [
   'environment-vars',
   'imported-result',
   'handoff-ctx',
+  // Last exported run binding (PR #16): { ctxId, runId, specDigest,
+  // handoffDigest, baseCommit, repositoryId } or null. Optional — old
+  // snapshots without it (or without repositoryId) stay readable; the
+  // binding that cannot be checked is then labeled partial, not full.
+  'handoff-run',
   // Bridge evidence strict mode + pin (PR #10): persisted per project
   // so the release gate survives reload/migration. Never a token.
   'evidence-strict',
@@ -712,13 +723,52 @@ function checkEntry(base: string, key: string, value: unknown): void {
           !(value.resultId === null || typeof value.resultId === 'string')))
         fail(`${key} must be null or { project, resultId }.`)
       break
-    case 'evidence-pin':
+    case 'evidence-pin': {
+      // Provenance and the five v3 binding fields are cross-checked
+      // (Gemini PR #16 P2): 'run-v3' requires all five valid
+      // (runId/specDigest/handoffDigest/baseCommit/headCommit, commits
+      // explicit-nullable); 'legacy-v1' or absent provenance (pins
+      // written before PR #16) requires all five absent — a partial
+      // or stray binding must not mint a v3-bound pin on import, and
+      // a legacy pin must not smuggle v3 identity. 'full' binding
+      // likewise only exists on a complete run-v3 pin.
+      const pinRunOk =
+        !isRecord(value) ||
+        (((value.provenance === 'run-v3' &&
+            isRunId(value.runId) &&
+            isDigest(value.specDigest) &&
+            isDigest(value.handoffDigest) &&
+            isNullableCommit(value.baseCommit) &&
+            isNullableCommit(value.headCommit)) ||
+            ((value.provenance === undefined ||
+              value.provenance === 'legacy-v1') &&
+              value.runId === undefined &&
+              value.specDigest === undefined &&
+              value.handoffDigest === undefined &&
+              value.baseCommit === undefined &&
+              value.headCommit === undefined &&
+              value.binding !== 'full')) &&
+          (value.repositoryId === undefined ||
+            value.repositoryId === null ||
+            (typeof value.repositoryId === 'string' &&
+              value.repositoryId.trim().length > 0)) &&
+          (value.binding === undefined ||
+            value.binding === 'full' ||
+            value.binding === 'partial'))
       if (value !== null &&
         (!isRecord(value) ||
           !['project', 'ctxId', 'resultId', 'repoId', 'branch', 'head', 'observedAt']
             .every((f) => typeof value[f] === 'string') ||
-          !isStringArray(value.changedPaths)))
+          !isStringArray(value.changedPaths) ||
+          !pinRunOk))
         fail(`${key} must be null or a complete evidence pin.`)
+      break
+    }
+    case 'handoff-run':
+      if (value !== null && !isExportedRunRecord(value))
+        fail(
+          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId?, createdAt? } with valid run binding fields.`,
+        )
       break
     case 'handoff-ctx':
       if (value === null || value === '') break
@@ -794,6 +844,7 @@ export function defaultStoredEntry(base: string): unknown {
     case 'imported-result':
     case 'evidence-strict':
     case 'evidence-pin':
+    case 'handoff-run':
       return null
     case 'screen':
     case 'task-plan-version':

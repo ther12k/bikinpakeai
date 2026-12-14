@@ -6,7 +6,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  createBridge, parseNumstat, RESULT_FILENAME,
+  createBridge, parseNumstat, readResultFile, RESULT_FILENAME,
+  RESULT_FILENAME_V1, RESULT_FILENAME_V3,
 } from '../bridge/bridge'
 import {
   compareChangedFiles, resultFileKey, revalidatePending, sameResultContent,
@@ -145,6 +146,35 @@ describe('result watching + real diff', () => {
     expect(state.repo.resultFile.sha256).toBeNull()
     unlinkSync(join(dir, RESULT_FILENAME))
   })
+
+  test('legacy v1 result file is read when no v3 file exists', async () => {
+    writeFileSync(join(dir, RESULT_FILENAME_V1), '{"legacy":true}')
+    const state = await (await call('/api/repo/state', { headers: auth })).json()
+    expect(state.repo.dirty).toBe(false)
+    expect(state.repo.changedFiles).toEqual([])
+    expect(state.repo.resultFile.name).toBe(RESULT_FILENAME_V1)
+    expect(state.repo.resultFile.exists).toBe(true)
+    const fetched = await (await call('/api/result', { headers: auth })).json()
+    expect(fetched.content).toBe('{"legacy":true}')
+    expect(fetched.resultFile.name).toBe(RESULT_FILENAME_V1)
+  })
+
+  test('v3 result file is preferred over v1; both excluded from dirty/diff', async () => {
+    writeFileSync(join(dir, RESULT_FILENAME_V3), '{"v3":true}')
+    const state = await (await call('/api/repo/state', { headers: auth })).json()
+    // Both transport files present, neither dirties the tree.
+    expect(state.repo.dirty).toBe(false)
+    expect(state.repo.changedFiles).toEqual([])
+    expect(state.repo.resultFile.name).toBe(RESULT_FILENAME_V3)
+    const fetched = await (await call('/api/result', { headers: auth })).json()
+    expect(fetched.content).toBe('{"v3":true}')
+    expect(fetched.resultFile.name).toBe(RESULT_FILENAME_V3)
+    unlinkSync(join(dir, RESULT_FILENAME_V3))
+    unlinkSync(join(dir, RESULT_FILENAME_V1))
+    const gone = await (await call('/api/repo/state', { headers: auth })).json()
+    expect(gone.repo.resultFile.exists).toBe(false)
+    expect(gone.repo.resultFile.name).toBe(RESULT_FILENAME_V3)
+  })
 })
 
 describe('same-origin bridge-served workspace', () => {
@@ -174,7 +204,8 @@ describe('same-origin bridge-served workspace', () => {
 describe('parseNumstat', () => {
   test('binary, rename, result-file exclusion, truncation', () => {
     const raw = [
-      '1\t0\ta.txt', '-\t-\timg.png', `5\t5\t${RESULT_FILENAME}`,
+      '1\t0\ta.txt', '-\t-\timg.png', `5\t5\t${RESULT_FILENAME_V3}`,
+      `3\t3\t${RESULT_FILENAME_V1}`,
       '2\t1\t', 'old.txt', 'new.txt', '',
     ].join('\0')
     const diff = parseNumstat(raw)
@@ -245,5 +276,36 @@ describe('result-watch pure logic', () => {
     expect(resultFileKey(meta)).toBe('abc')
     expect(resultFileKey({ ...meta, sha256: null, tooLarge: true }))
       .toBe('too-large:3:9')
+  })
+})
+
+describe('readResultFile fail-closed (Gemini PR #16 P2)', () => {
+  test('symlinked v3 + valid v1 fails closed on v3, never falls back', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'bikinpakeai-result-v3-'))
+    try {
+      writeFileSync(join(repo, 'elsewhere.json'), '{"v3":true}')
+      symlinkSync(join(repo, 'elsewhere.json'), join(repo, RESULT_FILENAME_V3))
+      writeFileSync(join(repo, RESULT_FILENAME_V1), '{"legacy":true}')
+      const read = readResultFile(repo)
+      expect(read.meta.name).toBe(RESULT_FILENAME_V3)
+      expect(read.meta.refused).toContain('symlink')
+      expect(read.content).toBeNull()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('absent v3 + symlinked v1 surfaces the v1 refusal', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'bikinpakeai-result-v1-'))
+    try {
+      writeFileSync(join(repo, 'elsewhere.json'), '{"legacy":true}')
+      symlinkSync(join(repo, 'elsewhere.json'), join(repo, RESULT_FILENAME_V1))
+      const read = readResultFile(repo)
+      expect(read.meta.name).toBe(RESULT_FILENAME_V1)
+      expect(read.meta.refused).toContain('symlink')
+      expect(read.content).toBeNull()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 })

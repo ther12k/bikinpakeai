@@ -83,7 +83,7 @@ describe('bridge evidence matching', () => {
 describe('label pinning and downgrade (G4)', () => {
   const pin = createPin('Demo', result(), repo())
   test('manual ceiling is Agent reported', () => {
-    expect(evidenceLabel({ result: result(), repo: null, pin: null })).toEqual({
+    expect(evidenceLabel({ result: result(), repo: null, pin: null })).toMatchObject({
       label: 'Agent reported',
       stale: false,
     })
@@ -95,7 +95,7 @@ describe('label pinning and downgrade (G4)', () => {
     expect(evidenceLabel({ result: result(), repo: repo(), pin }).label).toBe(
       'Repo matched',
     )
-    expect(evidenceLabel({ result: result(), repo: null, pin })).toEqual({
+    expect(evidenceLabel({ result: result(), repo: null, pin })).toMatchObject({
       label: 'Agent reported',
       stale: true,
     })
@@ -110,7 +110,7 @@ describe('label pinning and downgrade (G4)', () => {
       repo({ dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }] }),
       repo({ repoId: 'repo-2' }),
     ])
-      expect(evidenceLabel({ result: result(), repo: moved, pin })).toEqual({
+      expect(evidenceLabel({ result: result(), repo: moved, pin })).toMatchObject({
         label: 'Agent reported',
         stale: true,
       })
@@ -159,7 +159,7 @@ describe('pin run identity', () => {
   test('new result same ctx does not inherit old pin', () => {
     const pin = createPin('Demo', result(), repo())
     const rerun = result({ importedAt: '2026-12-14T01:00:00.000Z' })
-    expect(evidenceLabel({ result: rerun, repo: repo(), pin })).toEqual({
+    expect(evidenceLabel({ result: rerun, repo: repo(), pin })).toMatchObject({
       label: 'Agent reported',
       stale: false,
     })

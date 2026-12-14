@@ -8,8 +8,9 @@ frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 ## Why a bridge
 
 M1 proved the loop with manual file transport: export `handoff.md` +
-`bikinpakeai-handoff.v1.json`, an external agent implements, the user
-imports `bikinpakeai-result.v1.json`. The remaining friction is exactly
+`bikinpakeai-handoff.v3.json` (v1 before PR #16), an external agent
+implements, the user imports `bikinpakeai-result.v3.json` (legacy v1
+still read). The remaining friction is exactly
 that transport, plus the fact that the workspace cannot observe the
 repository itself — everything it knows about a run is *reported* by the
 agent (see EVIDENCE-MODEL.md).
@@ -104,7 +105,8 @@ Start bridge → pair → bind repo → show branch → show HEAD
 
 ### Slice 2 — result watching + diff review (PR #11, implemented except handoff write)
 
-- Bridge watches for `bikinpakeai-result.v1.json` (and its v1.1
+- Bridge watches for `bikinpakeai-result.v3.json` (preferred) and
+  legacy `bikinpakeai-result.v1.json` (and its v1.1
   successor) in the repo root; on change it notifies the workspace.
   The workspace validates the contract and execution identity
   (`ctxId`, `runId`, `baseCommit`, `headCommit` — see
@@ -120,7 +122,7 @@ Start bridge → pair → bind repo → show branch → show HEAD
   labeled.
 - Handoff write (not yet implemented; bridge stays read-only):
   workspace may ask the bridge to write `handoff.md` /
-  `bikinpakeai-handoff.v1.json` into the bound repo (named files only,
+  `bikinpakeai-handoff.v3.json` into the bound repo (named files only,
   overwrite is explicit and visible).
 - Implementation notes (PR #11): the bridge watches the repo root
   (`fs.watch`, debounced, version counter on repo state) and every

@@ -13,8 +13,9 @@
 //   (vite dev/preview, or --workspace <built index.html> here).
 // - Exactly one bound repository, chosen at startup. Reads are fixed
 //   git invocations (rev-parse / branch / status / diff / show) plus
-//   exactly one allowlisted file (bikinpakeai-result.v1.json at the repo
-//   root, symlink-refused, size-capped); there is no command endpoint,
+//   allowlisted result files at the repo root (bikinpakeai-result.v3.json
+//   preferred, legacy bikinpakeai-result.v1.json still read; both
+//   symlink-refused, size-capped); there is no command endpoint,
 //   no general filesystem API, and no writes.
 
 import { spawnSync } from 'node:child_process'
@@ -37,7 +38,14 @@ export type BridgeOptions = {
 }
 
 const MAX_PAIR_ATTEMPTS = 5
-export const RESULT_FILENAME = 'bikinpakeai-result.v1.json'
+export const RESULT_FILENAME_V3 = 'bikinpakeai-result.v3.json'
+export const RESULT_FILENAME_V1 = 'bikinpakeai-result.v1.json'
+/** Current result filename; the legacy v1 name is still watched/read. */
+export const RESULT_FILENAME = RESULT_FILENAME_V3
+/** Allowlisted result transport files, preferred first. */
+export const RESULT_FILENAMES = [RESULT_FILENAME_V3, RESULT_FILENAME_V1] as const
+const isResultFilename = (name: string): boolean =>
+  (RESULT_FILENAMES as readonly string[]).includes(name)
 /** Matches MAX_RESULT_BYTES in src/handoff-contract.ts. */
 export const MAX_RESULT_BYTES = 2 * 1024 * 1024
 const MAX_DIFF_FILES = 200
@@ -76,10 +84,10 @@ export function readRepoState(repo: string) {
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]
     const status = entry.slice(0, 2).trim() || '??'
-    // The result transport file at the repo root is not a source
-    // change; it is reported separately as resultFile and must not
+    // The result transport files at the repo root are not source
+    // changes; they are reported separately as resultFile and must not
     // dirty the tree evidence pin (docs/LOCAL-BRIDGE.md slice 2).
-    if (entry.slice(3) !== RESULT_FILENAME)
+    if (!isResultFilename(entry.slice(3)))
       changedFiles.push({ path: entry.slice(3), status })
     // Rename/copy entries carry the original path as the next NUL field.
     if (/[RC]/.test(entry.slice(0, 2))) i++
@@ -128,7 +136,7 @@ export function parseNumstat(raw: string): DiffSummary {
       path = fields[i + 2] ?? ''
       i += 2
     }
-    if (!path || path === RESULT_FILENAME) continue
+    if (!path || isResultFilename(path)) continue
     const binary = match[1] === '-' || match[2] === '-'
     all.push({
       path,
@@ -146,7 +154,10 @@ export function parseNumstat(raw: string): DiffSummary {
   }
 }
 
-const excludeResult = ['--', '.', `:(exclude)${RESULT_FILENAME}`]
+const excludeResult = [
+  '--', '.',
+  ...RESULT_FILENAMES.map((name) => `:(exclude)${name}`),
+]
 
 /** Observed working-tree diff vs HEAD (staged + unstaged). Untracked
  * files have no diff yet; they appear in changedFiles status only.
@@ -176,17 +187,17 @@ export type ResultFileMeta = {
   refused?: string
 }
 
-/** Read the one allowlisted result file. O_NOFOLLOW + fstat on the open
+/** Read one allowlisted result file by name. O_NOFOLLOW + fstat on the open
  * descriptor: a symlink (even to inside the repo) or a non-regular
  * file is refused, and the size cap is checked before reading. The
  * bridge transports bytes only — contract validation is the
  * workspace's job, exactly as for manual import. */
-export function readResultFile(repo: string): {
-  meta: ResultFileMeta
-  content: string | null
-} {
+function readResultFileNamed(
+  repo: string,
+  filename: string,
+): { meta: ResultFileMeta; content: string | null } {
   const absent: ResultFileMeta = {
-    name: RESULT_FILENAME, exists: false, size: 0, mtimeMs: 0,
+    name: filename, exists: false, size: 0, mtimeMs: 0,
     sha256: null, tooLarge: false,
   }
   if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined)
@@ -197,7 +208,7 @@ export function readResultFile(repo: string): {
   let fd: number
   try {
     fd = openSync(
-      join(repo, RESULT_FILENAME),
+      join(repo, filename),
       // O_NONBLOCK: a FIFO/device at the result path must not block
       // the bridge before the regular-file check can refuse it.
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -219,7 +230,7 @@ export function readResultFile(repo: string): {
         content: null,
       }
     const meta: ResultFileMeta = {
-      name: RESULT_FILENAME,
+      name: filename,
       exists: true,
       size: stat.size,
       mtimeMs: Math.round(stat.mtimeMs),
@@ -246,6 +257,27 @@ export function readResultFile(repo: string): {
   }
 }
 
+
+
+/** Read the allowlisted result file: v3 is preferred when present
+ * (including present-but-refused/oversize — fail closed, never fall
+ * back to a legacy file hiding behind a bad v3 one); the legacy v1
+ * file is read only when no v3 file exists. `meta.name` always names
+ * the actual file the metadata/content came from. */
+export function readResultFile(repo: string): {
+  meta: ResultFileMeta
+  content: string | null
+} {
+  const v3 = readResultFileNamed(repo, RESULT_FILENAME_V3)
+  // Fail closed: a refused v3 (symlink/non-regular/unreadable) must
+  // never fall back to a legacy v1 file hiding behind it, and a
+  // refused v1 must surface instead of reading as absent (Gemini
+  // PR #16 P2). `refused` is checked explicitly, not only `exists`.
+  if (v3.meta.exists || v3.meta.refused) return v3
+  const v1 = readResultFileNamed(repo, RESULT_FILENAME_V1)
+  if (v1.meta.exists || v1.meta.refused) return v1
+  return v3 // neither exists: report the preferred v3 name as absent
+}
 
 /** Read-only reachability probe of a user-provided loopback preview
  * URL (slice 3). One GET, no forwarded headers/body, redirects manual
@@ -381,7 +413,7 @@ export function createBridge(options: BridgeOptions) {
   let pairAttempts = 0
   let token: string | null = null
   // Result watching (slice 2): fs.watch on the repo root, filtered to
-  // the one result filename, debounced. The version counter rides on
+  // the allowlisted result filenames (v3 + legacy v1), debounced. The version counter rides on
   // repo state so the workspace notices between polls; metadata is
   // always recomputed fresh on read, so a missed fs event (atomic
   // rename, watcher failure) still surfaces on the next poll.
@@ -390,7 +422,7 @@ export function createBridge(options: BridgeOptions) {
   let watcher: ReturnType<typeof watch> | null = null
   try {
     watcher = watch(repo, (_event, filename) => {
-      if (filename !== RESULT_FILENAME) return
+      if (!filename || !isResultFilename(filename)) return
       if (watchTimer) clearTimeout(watchTimer)
       watchTimer = setTimeout(() => { resultVersion++ }, 150)
     })
@@ -581,7 +613,7 @@ if (import.meta.main) {
     }
   }
   const bridge = createBridge({ repo, port, workspaceFile: workspace })
-  console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo} — watching ${RESULT_FILENAME}`)
+  console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

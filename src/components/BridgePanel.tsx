@@ -6,12 +6,16 @@ import {
   createPin,
   bindStrictOnImport,
   evidenceGateRequired,
+  expectedBindingFromPin,
+  expectedBindingFromRecord,
   resultId,
   type DiffSummary,
   type EvidencePin,
+  type ExpectedRunBinding,
   type RepoState,
   type StrictEvidence,
 } from '../bridge-evidence'
+import type { ExportedRunRecord } from '../run-contract'
 import type { AppliedResult, ImportedResult } from '../result-import'
 import type { Validation } from '../handoff-contract'
 import {
@@ -29,6 +33,9 @@ export type BridgeConnection = {
   repo: RepoState | null
   pin: EvidencePin | null
   label: ReturnType<typeof evidenceLabel>
+  /** Binding a repo observation must match (export record preferred,
+   * else the existing pin); undefined when neither is known. */
+  expectedBinding: ExpectedRunBinding | undefined
   /** True while connected or after a match: release gate stays strict
    * across disconnect until explicit manual mode. */
   repoMatchRequired: boolean
@@ -63,6 +70,12 @@ export function useBridgeConnection(
     onAcceptResult?: (applied: AppliedResult) => void
     /** Changes when the spec changes; pending review revalidates. */
     validationKey?: string
+    /** Current spec ctx; expires a result/pin from another spec. */
+    currentCtxId?: string
+    /** Active exported run for the current spec. Exporting a newer run
+     * downgrades the previous result/pin at use time (Dot PR #16 P1)
+     * and binds repo matching to the recorded base/repository (P2). */
+    activeRun?: ExportedRunRecord | null
   },
 ): BridgeConnection {
   const [repo, setRepo] = useState<RepoState | null>(null)
@@ -91,23 +104,46 @@ export function useBridgeConnection(
   const fetchedKey = useRef('')
   const callbacks = useRef(options)
   callbacks.current = options
+  const pinRef = useRef(pin)
+  pinRef.current = pin
+  const importedRef = useRef(importedResult)
+  importedRef.current = importedResult
+  // The export record is the authority for base/repository/run; an
+  // existing pin is the fallback only for the exact result it pinned
+  // (old snapshot without a record) — a pin for another run must not
+  // bind, or block, a different result.
+  const expectedBindingFor = useCallback((): ExpectedRunBinding | undefined => {
+    const activeRun = callbacks.current?.activeRun
+    if (activeRun) return expectedBindingFromRecord(activeRun)
+    const pin = pinRef.current
+    const result = importedRef.current
+    if (pin && result && pin.resultId === resultId(result))
+      return expectedBindingFromPin(pin)
+    return undefined
+  }, [])
 
   const observe = useCallback(
     (state: RepoState) => {
       setRepo(state)
       // A fresh observation that matches earns (or restores) the pin;
       // a non-matching observation leaves the old pin stale, which
-      // evidenceLabel reports as a downgrade.
+      // evidenceLabel reports as a downgrade. Matching is checked
+      // against the active exported run: a superseded result cannot
+      // re-earn a pin, and a different repository/base cannot match.
       // Entering bridge mode is explicit strict mode for this
       // project/run, whether or not a match is earned yet.
       setStrict({
         project,
         resultId: importedResult ? resultId(importedResult) : null,
       })
-      if (importedResult && matchResultToRepo(importedResult, state).matched)
-        setPin(createPin(project, importedResult, state))
+      const expected = expectedBindingFor()
+      if (
+        importedResult &&
+        matchResultToRepo(importedResult, state, expected).matched
+      )
+        setPin(createPin(project, importedResult, state, expected))
     },
-    [importedResult, project],
+    [importedResult, project, expectedBindingFor],
   )
 
   const refresh = useCallback(async (): Promise<RepoState | null> => {
@@ -146,11 +182,19 @@ export function useBridgeConnection(
   }, [repo, refresh])
 
   // A result accepted/imported while connected earns its pin from the
-  // current observation immediately, not at the next poll.
+  // current observation immediately, not at the next poll. A newer
+  // exported run re-runs this check against the new binding, so the
+  // old result cannot keep (or re-earn) its pin for the new run.
+  const activeRunId = options?.activeRun?.runId ?? null
   useEffect(() => {
-    if (repo && importedResult && matchResultToRepo(importedResult, repo).matched)
-      setPin(createPin(project, importedResult, repo))
-  }, [repo, project, importedResult])
+    const expected = expectedBindingFor()
+    if (
+      repo &&
+      importedResult &&
+      matchResultToRepo(importedResult, repo, expected).matched
+    )
+      setPin(createPin(project, importedResult, repo, expected))
+  }, [repo, project, importedResult, activeRunId, expectedBindingFor])
 
   // Bind strict mode to a newly imported run immediately while the
   // bridge is active, not at the next observation/fetch.
@@ -377,11 +421,18 @@ export function useBridgeConnection(
     }
   }, [])
 
-  const label = evidenceLabel({ result: importedResult, repo, pin })
+  const label = evidenceLabel({
+    result: importedResult,
+    repo,
+    pin,
+    currentCtxId: options?.currentCtxId,
+    activeRun: options?.activeRun ?? null,
+  })
   return {
     repo,
     pin,
     label,
+    expectedBinding: expectedBindingFor(),
     repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
@@ -437,7 +488,7 @@ export function BridgePanel({
   const { repo, label } = bridge
   const mismatch =
     repo && importedResult
-      ? matchResultToRepo(importedResult, repo)
+      ? matchResultToRepo(importedResult, repo, bridge.expectedBinding)
       : null
   return (
     <div className="bridge-panel">
@@ -512,8 +563,10 @@ export function BridgePanel({
           {importedResult && (
             <p className="handoff-note" role="status">
               Evidence: <strong>{label.label}</strong>
+              {label.label === 'Repo matched' && label.bindingNote &&
+                ` — ${label.bindingNote}`}
               {label.stale &&
-                ' — repo match stale, reconnect/re-check to restore'}
+                ' — repo match stale or result superseded, reconnect/re-check or import the active run result to restore'}
               {mismatch && !mismatch.matched && !label.stale &&
                 ` — ${mismatch.reasons.join('; ')}`}
             </p>

@@ -62,11 +62,15 @@ import {
   nextReleaseVersion,
   type PublishRequest,
 } from './release-metadata'
-import { resultId } from './bridge-evidence'
+import {
+  expectedBindingFromPin,
+  expectedBindingFromRecord,
+  resultId,
+} from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
-import { buildHandoff } from './handoff-contract'
+import { applyResultImport, buildTestsDone, currentResult, isResultExpired, resultExpiryMessage, type AppliedResult, type ImportedResult } from './result-import'
+import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -500,6 +504,12 @@ function Workspace({
     null,
   )
   const [handoffCtx, setHandoffCtx] = useStored(projectKey('handoff-ctx', project), '')
+  // Last exported run binding (PR #16): a v3 result must answer this
+  // exact export while it still matches the current spec ctx.
+  const [handoffRun, setHandoffRun] = useStored<ExportedRunRecord | null>(
+    projectKey('handoff-run', project),
+    null,
+  )
   // Lifted from DevelopmentWorkspace so the Workspace can compute the
   // current spec ctx and expire an imported result after any spec
   // change (branch/stack/design/plan), not just at import time.
@@ -543,7 +553,7 @@ function Workspace({
         publishRequest.current = null
     }
   }, [project])
-  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, activeRunId: null as string | null, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -562,7 +572,10 @@ function Workspace({
   const previousSave = useRef(saveSignature)
   const activeStage = Math.max(0, Math.min(stages.length - 1, stage))
   const StageIcon = stageIcons[activeStage]
-  const currentCtxId = buildHandoff({
+  // Spec identity only (ctxId + specDigest): rendering never builds a
+  // full handoff or mints a discarded runId (Dot PR #16 P3). Only an
+  // actual export persists its run (handoffRun).
+  const currentSpec = specIdentityOf({
     project,
     template,
     agent,
@@ -575,15 +588,33 @@ function Workspace({
     ),
     screens,
     settings,
-  }).ctxId
-  const resultExpired = isResultExpired(importedResult, currentCtxId)
-  const buildDone =
-    !staleStages.includes(3) && !resultExpired && tasks.every(Boolean)
-  const testsDone =
-    !staleStages.includes(4) &&
-    (importedResult
-      ? realTestsPassed(importedResult, currentCtxId)
-      : results.every((r) => r === true))
+  })
+  const currentCtxId = currentSpec.ctxId
+  // The active exported run for this spec. Exporting run B of the same
+  // spec supersedes accepted result A at USE time: A stays as history
+  // but Build/Testing/readiness/pin are held until B's result is
+  // accepted, and a legacy v1 result cannot satisfy B (Dot P1).
+  const storedRun = activeExportedRun(handoffRun, currentCtxId)
+  const resultExpired = isResultExpired(importedResult, currentCtxId, storedRun)
+  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun)
+  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun)
+  // Active v3 run with no matching result yet holds Build/Testing/
+  // readiness: manual checklist + simulation only count when no run
+  // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
+  // alone let the first export pass on simulation).
+  const stageEvidence = buildTestsDone({
+    imported: importedResult,
+    currentCtxId,
+    activeRun: storedRun,
+    tasksDone: tasks.every(Boolean),
+    simulatedTestsPassed: results.every((r) => r === true),
+  })
+  const awaitingRunResult = stageEvidence.awaitingActiveRunResult
+  const awaitingMessage = storedRun
+    ? `Run ${storedRun.runId.slice(0, 12)} is exported but no result answers it yet — import its result in Development. Manual checks and simulation cannot pass this run.`
+    : null
+  const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
+  const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
   const releaseCurrent = published && !staleStages.includes(5)
   const doneStages = completedStages({
     approved,
@@ -604,12 +635,21 @@ function Workspace({
       applyResultImport({
         text,
         expectedCtxId: currentCtxId,
+        expectedSpecDigest: currentSpec.specDigest,
+        expectedRunId: storedRun?.runId,
+        expectedHandoffDigest: storedRun?.handoffDigest,
+        // Recorded base (incl. explicit null) must be echoed (P2).
+        expectedBaseCommit: storedRun ? storedRun.baseCommit : undefined,
         projectName: project,
         boardTaskIds: boardTasks.map((t) => t.id),
         implementation: tasks,
       }),
     onAcceptResult: acceptResult,
-    validationKey: currentCtxId,
+    // A new export (new runId/base/repository) revalidates a pending
+    // result too, and downgrades the previous result/pin at use time.
+    validationKey: `${currentCtxId}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
+    currentCtxId,
+    activeRun: storedRun,
   })
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -624,7 +664,7 @@ function Workspace({
       label: bridge.label.label,
     },
   })
-  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
+  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, activeRunId: storedRun?.runId ?? null, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -682,6 +722,7 @@ function Workspace({
         [projectKey('published', project)]: published,
         [projectKey('imported-result', project)]: importedResult,
         [projectKey('handoff-ctx', project)]: handoffCtx,
+        [projectKey('handoff-run', project)]: handoffRun,
       })
       const store = getBrowserStore()
       const registry = await store.registry()
@@ -843,6 +884,7 @@ function Workspace({
                     : null,
                 deployReady: live.deployReady,
                 repoMatchRequired: live.repoMatchRequired,
+                activeRunId: live.activeRunId,
               },
               freshRepo,
             })
@@ -904,6 +946,7 @@ function Workspace({
     // including via a simulated verification run clearing stale stage 4.
     setImportedResult(null)
     setHandoffCtx('')
+    setHandoffRun(null)
     if (hasBoard) {
       setStaleStages([2, 3, 4, 5])
       setBuilding(false)
@@ -1009,14 +1052,20 @@ function Workspace({
     }
     if (!checkPriorApproval(activeStage)) return
     if (activeStage === 3 && !buildDone) {
-      if (resultExpired) {
-        notify('Imported result is expired for the current spec — export a fresh handoff and import its result.')
+      if (resultExpired || awaitingRunResult) {
+        notify(expiryMessage ?? awaitingMessage ?? 'Imported result is expired — export a fresh handoff and import its result.')
         return
       }
       runImplementation()
       return
     }
     if (activeStage === 4 && !testsDone) {
+      if (awaitingRunResult) {
+        // Active run, no result yet: simulated checks must not pass it.
+        notify(awaitingMessage ?? 'Import the result for the exported run in Development.')
+        setStage(3)
+        return
+      }
       if (importedResult) {
         // Real failure: a simulated repair must not clear it (Dot P2).
         notify('Fix it in your agent, then import the newest result in Development.')
@@ -1086,10 +1135,14 @@ function Workspace({
       : 'Add a screen to design your product, or continue without a preview.',
     buildDone
       ? 'All tasks are complete. Continue to the testing workspace.'
-      : `${tasks.filter(Boolean).length} of ${tasks.length} tasks complete. Run the agent to finish the implementation.`,
+      : resultExpired || awaitingRunResult
+        ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
+        : `${tasks.filter(Boolean).length} of ${tasks.length} tasks complete. Run the agent to finish the implementation.`,
     testsDone
       ? 'The application is ready for a release.'
-      : 'Review the test results and resolve any outstanding issues.',
+      : resultExpired || awaitingRunResult
+        ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
+        : 'Review the test results and resolve any outstanding issues.',
     releaseCurrent
       ? `Your ${environment.toLowerCase()} release record is available.`
       : deploy.upstreamDone
@@ -1461,11 +1514,15 @@ function Workspace({
               importedResult={importedResult}
               bridge={bridge}
               handoffCtx={handoffCtx}
+              handoffRun={handoffRun}
               agent={agent}
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              onExportHandoff={setHandoffCtx}
+              onExportHandoff={(ctxId, run) => {
+                setHandoffCtx(ctxId)
+                setHandoffRun(run)
+              }}
               onImportResult={acceptResult}
             />
           )}
@@ -1482,6 +1539,8 @@ function Workspace({
               fix={() => runVerification(true)}
               onImportNewest={() => setStage(3)}
               resultExpired={resultExpired}
+              expiryMessage={expiryMessage}
+              awaitingMessage={awaitingRunResult ? awaitingMessage : null}
               bridge={bridge}
               notify={notify}
             />
@@ -1499,7 +1558,7 @@ function Workspace({
               publishing={publishing}
               published={releaseCurrent}
               checks={deploy.effectiveChecks}
-              evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label }}
+              evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
               setChecks={setChecks}
               notify={notify}
             />
@@ -1661,11 +1720,21 @@ function Workspace({
                     env: environment,
                     branch,
                     ctxId: currentCtxId,
-                    result: resultExpired ? null : importedResult,
+                    // Only the current run's result may be recorded;
+                    // superseded history captures as no result.
+                    result: currentImportedResult,
                     evidenceLabel: bridge.label.label,
                     repoMatchRequired: bridge.repoMatchRequired,
                     previewProbe: bridge.previewProbe,
                     deployReady: deploy.ready,
+                    activeRunId: storedRun?.runId ?? null,
+                    expectedBinding: storedRun
+                      ? expectedBindingFromRecord(storedRun)
+                      : bridge.pin &&
+                          currentImportedResult &&
+                          bridge.pin.resultId === resultId(currentImportedResult)
+                        ? expectedBindingFromPin(bridge.pin)
+                        : undefined,
                   })
                   setDialog(null)
                   setPublishing(true)

@@ -1,0 +1,109 @@
+{
+  "kind": "bikinpakeai-handoff",
+  "schemaVersion": 3,
+  "ctxId": "ctx-7a050d56",
+  "run": {
+    "runId": "run-00000000-0000-4000-8000-000000000016",
+    "projectId": "klinik-gigi",
+    "repositoryId": null,
+    "specDigest": "sha256:8155dbac5a538efc6abadb048fd2111cdd57f7845fef714dd39679f21c74b440",
+    "handoffDigest": "sha256:93bda8ff52123c8ed3ec8ff4941fef2a64c39f7ec006c4fc90c30db8ce651cfd",
+    "baseCommit": "ffffffffffffffffffffffffffffffffffffffff",
+    "createdAt": "2026-12-15T00:00:00.000Z"
+  },
+  "project": {
+    "id": "klinik-gigi",
+    "name": "Klinik Gigi",
+    "template": "clinic"
+  },
+  "agent": {
+    "preferred": "Pi",
+    "supported": [
+      "Pi",
+      "Claude Code",
+      "Codex",
+      "OpenCode"
+    ]
+  },
+  "repository": {
+    "suggestedSlug": "studio/klinik-gigi",
+    "branch": "main",
+    "stack": {
+      "Frontend": "React + Vite",
+      "Services": "Local services",
+      "Database": "Browser storage",
+      "Styling": "Tailwind CSS"
+    }
+  },
+  "plan": {
+    "overview": "A thoughtful digital home for Klinik Gigi.",
+    "acceptanceCriteria": [
+      "Patients can book in under two minutes"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "task-1",
+      "title": "Build booking flow",
+      "description": "Service, schedule, details, confirm.",
+      "status": "todo",
+      "priority": "High",
+      "area": "Development",
+      "assignee": "agent",
+      "acceptance": [
+        "Booking form validates input"
+      ],
+      "source": "Book an appointment"
+    }
+  ],
+  "implementation": [
+    {
+      "id": "impl-01",
+      "title": "Set up project and dependencies",
+      "description": "",
+      "status": "done",
+      "acceptance": []
+    },
+    {
+      "id": "impl-02",
+      "title": "Build the public clinic screens",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    }
+  ],
+  "design": {
+    "settings": {
+      "accent": "#7250d5",
+      "typography": "Editorial",
+      "headline": "Expert care."
+    },
+    "screens": [
+      {
+        "id": "home",
+        "name": "Landing / Home",
+        "kind": "home"
+      },
+      {
+        "id": "booking",
+        "name": "Book Appointment",
+        "kind": "booking"
+      }
+    ]
+  },
+  "instructions": [
+    "You are implementing \"Klinik Gigi\" from a bikinpakeai handoff (ctx-7a050d56, run run-00000000-0000-4000-8000-000000000016).",
+    "Read bikinpakeai-handoff.v3.json for the machine-readable task list; task ids are stable — report results against them.",
+    "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
+    "Run the project verification (typecheck, tests, build) and record every command with its real result.",
+    "Write bikinpakeai-result.v3.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 3, and ctxId \"ctx-7a050d56\".",
+    "Echo the run binding exactly: run.runId \"run-00000000-0000-4000-8000-000000000016\", run.specDigest \"sha256:8155dbac5a538efc6abadb048fd2111cdd57f7845fef714dd39679f21c74b440\", run.handoffDigest copied from run.handoffDigest in bikinpakeai-handoff.v3.json, and run.baseCommit \"ffffffffffffffffffffffffffffffffffffffff\". Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).",
+    "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
+    "Never claim a task or check passed without having run it; report partial/failed honestly."
+  ],
+  "result": {
+    "filename": "bikinpakeai-result.v3.json",
+    "contract": "docs/HANDOFF-CONTRACT.md (bikinpakeai-result v3)"
+  },
+  "exportedAt": "2026-12-15T00:00:00.000Z"
+}
