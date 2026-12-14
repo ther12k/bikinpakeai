@@ -14,6 +14,21 @@ export type PendingResult = {
   applied: AppliedResult | null
   /** Quarantine reasons when validation failed; nothing was applied. */
   errors: string[]
+  /** Exact reviewed payload, revalidated synchronously on Accept so
+   * intervening checklist/spec edits are never overwritten by the
+   * preview-time application. */
+  text?: string
+}
+
+/** Accept path: revalidate the reviewed bytes against CURRENT context
+ * (spec ctx, task ids, checklist) and apply that fresh delta. */
+export function revalidatePending(
+  pending: PendingResult,
+  validate: (text: string) => { ok: true; value: AppliedResult } | { ok: false; errors: string[] },
+): { ok: true; value: AppliedResult } | { ok: false; errors: string[] } {
+  if (!pending.text)
+    return { ok: false, errors: ['Pending result payload is no longer available; wait for re-detection.'] }
+  return validate(pending.text)
 }
 
 /** Identity for one observed result-file state. Content hash when the

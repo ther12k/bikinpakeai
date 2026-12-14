@@ -9,7 +9,7 @@ import {
   createBridge, parseNumstat, RESULT_FILENAME,
 } from '../bridge/bridge'
 import {
-  compareChangedFiles, resultFileKey, sameResultContent,
+  compareChangedFiles, resultFileKey, revalidatePending, sameResultContent,
 } from '../src/result-watch'
 import { applyResultImport, type ImportedResult } from '../src/result-import'
 
@@ -138,6 +138,30 @@ describe('result watching + real diff', () => {
   })
 })
 
+describe('same-origin bridge-served workspace', () => {
+  test('pair + poll GET without Origin succeeds when origin is the bridge itself', async () => {
+    const own = createBridge({ repo: dir, port: 0, pairingCode: '654321', log: () => {} })
+    try {
+      const ownBase = `http://127.0.0.1:${own.server.port}`
+      const paired = await fetch(`${ownBase}/api/pair`, {
+        method: 'POST',
+        headers: { origin: ownBase, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: '654321' }),
+      })
+      expect(paired.status).toBe(200)
+      const { token } = await paired.json()
+      // Browser same-origin GET: no Origin header, Sec-Fetch-Site set.
+      const state = await fetch(`${ownBase}/api/repo/state`, {
+        headers: { authorization: `Bearer ${token}`, 'sec-fetch-site': 'same-origin' },
+      })
+      expect(state.status).toBe(200)
+      expect((await state.json()).repo.branch).toBe('main')
+    } finally {
+      own.stop()
+    }
+  })
+})
+
 describe('parseNumstat', () => {
   test('binary, rename, result-file exclusion, truncation', () => {
     const raw = [
@@ -175,6 +199,33 @@ describe('result-watch pure logic', () => {
     expect(compareChangedFiles(['a', 'b'], ['b', 'c'])).toEqual({
       both: ['b'], onlyReported: ['a'], onlyObserved: ['c'],
     })
+  })
+
+  test('accept revalidates: intervening checklist edits survive, stale ctx rejected', () => {
+    const text = JSON.stringify({
+      kind: 'bikinpakeai-result', schemaVersion: 1, ctxId: 'ctx-1',
+      project: { name: 'P' }, agent: { name: 'Pi' }, status: 'completed',
+      summary: 's', tasks: [{ id: 'impl-01', status: 'done' }],
+      changedFiles: [], commit: null, verification: [], artifacts: [], notes: [],
+    })
+    const pending = {
+      key: 'k', meta: { name: RESULT_FILENAME, exists: true, size: 1, mtimeMs: 1, sha256: 'k', tooLarge: false },
+      applied: null, errors: [], text,
+    }
+    // Preview was computed when checklist was [false, false]; user then
+    // checked impl-02 manually. Accept must keep that edit.
+    const fresh = revalidatePending(pending, (t) => applyResultImport({
+      text: t, expectedCtxId: 'ctx-1', projectName: 'P',
+      boardTaskIds: [], implementation: [false, true],
+    }))
+    expect(fresh.ok).toBe(true)
+    if (fresh.ok) expect(fresh.value.implementation).toEqual([true, true])
+    // Spec changed since preview: accept is rejected, nothing applied.
+    const stale = revalidatePending(pending, (t) => applyResultImport({
+      text: t, expectedCtxId: 'ctx-2', projectName: 'P',
+      boardTaskIds: [], implementation: [false, true],
+    }))
+    expect(stale.ok).toBe(false)
   })
 
   test('file key uses hash, falls back to refused/size/mtime', () => {

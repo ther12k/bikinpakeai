@@ -19,7 +19,7 @@
 
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync, watch } from 'node:fs'
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, watch } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 export type BridgeOptions = {
@@ -180,11 +180,16 @@ export function readResultFile(repo: string): {
     name: RESULT_FILENAME, exists: false, size: 0, mtimeMs: 0,
     sha256: null, tooLarge: false,
   }
+  if (constants.O_NOFOLLOW === undefined)
+    return {
+      meta: { ...absent, exists: true, refused: 'result file refused: no-follow open unavailable on this platform' },
+      content: null,
+    }
   let fd: number
   try {
     fd = openSync(
       join(repo, RESULT_FILENAME),
-      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+      constants.O_RDONLY | constants.O_NOFOLLOW,
     )
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code
@@ -211,10 +216,18 @@ export function readResultFile(repo: string): {
       tooLarge: stat.size > MAX_RESULT_BYTES,
     }
     if (meta.tooLarge) return { meta, content: null }
-    const bytes = readFileSync(fd)
-    // File may have grown between fstat and read; cap on actual bytes.
-    if (bytes.length > MAX_RESULT_BYTES)
-      return { meta: { ...meta, size: bytes.length, tooLarge: true }, content: null }
+    // Bounded read: never allocate/read past cap+1, even if the file
+    // grows between fstat and read (or fstat understates it).
+    const buffer = Buffer.alloc(MAX_RESULT_BYTES + 1)
+    let total = 0
+    while (total < buffer.length) {
+      const n = readSync(fd, buffer, total, buffer.length - total, null)
+      if (n === 0) break
+      total += n
+    }
+    if (total > MAX_RESULT_BYTES)
+      return { meta: { ...meta, size: total, tooLarge: true }, content: null }
+    const bytes = buffer.subarray(0, total)
     meta.sha256 = createHash('sha256').update(bytes).digest('hex')
     return { meta, content: bytes.toString('utf8') }
   } finally {

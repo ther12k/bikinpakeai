@@ -17,6 +17,7 @@ import type { Validation } from '../handoff-contract'
 import {
   compareChangedFiles,
   resultFileKey,
+  revalidatePending,
   sameResultContent,
   type PendingResult,
 } from '../result-watch'
@@ -36,7 +37,7 @@ export type BridgeConnection = {
   acceptPendingResult: () => void
   dismissPendingResult: () => void
   /** Bridge-observed diff of the pending/imported result's commit. */
-  commitDiff: { commit: string; diff: DiffSummary } | null
+  commitDiff: { commit: string; diff: DiffSummary; forSha: string } | null
   commitDiffError: string
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
@@ -212,6 +213,9 @@ export function useBridgeConnection(
     if (!repo || !resultMeta?.exists || !resultKey) return
     const fetchKey = `${project}:${options?.validationKey ?? ''}:${resultKey}`
     if (fetchedKey.current === fetchKey || dismissed.current.has(resultKey)) return
+    // Identity/context changed: the previous preview is no longer
+    // actionable while the new one revalidates.
+    setPendingResult(null)
     fetchedKey.current = fetchKey
     if (resultMeta.refused || resultMeta.tooLarge) {
       setPendingResult({
@@ -266,6 +270,7 @@ export function useBridgeConnection(
           meta: resultMeta,
           applied: applied.ok ? applied.value : null,
           errors: applied.ok ? [] : applied.errors,
+          text: body.content,
         })
       } catch {
         if (session.current?.gen !== active.gen) return
@@ -278,12 +283,16 @@ export function useBridgeConnection(
   }, [repo, resultMeta, resultKey, project, options?.validationKey])
 
   // Observed commit diff for the run under review (or accepted run).
-  const diffSha =
-    pendingResult?.applied?.result.commit?.sha ??
-    importedResult?.commit?.sha ??
-    null
+  // A pending run owns the diff slot: no commit means no diff, never
+  // the accepted run's older observed diff compared to new files.
+  const diffSha = pendingResult
+    ? (pendingResult.applied?.result.commit?.sha ?? null)
+    : (importedResult?.commit?.sha ?? null)
   useEffect(() => {
-    if (!repo || !diffSha) { setCommitDiff(null); setCommitDiffError(''); return }
+    // Clear previous run/SHA evidence before loading the new one.
+    setCommitDiff(null)
+    setCommitDiffError('')
+    if (!repo || !diffSha) return
     const active = session.current
     if (!active) return
     let cancelled = false
@@ -301,7 +310,7 @@ export function useBridgeConnection(
           return
         }
         setCommitDiffError('')
-        setCommitDiff({ commit: body.commit, diff: body.diff })
+        setCommitDiff({ commit: body.commit, diff: body.diff, forSha: diffSha })
       } catch {
         if (!cancelled && session.current?.gen === active.gen) {
           setCommitDiff(null)
@@ -323,7 +332,16 @@ export function useBridgeConnection(
     pendingResult,
     acceptPendingResult: () => {
       if (!pendingResult?.applied) return
-      callbacks.current?.onAcceptResult?.(pendingResult.applied)
+      const validate = callbacks.current?.validateResult
+      if (!validate) return
+      // Fresh validation against current ctx/tasks/checklist: the
+      // preview-time application must not overwrite intervening edits.
+      const fresh = revalidatePending(pendingResult, validate)
+      if (!fresh.ok) {
+        setPendingResult({ ...pendingResult, applied: null, errors: fresh.errors })
+        return
+      }
+      callbacks.current?.onAcceptResult?.(fresh.value)
       setPendingResult(null)
     },
     dismissPendingResult: () => {
@@ -500,7 +518,7 @@ export function BridgePanel({
               ))}
             </>
           )}
-          {bridge.commitDiff && (
+          {bridge.commitDiff && bridge.commitDiff.forSha === (bridge.pendingResult ? bridge.pendingResult.applied?.result.commit?.sha : importedResult?.commit?.sha) && (
             <>
               <p className="handoff-note" role="status">
                 Observed commit diff {bridge.commitDiff.commit.slice(0, 7)}:{' '}
@@ -530,10 +548,16 @@ export function BridgePanel({
                     {cmp.onlyObserved.length
                       ? ` only observed: ${cmp.onlyObserved.join(', ')}.`
                       : ''}
+                    {bridge.commitDiff.diff.truncated
+                      ? ' Comparison incomplete: observed file list truncated.'
+                      : ''}
                   </p>
                 ) : (
                   <p className="handoff-note" role="status">
                     Reported changed files match the observed commit diff.
+                    {bridge.commitDiff.diff.truncated
+                      ? ' Comparison incomplete: observed file list truncated.'
+                      : ''}
                   </p>
                 )
               })()}

@@ -868,7 +868,7 @@ export function TestingWorkspace({
                 <p className="handoff-note" role="status">
                   Evidence: <strong>{bridge.label.label}</strong>
                   {bridge.label.stale ? ' — repo match stale' : ''}
-                  {bridge.commitDiff
+                  {bridge.commitDiff && bridge.commitDiff.forSha === importedResult?.commit?.sha
                     ? ` · observed commit diff ${bridge.commitDiff.commit.slice(0, 7)}: ${bridge.commitDiff.diff.totalFiles} file(s), +${bridge.commitDiff.diff.additions} −${bridge.commitDiff.diff.deletions}`
                     : bridge.repo.diff && bridge.repo.diff.totalFiles > 0
                       ? ` · observed working-tree diff: ${bridge.repo.diff.totalFiles} file(s), +${bridge.repo.diff.additions} −${bridge.repo.diff.deletions}`
