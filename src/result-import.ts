@@ -120,9 +120,11 @@ export const realTestsPassed = (
   (imported!.verification?.length ?? 0) > 0 &&
   imported!.verification.every((v) => v.status === 'passed')
 
-/** Honest-labeling rule: mock surfaces are "Simulated" until a real
- * result is attached; with one, they show the real run instead. */
+/** Honest-labeling rule (evidence model): mock surfaces are
+ * "Simulated"; an imported result is "Agent reported" — reported is
+ * not verified. "Repo matched" needs a bridge observation on top
+ * (see bridge-evidence.ts). */
 export const runBadge = (imported: ImportedResult | null) =>
   imported
-    ? { label: `Real run · ${imported.agent.name}`, simulated: false }
+    ? { label: `Agent reported · ${imported.agent.name}`, simulated: false }
     : { label: 'Simulated', simulated: true }

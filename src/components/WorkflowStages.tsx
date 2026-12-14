@@ -63,6 +63,7 @@ import {
   type ImportedResult,
 } from '../result-import'
 import { ScreenPreview } from './ClinicPreview'
+import { BridgePanel, type BridgeConnection } from './BridgePanel'
 
 type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
 export const taskNames = [
@@ -115,6 +116,7 @@ export function DevelopmentWorkspace({
   screens,
   settings,
   importedResult,
+  bridge,
   handoffCtx,
   agent,
   setAgent,
@@ -128,6 +130,7 @@ export function DevelopmentWorkspace({
   stack: string[]
   setStack: React.Dispatch<React.SetStateAction<string[]>>
   importedResult: ImportedResult | null
+  bridge: BridgeConnection
   handoffCtx: string
   onExportHandoff: (ctxId: string) => void
   onImportResult: (applied: AppliedResult) => void
@@ -146,7 +149,10 @@ export function DevelopmentWorkspace({
   const [stackOpen, setStackOpen] = useState(false)
   const [importError, setImportError] = useState('')
   const resultInput = useRef<HTMLInputElement>(null)
-  const badge = runBadge(importedResult)
+  const badge =
+    bridge.label.label === 'Repo matched'
+      ? { label: `Repo matched · ${importedResult?.agent.name}`, simulated: false }
+      : runBadge(importedResult)
   const taskStatuses = Object.fromEntries(
     (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
   )
@@ -248,7 +254,7 @@ export function DevelopmentWorkspace({
     setImportError('')
     onImportResult(applied.value)
     notify(
-      `Imported real result from ${applied.value.result.agent.name} (${applied.value.result.ctxId})`,
+      `Imported agent-reported result from ${applied.value.result.agent.name} (${applied.value.result.ctxId})`,
     )
   }
   return (
@@ -340,7 +346,7 @@ export function DevelopmentWorkspace({
           />
           {importedResult ? (
             <p className="handoff-note" role="status">
-              Real result attached: {importedResult.agent.name} ·{' '}
+              Agent-reported result attached: {importedResult.agent.name} ·{' '}
               {importedResult.status} · {importedResult.ctxId}
               {importedResult.commit
                 ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
@@ -348,7 +354,7 @@ export function DevelopmentWorkspace({
             </p>
           ) : (
             <p className="handoff-note">
-              No real run attached yet — activity, changes, and artifacts
+              No agent-reported result attached yet — activity, changes, and artifacts
               below are simulated.
             </p>
           )}
@@ -370,6 +376,7 @@ export function DevelopmentWorkspace({
               {importError}
             </p>
           )}
+          <BridgePanel bridge={bridge} importedResult={importedResult} notify={notify} />
           <div className="section-eyebrow section-gap">TECH STACK</div>
           <dl className="stack-list">
             {stack.map((s, i) => (
@@ -853,7 +860,7 @@ export function TestingWorkspace({
                 </span>{' '}
                 {importedResult
                   ? `Verification from the imported ${importedResult.agent.name} run (${importedResult.ctxId}).`
-                  : 'No real run imported yet — these checks are simulated. Import a result in Development for real verification.'}
+                  : 'No agent-reported result imported yet — these checks are simulated. Import a result in Development for agent-reported verification.'}
               </p>
               <div className="test-list">
                 {importedResult
@@ -1103,8 +1110,10 @@ export function DeployWorkspace({
   published,
   checks,
   setChecks,
+  evidence,
   notify,
 }: Common & {
+  evidence?: { repoMatchRequired: boolean; label: string }
   screens?: Screen[]
   settings: DesignSettings
   branch: string
@@ -1240,6 +1249,19 @@ export function DeployWorkspace({
                 {s}
               </label>
             ))}
+            {evidence?.repoMatchRequired && evidence.label !== 'Repo matched' && (
+              <p className="handoff-note import-error" role="alert">
+                Release gate blocked: bridge evidence is {evidence.label},
+                not Repo matched. Reconnect the bridge on a clean tree at
+                the reported commit, or explicitly return to manual mode
+                in Development.
+              </p>
+            )}
+            {evidence && !evidence.repoMatchRequired && (
+              <p className="handoff-note">
+                Evidence mode: manual — Agent reported is accepted.
+              </p>
+            )}
           </div>
         </section>
       </div>

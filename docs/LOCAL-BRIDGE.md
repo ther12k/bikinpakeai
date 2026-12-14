@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **RFC — design only, no implementation yet.** Written for M2
+Status: **Slice 1 implemented (PR #9)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, optional `--workspace <dist/index.html>` serving). Slices 2–3 remain RFC. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
