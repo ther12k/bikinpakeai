@@ -326,6 +326,10 @@ export class ProjectStoreImpl implements ProjectStore {
   async save(project: ProjectRecord): Promise<void> {
     validateRecord(project)
     const registry = await this.registry()
+    // Rename-replace: drop stale aliases for the same UUID (P3).
+    for (const [name, id] of Object.entries(registry.byName))
+      if (id === project.projectId && name !== project.name)
+        delete registry.byName[name]
     registry.byName[project.name] = project.projectId
     const entries: PutEntry[] = [
       {

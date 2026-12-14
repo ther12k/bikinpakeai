@@ -684,3 +684,29 @@ test('legacy pending intent shape (no baseDigest/superseded) recovers, not confl
   expect(report.conflicts).toEqual([])
   expect(report.recovered).toEqual(['demo'])
 })
+
+test('store-only project hydrates into empty cache at boot (visible first boot, no second reload)', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const emptyCache = new MemoryStorage() // localStorage evicted, IDB intact
+  const report = await reconcileStoreToCache(emptyCache, store)
+  expect(report.hydrated).toEqual(['demo'])
+  expect(JSON.parse(emptyCache.getItem('studio-v1:projects')!)).toEqual(['demo'])
+  expect(JSON.parse(emptyCache.getItem('studio-v1:active-project')!)).toBe('demo')
+  expect(JSON.parse(emptyCache.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('main')
+})
+
+test('rename-replace drops stale registry alias for same UUID', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  await store.save({ ...record, name: 'renamed' })
+  const registry = await store.registry()
+  expect(registry.byName).toEqual({ renamed: summary.projectId })
+})

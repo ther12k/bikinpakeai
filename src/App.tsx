@@ -158,14 +158,13 @@ function isCreateProjectPage() {
 
 export default function App() {
   const [shared] = useState(readSharedPreview)
-  const [fallbackProjects] = useState(legacyProjects)
-  const [projects, setProjects] = useStored('projects', fallbackProjects)
-  const [activeProject, setProject] = useStored('active-project', '')
-  const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
-  const [creating, setCreating] = useState(isCreateProjectPage)
   // Project store v2 boot (PR #10): migrate v1 -> IndexedDB, hydrate
-  // store-only projects into the sync cache, then render. Failure
-  // leaves local data fully usable and is surfaced, never silent.
+  // store-only projects into the sync cache, THEN mount the shell.
+  // No useStored consumer may run before hydration (Gemini P2):
+  // projects/active/templates read on first mount would freeze the
+  // pre-hydration cache in state/sessionStore, hiding store-only
+  // projects until a second reload and risking stale overwrites.
+  // Failure leaves local data fully usable and is surfaced.
   const [storeReady, setStoreReady] = useState(false)
   const [storeNotice, setStoreNotice] = useState('')
   useEffect(() => {
@@ -244,6 +243,31 @@ export default function App() {
     })()
     return () => { cancelled = true; setStoredWriteListener(null) }
   }, [])
+  if (shared && shared.screens.length) return <SharedView data={shared} />
+  if (!storeReady)
+    return (
+      <div className="shared-view">
+        <div className="shared-footer">
+          <BrandMark size={18} />
+          <span>Opening project store…</span>
+        </div>
+      </div>
+    )
+  return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
+}
+
+function AppShell({
+  storeNotice,
+  setStoreNotice,
+}: {
+  storeNotice: string
+  setStoreNotice: (notice: string) => void
+}) {
+  const [fallbackProjects] = useState(legacyProjects)
+  const [projects, setProjects] = useStored('projects', fallbackProjects)
+  const [activeProject, setProject] = useStored('active-project', '')
+  const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
+  const [creating, setCreating] = useState(isCreateProjectPage)
   const project = projects.includes(activeProject) ? activeProject : projects[0]
   // Version gate BEFORE the workspace renders: an unsupported-version
   // project must never become editable or exportable as v1. v0 state is
@@ -291,7 +315,6 @@ export default function App() {
     }
     setCreating(false)
   }
-  if (shared && shared.screens.length) return <SharedView data={shared} />
   const notice = storeNotice ? (
     <div className="store-notice" role="status">
       <span>{storeNotice}</span>
@@ -300,15 +323,6 @@ export default function App() {
       </button>
     </div>
   ) : null
-  if (!storeReady)
-    return (
-      <div className="shared-view">
-        <div className="shared-footer">
-          <BrandMark size={18} />
-          <span>Opening project store…</span>
-        </div>
-      </div>
-    )
   if (creating || !project) {
     return (
       <>
