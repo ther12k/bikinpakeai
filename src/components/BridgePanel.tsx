@@ -45,7 +45,7 @@ export type BridgeConnection = {
   probePreview: (url: string) => Promise<void>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
-  refresh: () => Promise<void>
+  refresh: () => Promise<RepoState | null>
   error: string
   busy: boolean
 }
@@ -110,20 +110,21 @@ export function useBridgeConnection(
     [importedResult, project],
   )
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<RepoState | null> => {
     const active = session.current
-    if (!active) return
+    if (!active) return null
     try {
       const res = await fetch(`${active.baseUrl}/api/repo/state`, {
         headers: { authorization: `Bearer ${active.token}` },
       })
       const body = await res.json().catch(() => null)
       // Late response from a dead session must not restore repo/pin.
-      if (session.current?.gen !== active.gen) return
+      if (session.current?.gen !== active.gen) return null
       if (!res.ok || !body?.repo) throw new Error(`bridge state ${res.status}`)
       observe(body.repo as RepoState)
+      return body.repo as RepoState
     } catch {
-      if (session.current?.gen !== active.gen) return
+      if (session.current?.gen !== active.gen) return null
       // Bridge went away: visible disconnected state, pin goes stale.
       session.current = null
       probeSeq.current++
@@ -134,6 +135,7 @@ export function useBridgeConnection(
       setPreviewProbe(null)
       fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
+      return null
     }
   }, [observe])
 

@@ -1247,7 +1247,7 @@ export function DeployWorkspace({
           'Release preparation complete',
           'Application screens validated',
           'Configuration saved',
-          'Local preview published successfully',
+          'Release recorded locally — no hosted deployment',
         ]
       : [
           'Workspace connected',
@@ -1473,7 +1473,7 @@ export function DeployWorkspace({
                   className={`small-tag ${isRecordedRelease(r) ? 'green' : 'amber'}`}
                   title={
                     isRecordedRelease(r)
-                      ? 'Evidence label at record time'
+                      ? 'Historical evidence claim from record time — not re-observed'
                       : 'Sample or legacy release — no evidence metadata'
                   }
                 >
@@ -1585,7 +1585,12 @@ export function DeployWorkspace({
                 </>
               )}
             </div>
-            {!isRecordedRelease(release) && (
+            {isRecordedRelease(release) ? (
+              <p className="handoff-note">
+                Historical claim recorded at {release.metadata.recordedAt} —
+                not re-observed by this workspace.
+              </p>
+            ) : (
               <p className="handoff-note">
                 Sample or legacy release — no evidence metadata was recorded.
               </p>

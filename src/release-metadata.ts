@@ -3,14 +3,22 @@
 // label, preview-probe status, timestamp. No deploy connector exists:
 // recording a release is local metadata, never a hosted deployment.
 // Legacy/sample rows (no metadata) stay honestly labeled Simulated.
+// A recorded label is a historical claim from record time — imported
+// records are unverified provenance, never re-observed evidence.
 
-import type { EvidenceLabel } from './bridge-evidence'
+import {
+  matchResultToRepo,
+  resultId,
+  type EvidenceLabel,
+  type RepoState,
+} from './bridge-evidence'
 import { previewEvidence, type PreviewProbe } from './preview-probe'
 import type { ImportedResult } from './result-import'
 
+/** Sanitized preview status only: the raw loopback URL is a local-only
+ * detail of the Testing session and is never stored or exported. */
 export type ReleasePreview = {
   label: 'Preview reachable' | 'Preview offline' | 'Not probed'
-  url: string | null
   status: number | null
   checkedAt: string | null
   repoHead: string | null
@@ -19,6 +27,8 @@ export type ReleasePreview = {
 export type ReleaseMetadata = {
   /** Discriminator: only rows with this are evidence-backed records. */
   source: 'evidence'
+  /** Stable record identity, independent of version allocation. */
+  id: string
   project: string
   branch: string
   /** Handoff ctx the recorded run answered; null = manual, no result. */
@@ -46,9 +56,30 @@ export const isRecordedRelease = (
   release.metadata?.source === 'evidence'
 
 /** Label shown per release row: recorded rows carry their gate-time
- * evidence label; legacy/sample rows are Simulated, never upgraded. */
+ * evidence label (a historical claim); legacy/sample rows are
+ * Simulated, never upgraded. */
 export const releaseLabel = (release: Release): string =>
   isRecordedRelease(release) ? release.metadata.evidenceLabel : 'Simulated'
+
+const recordId = (seed: string) => {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `rel-${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
+/** Collision-safe version: one past the highest v0.4.N already in
+ * history (imported/edited rows included), never length-derived. */
+export function nextReleaseVersion(releases: Release[]): string {
+  let max = 0
+  for (const r of releases) {
+    const m = /^v0\.4\.(\d+)$/.exec(r.version)
+    if (m) max = Math.max(max, Number(m[1]))
+  }
+  return `v0.4.${max + 1}`
+}
 
 export function createReleaseRecord(input: {
   version: string
@@ -70,17 +101,20 @@ export function createReleaseRecord(input: {
       repoHead: input.repoHead,
       evidenceLabel: input.evidenceLabel,
     }).label,
-    url: probe?.finalUrl ?? null,
     status: probe?.status ?? null,
     checkedAt: probe?.checkedAt ?? null,
     repoHead: probe?.repoHead ?? null,
   }
+  const recordedAt = now.toISOString()
   return {
     version: input.version,
     env: input.env,
     date: 'Just now',
     metadata: {
       source: 'evidence',
+      id: recordId(
+        [input.project, input.version, input.result?.ctxId ?? '', recordedAt].join('|'),
+      ),
       project: input.project,
       branch: input.branch,
       ctxId: input.result?.ctxId ?? null,
@@ -92,31 +126,155 @@ export function createReleaseRecord(input: {
       evidenceLabel: input.evidenceLabel,
       repoMatchRequired: input.repoMatchRequired,
       preview,
-      recordedAt: now.toISOString(),
+      recordedAt,
     },
   }
 }
 
-/** Gate guard at record time: strict mode records only on a current
- * Repo matched label — the same rule deployReadiness enforces, checked
- * again when the record is written so a mid-publish disconnect or HEAD
- * move cannot mint a strict release on downgraded evidence. */
-export const canRecordRelease = (input: {
-  repoMatchRequired: boolean
+/** Identity captured at the user's Publish click. Completion records
+ * exactly this — or aborts on drift — never whatever mutable state
+ * happens to be current when the timer fires. */
+export type PublishRequest = {
+  project: string
+  env: string
+  branch: string
+  ctxId: string
+  result: ImportedResult | null
+  resultId: string | null
   evidenceLabel: EvidenceLabel
-}): boolean =>
-  !input.repoMatchRequired || input.evidenceLabel === 'Repo matched'
+  repoMatchRequired: boolean
+  previewProbe: PreviewProbe | null
+  deployReady: boolean
+}
+
+export const capturePublishRequest = (input: {
+  project: string
+  env: string
+  branch: string
+  ctxId: string
+  result: ImportedResult | null
+  evidenceLabel: EvidenceLabel
+  repoMatchRequired: boolean
+  previewProbe: PreviewProbe | null
+  deployReady: boolean
+}): PublishRequest => ({
+  ...input,
+  resultId: input.result ? resultId(input.result) : null,
+})
+
+/** Completion decision for the real record flow:
+ * - identity drift (project/env/branch/ctx/run changed since click) aborts;
+ * - gate must have been ready at click;
+ * - strict records require a FRESH repo observation matching the
+ *   captured run — a cached label is never enough. */
+export function decideRecordRelease(input: {
+  request: PublishRequest
+  current: { project: string; env: string; branch: string; ctxId: string; resultId: string | null }
+  freshRepo: RepoState | null
+}): { ok: true; evidenceLabel: EvidenceLabel } | { ok: false; reason: string } {
+  const { request, current } = input
+  if (!request.deployReady)
+    return { ok: false, reason: 'release gate was not ready at publish click' }
+  if (
+    current.project !== request.project ||
+    current.env !== request.env ||
+    current.branch !== request.branch ||
+    current.ctxId !== request.ctxId ||
+    current.resultId !== request.resultId
+  )
+    return {
+      ok: false,
+      reason: 'project, environment, branch, or run changed since publish click',
+    }
+  if (request.repoMatchRequired) {
+    if (!input.freshRepo || !request.result)
+      return {
+        ok: false,
+        reason: 'strict release needs a fresh bridge observation of the captured run',
+      }
+    if (!matchResultToRepo(request.result, input.freshRepo).matched)
+      return {
+        ok: false,
+        reason: 'fresh repo observation no longer matches the captured run',
+      }
+    return { ok: true, evidenceLabel: 'Repo matched' }
+  }
+  return { ok: true, evidenceLabel: request.evidenceLabel }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
+const isIso = (v: unknown): v is string =>
+  typeof v === 'string' && !Number.isNaN(Date.parse(v)) && v.includes('T')
+const isSha = (v: unknown): v is string =>
+  typeof v === 'string' && /^[0-9a-f]{7,64}$/i.test(v)
+
+/** Full field + cross-field validation for stored/imported metadata.
+ * A Repo matched claim without commit/ctx, a Simulated claim carrying
+ * a run, or a preview label without its status/timestamp is rejected —
+ * partial metadata must not mint an evidence-backed record. */
+export function validateReleaseMetadata(value: unknown): boolean {
+  if (!isRecord(value) || value.source !== 'evidence') return false
+  if (
+    typeof value.id !== 'string' || !value.id ||
+    typeof value.project !== 'string' || !value.project ||
+    typeof value.branch !== 'string' || !value.branch ||
+    typeof value.repoMatchRequired !== 'boolean' ||
+    !isIso(value.recordedAt)
+  )
+    return false
+  const label = value.evidenceLabel
+  if (!['Simulated', 'Agent reported', 'Repo matched'].includes(label as string))
+    return false
+  const ctxOk = typeof value.ctxId === 'string' && /^ctx-[0-9a-f]{8}$/.test(value.ctxId)
+  const commitOk =
+    isRecord(value.commit) &&
+    isSha(value.commit.sha) &&
+    (value.commit.branch === null || typeof value.commit.branch === 'string')
+  if (label === 'Repo matched') {
+    if (!ctxOk || !commitOk || value.repoMatchRequired !== true) return false
+    if (typeof value.agent !== 'string' || !value.agent) return false
+    if (value.resultStatus !== 'completed') return false
+  } else if (label === 'Agent reported') {
+    if (!ctxOk || typeof value.agent !== 'string' || !value.agent) return false
+    if (!(value.commit === null || commitOk)) return false
+    if (typeof value.resultStatus !== 'string' || !value.resultStatus) return false
+  } else {
+    // Simulated = manual record: no run identity may be claimed.
+    if (value.ctxId !== null || value.commit !== null) return false
+    if (value.agent !== null || value.resultStatus !== null) return false
+    if (value.repoMatchRequired !== false) return false
+  }
+  const p = value.preview
+  if (!isRecord(p) || 'url' in p) return false
+  if (p.label === 'Preview reachable') {
+    if (typeof p.status !== 'number' || p.status < 200 || p.status >= 300)
+      return false
+    if (!isIso(p.checkedAt) || !isSha(p.repoHead)) return false
+  } else if (p.label === 'Preview offline') {
+    if (!(p.status === null || (typeof p.status === 'number' && (p.status < 200 || p.status >= 300))))
+      return false
+    if (!isIso(p.checkedAt)) return false
+    if (!(p.repoHead === null || isSha(p.repoHead))) return false
+  } else if (p.label === 'Not probed') {
+    if (p.status !== null || p.checkedAt !== null || p.repoHead !== null)
+      return false
+  } else return false
+  return true
+}
 
 export const RELEASE_EXPORT_SCHEMA = 'bikinpakeai-release-metadata.v1'
 
-/** Exportable JSON: recorded releases with full metadata; sample/legacy
- * rows are listed separately and labeled Simulated, never mixed in. */
+/** Exportable JSON: recorded releases with full metadata (no preview
+ * URL — sanitized status only); sample/legacy rows listed separately
+ * and labeled Simulated, never mixed in. Recorded labels are
+ * historical claims from record time, not current observations. */
 export function exportReleaseMetadata(project: string, releases: Release[]) {
   return {
     schema: RELEASE_EXPORT_SCHEMA,
     project,
     exportedAt: new Date().toISOString(),
-    note: 'Local release records only — no deployment provider is connected.',
+    note: 'Local release records only — no deployment provider is connected. Evidence labels are historical claims from record time, not re-observed.',
     releases: releases.filter(isRecordedRelease).map((r) => ({
       version: r.version,
       env: r.env,

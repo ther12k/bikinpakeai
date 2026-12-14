@@ -1,12 +1,16 @@
 import { describe, expect, test } from 'bun:test'
 import {
-  canRecordRelease,
+  capturePublishRequest,
   createReleaseRecord,
+  decideRecordRelease,
   exportReleaseMetadata,
   isRecordedRelease,
+  nextReleaseVersion,
   releaseLabel,
+  validateReleaseMetadata,
   type Release,
 } from '../src/release-metadata'
+import { resultId, type RepoState } from '../src/bridge-evidence'
 import { isValidStoredEntry } from '../src/project-snapshot'
 import type { PreviewProbe } from '../src/preview-probe'
 import type { ImportedResult } from '../src/result-import'
@@ -17,7 +21,9 @@ const result = {
   agent: { name: 'Pi' },
   status: 'completed',
   commit: { sha: HEAD, branch: 'main' },
-} as ImportedResult
+  changedFiles: [],
+  importedAt: '2026-12-15T00:00:00.000Z',
+} as unknown as ImportedResult
 const probe: PreviewProbe = {
   url: 'http://127.0.0.1:5173/',
   finalUrl: 'http://127.0.0.1:5173/',
@@ -63,7 +69,6 @@ describe('release metadata record', () => {
       recordedAt: '2026-12-15T01:00:00.000Z',
       preview: {
         label: 'Preview reachable',
-        url: 'http://127.0.0.1:5173/',
         status: 200,
         repoHead: HEAD,
       },
@@ -85,7 +90,7 @@ describe('release metadata record', () => {
       ctxId: null,
       commit: null,
       evidenceLabel: 'Simulated',
-      preview: { label: 'Not probed', url: null, status: null },
+      preview: { label: 'Not probed', status: null },
     })
   })
   test('offline probe recorded as Preview offline, never reachable', () => {
@@ -114,13 +119,55 @@ describe('release metadata record', () => {
   })
 })
 
-describe('release record gate', () => {
-  test('strict records only on Repo matched; manual always allowed', () => {
-    expect(canRecordRelease({ repoMatchRequired: true, evidenceLabel: 'Repo matched' })).toBe(true)
-    expect(canRecordRelease({ repoMatchRequired: true, evidenceLabel: 'Agent reported' })).toBe(false)
-    expect(canRecordRelease({ repoMatchRequired: true, evidenceLabel: 'Simulated' })).toBe(false)
-    expect(canRecordRelease({ repoMatchRequired: false, evidenceLabel: 'Agent reported' })).toBe(true)
-    expect(canRecordRelease({ repoMatchRequired: false, evidenceLabel: 'Simulated' })).toBe(true)
+describe('release record flow decision', () => {
+  const repo = (over: Partial<RepoState> = {}): RepoState => ({
+    repoName: 'demo', repoId: 'repo-1', branch: 'main', head: HEAD,
+    dirty: false, changedFiles: [], observedAt: '2026-12-15T00:00:00.000Z', ...over,
+  })
+  const request = (over = {}) =>
+    capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true, ...over,
+    })
+  const current = {
+    project: 'Demo', env: 'Production', branch: 'main',
+    ctxId: 'ctx-12345678', resultId: resultId(result),
+  }
+  test('strict records only on fresh matching observation', () => {
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo() }))
+      .toEqual({ ok: true, evidenceLabel: 'Repo matched' })
+    // Cached label is not enough: no fresh observation, dirty, HEAD moved.
+    expect(decideRecordRelease({ request: request(), current, freshRepo: null }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ dirty: true, changedFiles: [{ path: 'x', status: 'modified' }] }) }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ head: 'b'.repeat(40) }) }).ok).toBe(false)
+  })
+  test('identity drift since click aborts', () => {
+    for (const drift of [
+      { env: 'Staging' }, { branch: 'feat/x' }, { ctxId: 'ctx-87654321' },
+      { resultId: 'run-other' }, { project: 'Other' },
+    ])
+      expect(decideRecordRelease({ request: request(), current: { ...current, ...drift }, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request({ deployReady: false }), current, freshRepo: repo() }).ok).toBe(false)
+  })
+  test('manual request records without bridge', () => {
+    const manual = capturePublishRequest({
+      project: 'Demo', env: 'Staging', branch: 'main', ctxId: 'ctx-12345678',
+      result: null, evidenceLabel: 'Simulated', repoMatchRequired: false,
+      previewProbe: null, deployReady: true,
+    })
+    expect(decideRecordRelease({
+      request: manual,
+      current: { ...current, env: 'Staging', resultId: null },
+      freshRepo: null,
+    })).toEqual({ ok: true, evidenceLabel: 'Simulated' })
+  })
+  test('version allocation never collides with imported history', () => {
+    expect(nextReleaseVersion([])).toBe('v0.4.1')
+    expect(nextReleaseVersion([
+      { version: 'v0.4.9', env: 'Production', date: 'x' },
+      { version: 'v0.4.2', env: 'Staging', date: 'x' },
+    ])).toBe('v0.4.10')
   })
 })
 
@@ -140,5 +187,22 @@ describe('release metadata snapshot validation', () => {
     // @ts-expect-error deliberately corrupt label
     badLabel.metadata.evidenceLabel = 'Locally verified'
     expect(isValidStoredEntry('releases', [badLabel])).toBe(false)
+    // Cross-field: Repo matched without commit/ctx is rejected.
+    const noCommit = recorded()
+    noCommit.metadata!.commit = null
+    expect(validateReleaseMetadata(noCommit.metadata)).toBe(false)
+    const noCtx = recorded()
+    noCtx.metadata!.ctxId = null
+    expect(validateReleaseMetadata(noCtx.metadata)).toBe(false)
+    // Preview label without status/timestamp, and raw URL, rejected.
+    const barePreview = recorded()
+    // @ts-expect-error deliberately incomplete preview
+    barePreview.metadata!.preview = { label: 'Preview reachable' }
+    expect(validateReleaseMetadata(barePreview.metadata)).toBe(false)
+    const withUrl = recorded()
+    // @ts-expect-error raw URL must never be stored
+    withUrl.metadata!.preview.url = 'http://127.0.0.1:5173/'
+    expect(validateReleaseMetadata(withUrl.metadata)).toBe(false)
+    expect(JSON.stringify(exportReleaseMetadata('Demo', [recorded()]))).not.toContain('127.0.0.1')
   })
 })

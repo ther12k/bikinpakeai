@@ -53,7 +53,14 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
-import { canRecordRelease, createReleaseRecord } from './release-metadata'
+import {
+  capturePublishRequest,
+  createReleaseRecord,
+  decideRecordRelease,
+  nextReleaseVersion,
+  type PublishRequest,
+} from './release-metadata'
+import { resultId } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
@@ -517,6 +524,10 @@ function Workspace({
   )
   const [checks, setChecks] = useStored(projectKey('preflight', project), Array<boolean>(5).fill(isSample))
   const [publishing, setPublishing] = useState(false)
+  // Identity captured at the Publish click; completion records exactly
+  // this or aborts on drift (Dot PR14 P2).
+  const publishRequest = useRef<PublishRequest | null>(null)
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -597,6 +608,7 @@ function Workspace({
       label: bridge.label.label,
     },
   })
+  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -789,44 +801,62 @@ function Workspace({
   }, [testing, fixed, setResults, setStaleStages])
   useEffect(() => {
     if (!publishing) return
+    const request = publishRequest.current
     const t = setTimeout(() => {
-      // Re-check the strict gate at record time: a disconnect or HEAD
-      // move during publishing must not mint a strict release record
-      // on downgraded evidence.
-      if (
-        !canRecordRelease({
-          repoMatchRequired: bridge.repoMatchRequired,
-          evidenceLabel: bridge.label.label,
-        })
-      ) {
+      void (async () => {
+        const live = liveRef.current
+        // Strict records need a fresh bridge observation, not a cached
+        // label; manual records need no bridge.
+        const freshRepo = request?.repoMatchRequired
+          ? await live.bridge?.refresh() ?? null
+          : live.bridge?.repo ?? null
+        const decision = request
+          ? decideRecordRelease({
+              request,
+              current: {
+                project: live.project,
+                env: live.environment,
+                branch: live.branch,
+                ctxId: live.currentCtxId,
+                resultId:
+                  live.importedResult && !live.resultExpired
+                    ? resultId(live.importedResult)
+                    : null,
+              },
+              freshRepo,
+            })
+          : { ok: false as const, reason: 'no publish request was captured' }
+        publishRequest.current = null
         setPublishing(false)
-        notify(
-          'Release not recorded: bridge evidence is no longer Repo matched.',
-        )
-        return
-      }
-      setReleases((old) => [
-        createReleaseRecord({
-          version: `v0.4.${old.length - (isSample ? initialReleases.length : 0) + 1}`,
-          env: environment,
-          project,
-          branch,
-          result: resultExpired ? null : importedResult,
-          evidenceLabel: bridge.label.label,
-          repoMatchRequired: bridge.repoMatchRequired,
-          previewProbe: bridge.previewProbe,
-          repoHead: bridge.repo?.head ?? null,
-        }),
-        ...old,
-      ])
-      setPublished(true)
-      setPublishing(false)
-      setStaleStages((old) => old.filter((step) => step !== 5))
-      setApproved((a) => [...new Set([...a, 5])])
-      notify('Release recorded locally with its evidence metadata')
+        if (!decision.ok || !request) {
+          notify(`Release not recorded: ${decision.ok ? 'no request' : decision.reason}.`)
+          return
+        }
+        setReleases((old) => [
+          createReleaseRecord({
+            version: nextReleaseVersion(old),
+            env: request.env,
+            project: request.project,
+            branch: request.branch,
+            result: request.result,
+            evidenceLabel: decision.evidenceLabel,
+            repoMatchRequired: request.repoMatchRequired,
+            previewProbe: request.previewProbe,
+            repoHead: freshRepo?.head ?? null,
+          }),
+          ...old,
+        ])
+        setPublished(true)
+        setStaleStages((old) => old.filter((step) => step !== 5))
+        setApproved((a) => [...new Set([...a, 5])])
+        notify('Release recorded locally with its evidence metadata')
+      })()
     }, 1600)
     return () => clearTimeout(t)
-  }, [publishing, environment, isSample, project, branch, importedResult, resultExpired, bridge, setReleases, setPublished, setStaleStages, setApproved, notify])
+    // Timer binds to the click-captured request only; renders with new
+    // bridge/environment objects must not restart or retarget it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [publishing])
   const navigateStage = (n: number) => {
     if (n >= 2 && (!hasBoard || boardStale || pendingTaskReviews > 0 || !approved.includes(1))) {
       setStage(1)
@@ -1604,6 +1634,17 @@ function Workspace({
               <button
                 className="primary-btn"
                 onClick={() => {
+                  publishRequest.current = capturePublishRequest({
+                    project,
+                    env: environment,
+                    branch,
+                    ctxId: currentCtxId,
+                    result: resultExpired ? null : importedResult,
+                    evidenceLabel: bridge.label.label,
+                    repoMatchRequired: bridge.repoMatchRequired,
+                    previewProbe: bridge.previewProbe,
+                    deployReady: deploy.ready,
+                  })
                   setDialog(null)
                   setPublishing(true)
                 }}

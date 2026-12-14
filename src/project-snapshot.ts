@@ -5,6 +5,7 @@
 
 import type { ProjectTemplate } from './model'
 import { isIsoDateTime, validateResult } from './handoff-contract'
+import { validateReleaseMetadata } from './release-metadata'
 import {
   STORAGE_PREFIX,
   isGlobalStorageKey,
@@ -646,38 +647,13 @@ function checkEntry(base: string, key: string, value: unknown): void {
       break
     case 'releases': {
       checkRows(key, value, ['version', 'env', 'date'])
-      // Recorded releases carry evidence metadata; if present it must be
-      // complete — a partial metadata object must not mint a fake
-      // evidence-backed record on import.
-      for (const row of value as Record<string, unknown>[]) {
-        if (row.metadata === undefined) continue
-        const m = row.metadata
-        const preview = isRecord(m) ? m.preview : null
-        if (
-          !isRecord(m) ||
-          m.source !== 'evidence' ||
-          typeof m.project !== 'string' ||
-          typeof m.branch !== 'string' ||
-          !(m.ctxId === null || typeof m.ctxId === 'string') ||
-          !(m.agent === null || typeof m.agent === 'string') ||
-          !(m.resultStatus === null || typeof m.resultStatus === 'string') ||
-          !['Simulated', 'Agent reported', 'Repo matched'].includes(
-            m.evidenceLabel as string,
-          ) ||
-          typeof m.repoMatchRequired !== 'boolean' ||
-          !isIsoDateTime(m.recordedAt) ||
-          !(m.commit === null ||
-            (isRecord(m.commit) &&
-              typeof m.commit.sha === 'string' &&
-              (m.commit.branch === null ||
-                typeof m.commit.branch === 'string'))) ||
-          !isRecord(preview) ||
-          !['Preview reachable', 'Preview offline', 'Not probed'].includes(
-            preview.label as string,
-          )
-        )
-          fail(`${key} release metadata must be complete evidence metadata.`)
-      }
+      // Recorded releases carry evidence metadata; if present it must
+      // pass full cross-field validation — partial or contradictory
+      // metadata must not mint an evidence-backed record on import.
+      // Imported labels remain unverified historical claims.
+      for (const row of value as Record<string, unknown>[])
+        if (row.metadata !== undefined && !validateReleaseMetadata(row.metadata))
+          fail(`${key} release metadata must be complete, consistent evidence metadata.`)
       break
     }
     case 'diagram-actors':
