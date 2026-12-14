@@ -11,6 +11,7 @@ import {
   legacyProjectKey,
   parseProjectKey,
   projectKey,
+  tombstoneKey,
 } from './storage-keys'
 
 export const SCHEMA_VERSION = 1
@@ -165,7 +166,8 @@ function legacyInterpretations(
 /**
  * True when deleting legacy `key` cannot lose data: every claimant other
  * than (`exceptBase`, `exceptProject`) — whose claim the caller is
- * superseding — already has its canonical entry in storage.
+ * superseding — is already resolved in storage, either with its canonical
+ * entry or with a tombstone recording that an import deleted it (P2-02).
  */
 function legacyKeyReleasable(
   storage: StorageLike,
@@ -176,8 +178,20 @@ function legacyKeyReleasable(
   return legacyInterpretations(key)
     .filter((i) => !(i.base === exceptBase && i.project === exceptProject))
     .every(
-      (i) => storage.getItem(`${PREFIX}${projectKey(i.base, i.project)}`) !== null,
+      (i) =>
+        storage.getItem(`${PREFIX}${projectKey(i.base, i.project)}`) !== null ||
+        storage.getItem(`${PREFIX}${tombstoneKey(i.base, i.project)}`) !== null,
     )
+}
+
+/** Parse a stored JSON entry; undefined when absent or corrupt. */
+function parseStoredRaw(raw: string | null): unknown {
+  if (raw === null) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
+  }
 }
 
 export const schemaVersionKey = (project: string) =>
@@ -215,10 +229,18 @@ function unsupportedVersion(project: string, version: unknown): SnapshotError {
  *  1. v0 -> v1 stamp (M1 Task 2): no version key means pre-versioning
  *     state; the shape did not change.
  *  2. Legacy `<base>-<project>` keys (PR #7) are copied to canonical
- *     length-prefixed keys. A legacy entry is deleted only once every
- *     project that could claim it has a canonical entry, so colliding
- *     projects (demo vs snapshots-demo) each keep the shared value and
- *     then diverge independently — no data loss.
+ *     length-prefixed keys — but only when the value's shape is valid
+ *     for the destination base (Dot P2-01). Colliding bases have
+ *     disjoint shapes (`branch-snapshots` object vs `branch` string),
+ *     so the compatible claimant keeps the raw value and an
+ *     incompatible destination gets its default instead of freezing
+ *     state its own export parser would reject. A canonical entry
+ *     already poisoned by the pre-fix copy is repaired the same way
+ *     (valid legacy copy wins, otherwise the default). A tombstoned
+ *     entry (deleted by an import, P2-02) is never resurrected or
+ *     materialized. A legacy entry is deleted only once every project
+ *     that could claim it is resolved (canonical entry or tombstone),
+ *     so colliding projects diverge independently — no data loss.
  * Throws only for an unsupported stored schema version.
  */
 export function migrateStoredProject(
@@ -239,11 +261,33 @@ export function migrateStoredProject(
     const canonical = projectKey(base, project)
     const legacy = legacyProjectKey(base, project)
     if (isGlobalStorageKey(legacy)) continue
-    if (storage.getItem(`${PREFIX}${canonical}`) === null) {
-      const raw = storage.getItem(`${PREFIX}${legacy}`)
-      if (raw !== null)
-        tryWrite(() => storage.setItem(`${PREFIX}${canonical}`, raw))
+    const canonicalRaw = storage.getItem(`${PREFIX}${canonical}`)
+    if (
+      canonicalRaw !== null &&
+      isValidStoredEntry(base, parseStoredRaw(canonicalRaw))
+    )
+      continue
+    const tombstoned =
+      storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null
+    if (tombstoned) {
+      // Deleted by an import: drop a poisoned canonical copy, but never
+      // resurrect or materialize the entry from the shared legacy key.
+      if (canonicalRaw !== null)
+        tryWrite(() => storage.removeItem(`${PREFIX}${canonical}`))
+      continue
     }
+    const legacyRaw = storage.getItem(`${PREFIX}${legacy}`)
+    if (legacyRaw !== null && isValidStoredEntry(base, parseStoredRaw(legacyRaw)))
+      tryWrite(() => storage.setItem(`${PREFIX}${canonical}`, legacyRaw))
+    else if (canonicalRaw !== null || legacyRaw !== null)
+      // Present but shape-incompatible with this base (the raw value
+      // belongs to the colliding claimant, or is corrupt): default.
+      tryWrite(() =>
+        storage.setItem(
+          `${PREFIX}${canonical}`,
+          JSON.stringify(defaultStoredEntry(base)),
+        ),
+      )
   }
   if (storage.getItem(schemaVersionKey(project)) === null)
     tryWrite(() =>
@@ -254,7 +298,8 @@ export function migrateStoredProject(
     if (isGlobalStorageKey(legacy)) continue
     if (
       storage.getItem(`${PREFIX}${legacy}`) !== null &&
-      storage.getItem(`${PREFIX}${projectKey(base, project)}`) !== null &&
+      (storage.getItem(`${PREFIX}${projectKey(base, project)}`) !== null ||
+        storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null) &&
       legacyKeyReleasable(storage, legacy, base, project)
     )
       tryWrite(() => storage.removeItem(`${PREFIX}${legacy}`))
@@ -279,16 +324,20 @@ export function assertStoredSchemaVersion(
 }
 
 /**
- * Persisted entries for `project`, keyed canonically. Legacy entries are
- * mapped to their canonical key; a valid canonical entry always wins
- * over the legacy copy, and a corrupt entry is skipped (a valid legacy
- * copy can still fill in for a corrupt canonical one).
+ * Persisted entries for `project`, keyed canonically. Every entry is
+ * shape-validated for its destination base (Dot P2-01): a valid
+ * canonical entry wins over the legacy copy, a valid legacy copy fills
+ * in for a corrupt/incompatible canonical one, and an entry that is
+ * invalid in both spellings exports as the base default when required
+ * (omitted when optional) — never as state the import parser rejects.
+ * A tombstoned entry (deleted by an import, P2-02) is omitted even
+ * when a legacy copy is retained for another claimant.
  */
 function collectStoredState(
   storage: StorageLike,
   project: string,
 ): Record<string, unknown> {
-  const state: Record<string, unknown> = {}
+  const entries: { key: string; canonical: string; raw: string }[] = []
   for (let i = 0; i < storage.length; i++) {
     const full = storage.key(i)
     if (!full?.startsWith(PREFIX)) continue
@@ -296,16 +345,38 @@ function collectStoredState(
     const canonical = canonicalStateKey(key, project)
     if (canonical === null) continue
     const raw = storage.getItem(full)
-    if (raw === null) continue
-    let value: unknown
-    try {
-      value = JSON.parse(raw)
-    } catch {
-      continue
-    }
-    if (key === canonical) state[canonical] = value
-    else if (!Object.prototype.hasOwnProperty.call(state, canonical))
+    if (raw !== null) entries.push({ key, canonical, raw })
+  }
+  const state: Record<string, unknown> = {}
+  const invalidPresent = new Set<string>()
+  // Canonical spellings first so they win over legacy copies.
+  for (const pass of ['canonical', 'legacy'] as const)
+    for (const { key, canonical, raw } of entries) {
+      if ((key === canonical) !== (pass === 'canonical')) continue
+      if (Object.prototype.hasOwnProperty.call(state, canonical)) continue
+      const base = (GLOBAL_KEYS as readonly string[]).includes(canonical)
+        ? canonical
+        : parseProjectKey(canonical)!.base
+      const value = parseStoredRaw(raw)
+      if (!isValidStoredEntry(base, value)) {
+        invalidPresent.add(canonical)
+        continue
+      }
+      if (
+        pass === 'legacy' &&
+        storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null
+      )
+        continue // Deleted by an import; legacy belongs to another claimant.
       state[canonical] = value
+    }
+  for (const canonical of invalidPresent) {
+    if (Object.prototype.hasOwnProperty.call(state, canonical)) continue
+    const parsed = parseProjectKey(canonical)
+    if (!parsed) continue // Invalid global: omit rather than export junk.
+    if (storage.getItem(`${PREFIX}${tombstoneKey(parsed.base, project)}`) !== null)
+      continue
+    if ((REQUIRED_STATE_BASES as readonly string[]).includes(parsed.base))
+      state[canonical] = defaultStoredEntry(parsed.base)
   }
   return state
 }
@@ -600,6 +671,71 @@ function checkEntry(base: string, key: string, value: unknown): void {
   }
 }
 
+/**
+ * Shape check for one stored entry, reusing the import parser's
+ * per-base validation. Migration, collect, and useStored run every
+ * legacy/canonical value through this before adopting it, so a
+ * cross-type collision can never freeze invalid state (Dot P2-01).
+ * Unknown bases are invalid: they are not exportable state.
+ */
+export function isValidStoredEntry(base: string, value: unknown): boolean {
+  if (!isValidBase(base) && !(GLOBAL_KEYS as readonly string[]).includes(base))
+    return false
+  try {
+    checkEntry(base, base, value)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Default value for a base whose stored entry is shape-incompatible
+ * with it (the raw value belongs to a colliding claimant). Every
+ * default passes isValidStoredEntry; fresh objects on each call.
+ */
+export function defaultStoredEntry(base: string): unknown {
+  switch (base) {
+    case 'schema-version':
+      return SCHEMA_VERSION
+    case 'stage-v2':
+      return 0
+    case 'product-plan':
+      return { overview: '', requirements: [], flows: [], scope: [], criteria: [] }
+    case 'design':
+      return { accent: '#7250d5', typography: 'Modern', headline: '' }
+    case 'branches':
+      return ['main']
+    case 'branch':
+      return 'main'
+    case 'branch-snapshots':
+      return {}
+    case 'preflight':
+      return [false, false, false, false, false]
+    case 'test-fix':
+    case 'published':
+      return false
+    case 'environment':
+      return 'Production'
+    case 'planning-view':
+      return 'map'
+    case 'task-view':
+      return 'board'
+    case 'imported-result':
+      return null
+    case 'screen':
+    case 'task-plan-version':
+    case 'handoff-ctx':
+    case 'coding-agent':
+      return ''
+    default:
+      // approved-v2, plan-stage-review, task-board, screens, notes,
+      // tasks, tests, releases, diagrams, appointments,
+      // environment-vars, tech-stack, treatment-notes, chat-*.
+      return []
+  }
+}
+
 export function parseProjectSnapshot(text: string): ProjectSnapshot {
   if (new TextEncoder().encode(text).length > MAX_SNAPSHOT_BYTES)
     fail('Snapshot file is larger than 5 MB and cannot be imported.')
@@ -681,7 +817,10 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
 /**
  * Write a validated snapshot into storage and register the project.
  * Existing entries for the same project are replaced wholesale so stale
- * keys from a previous incarnation cannot leak into the import.
+ * keys from a previous incarnation cannot leak into the import. An
+ * omitted entry whose legacy copy must be retained for another
+ * colliding claimant gets a tombstone marker (P2-02) so the deleted
+ * state cannot resurrect through the legacy fallback.
  */
 export function applyProjectSnapshot(
   storage: StorageLike,
@@ -701,6 +840,28 @@ export function applyProjectSnapshot(
         )
       if ((key === canonical) === (pass === 'canonical')) state[canonical] = value
     }
+  // Deletion markers (Dot P2-02): an omitted entry whose legacy copy is
+  // retained for another colliding claimant would otherwise resurrect
+  // through migration/fallback/collect. Record a tombstone for it
+  // instead of deleting the other claimant's only copy. An included
+  // entry clears any earlier tombstone. Globals are never tombstoned:
+  // an import omitting a global deliberately leaves it in place.
+  const tombstonesToWrite: string[] = []
+  const tombstonesToRemove: string[] = []
+  for (const base of [...PROJECT_KEY_BASES, ...CHAT_BASES]) {
+    const marker = `${PREFIX}${tombstoneKey(base, name)}`
+    if (Object.prototype.hasOwnProperty.call(state, projectKey(base, name))) {
+      if (storage.getItem(marker) !== null) tombstonesToRemove.push(marker)
+      continue
+    }
+    const legacy = legacyProjectKey(base, name)
+    if (isGlobalStorageKey(legacy)) continue
+    if (
+      storage.getItem(`${PREFIX}${legacy}`) !== null &&
+      !legacyKeyReleasable(storage, legacy, base, name)
+    )
+      tombstonesToWrite.push(marker)
+  }
   // Back up every entry we may touch so a mid-write failure (e.g.
   // QuotaExceededError) rolls back instead of leaving a half-replaced
   // project behind.
@@ -733,6 +894,7 @@ export function applyProjectSnapshot(
     }
   }
   for (const key of Object.keys(state)) remember(`${PREFIX}${key}`)
+  for (const full of [...tombstonesToWrite, ...tombstonesToRemove]) remember(full)
   for (const key of ['projects', 'project-templates', 'active-project'])
     remember(`${PREFIX}${key}`)
   remember(schemaVersionKey(name))
@@ -741,6 +903,8 @@ export function applyProjectSnapshot(
     for (const full of stale) storage.removeItem(full)
     for (const [key, value] of Object.entries(state))
       storage.setItem(`${PREFIX}${key}`, JSON.stringify(value))
+    for (const full of tombstonesToWrite) storage.setItem(full, JSON.stringify(true))
+    for (const full of tombstonesToRemove) storage.removeItem(full)
     storage.setItem(schemaVersionKey(name), JSON.stringify(SCHEMA_VERSION))
 
     const readJson = <T>(key: string, fallback: T): T => {

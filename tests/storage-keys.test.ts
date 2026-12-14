@@ -4,14 +4,18 @@ import {
   legacyProjectKey,
   parseProjectKey,
   projectKey,
+  tombstoneKey,
 } from '../src/storage-keys'
 import {
   applyProjectSnapshot,
   collectProjectSnapshot,
+  composeProjectSnapshot,
   migrateStoredProject,
   parseProjectSnapshot,
+  serializeProjectSnapshot,
   type StorageLike,
 } from '../src/project-snapshot'
+import { resolveStoredValue } from '../src/model'
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>()
@@ -84,11 +88,13 @@ describe('canonical project keys (Astra Check A)', () => {
 })
 
 describe('legacy migration without data loss', () => {
-  test('colliding projects each keep the shared legacy value, then diverge', () => {
+  test('colliding projects: compatible claimant keeps raw, other defaults, then diverge', () => {
     const storage = new MemoryStorage()
     const shared = { main: { settings: { accent: '#000', typography: 'Modern', headline: '' }, screens: [] } }
-    // One legacy entry that both demo (branch-snapshots) and
-    // snapshots-demo (branch) used to read/write.
+    // One legacy entry that both demo (branch-snapshots, object) and
+    // snapshots-demo (branch, string) used to read/write. The object
+    // shape belongs to demo; snapshots-demo must not freeze it as its
+    // branch (Dot P2-01).
     put(storage, 'branch-snapshots-demo', shared)
 
     migrateStoredProject(storage, 'demo')
@@ -97,8 +103,8 @@ describe('legacy migration without data loss', () => {
     expect(get(storage, 'branch-snapshots-demo')).toEqual(shared)
 
     migrateStoredProject(storage, 'snapshots-demo')
-    expect(get(storage, projectKey('branch', 'snapshots-demo'))).toEqual(shared)
-    // Now every claimant has a canonical entry: legacy is cleaned up.
+    expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('main')
+    // Now every claimant is resolved: legacy is cleaned up.
     expect(storage.getItem('studio-v1:branch-snapshots-demo')).toBeNull()
 
     // From here the two projects are fully independent.
@@ -225,5 +231,239 @@ describe('snapshot import compatibility', () => {
     // And it still migrates to snapshots-demo afterwards.
     migrateStoredProject(storage, 'snapshots-demo')
     expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('feature/keep-me')
+  })
+})
+
+describe('cross-type collision shape validation (Dot P2-01)', () => {
+  const snap = { main: { settings: { accent: '#000', typography: 'Modern', headline: '' }, screens: [] } }
+  /** Complete canonical required state, minus the bases under test. */
+  const seedComplete = (s: MemoryStorage, name: string, omit: string[] = []) => {
+    const required: Record<string, unknown> = {
+      'schema-version': 1, 'stage-v2': 0, 'approved-v2': [],
+      'product-plan': { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+      'task-board': [], 'task-plan-version': '', 'plan-stage-review': [],
+      screens: [], screen: '',
+      design: { accent: '#7250d5', typography: 'Modern', headline: '' },
+      branches: ['main'], branch: 'main', 'branch-snapshots': {},
+      notes: [], tasks: [], tests: [], 'test-fix': false,
+      environment: 'Production', releases: [],
+      preflight: [false, false, false, false, false], published: false,
+    }
+    for (const [base, value] of Object.entries(required))
+      if (!omit.includes(base)) put(s, projectKey(base, name), value)
+  }
+  const roundTrip = (s: MemoryStorage, name: string) => {
+    const snapshot = collectProjectSnapshot(s, name, 'blank')
+    // Export must be accepted by our own import parser.
+    expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+      .toEqual(snapshot.state)
+    return snapshot
+  }
+
+  test('branch-snapshots object vs branch string, both open orders round-trip', () => {
+    for (const order of [['demo', 'snapshots-demo'], ['snapshots-demo', 'demo']]) {
+      const storage = new MemoryStorage()
+      seedComplete(storage, 'demo', ['branch-snapshots'])
+      seedComplete(storage, 'snapshots-demo', ['branch'])
+      put(storage, 'branch-snapshots-demo', snap)
+      for (const name of order) migrateStoredProject(storage, name)
+      // Compatible owner keeps the raw object; incompatible gets default.
+      expect(get(storage, projectKey('branch-snapshots', 'demo'))).toEqual(snap)
+      expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('main')
+      expect(storage.getItem('studio-v1:branch-snapshots-demo')).toBeNull()
+      expect(roundTrip(storage, 'demo').state[projectKey('branch-snapshots', 'demo')])
+        .toEqual(snap)
+      expect(roundTrip(storage, 'snapshots-demo').state[projectKey('branch', 'snapshots-demo')])
+        .toBe('main')
+    }
+  })
+
+  test('branch string vs branch-snapshots object, both open orders round-trip', () => {
+    for (const order of [['demo', 'snapshots-demo'], ['snapshots-demo', 'demo']]) {
+      const storage = new MemoryStorage()
+      seedComplete(storage, 'demo', ['branch-snapshots'])
+      seedComplete(storage, 'snapshots-demo', ['branch'])
+      put(storage, 'branch-snapshots-demo', 'feature/keep-me')
+      for (const name of order) migrateStoredProject(storage, name)
+      expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('feature/keep-me')
+      expect(get(storage, projectKey('branch-snapshots', 'demo'))).toEqual({})
+      expect(storage.getItem('studio-v1:branch-snapshots-demo')).toBeNull()
+      roundTrip(storage, 'demo')
+      roundTrip(storage, 'snapshots-demo')
+    }
+  })
+
+  test('environment-vars rows vs environment string, both open orders', () => {
+    const rows = [{ key: 'APP_NAME', value: 'demo' }]
+    for (const order of [['demo', 'vars-demo'], ['vars-demo', 'demo']]) {
+      const storage = new MemoryStorage()
+      seedComplete(storage, 'demo')
+      seedComplete(storage, 'vars-demo', ['environment'])
+      put(storage, 'environment-vars-demo', rows)
+      for (const name of order) migrateStoredProject(storage, name)
+      expect(get(storage, projectKey('environment-vars', 'demo'))).toEqual(rows)
+      expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Production')
+      expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+      roundTrip(storage, 'demo')
+      roundTrip(storage, 'vars-demo')
+    }
+  })
+
+  test('already-poisoned canonical entries are repaired on migrate', () => {
+    const storage = new MemoryStorage()
+    seedComplete(storage, 'snapshots-demo', ['branch'])
+    // Pre-fix migration froze demo's object as snapshots-demo's branch.
+    put(storage, projectKey('branch', 'snapshots-demo'), snap)
+    migrateStoredProject(storage, 'snapshots-demo')
+    expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('main')
+    roundTrip(storage, 'snapshots-demo')
+
+    // A shape-valid legacy copy repairs a poisoned canonical entry.
+    const storage2 = new MemoryStorage()
+    seedComplete(storage2, 'snapshots-demo', ['branch'])
+    put(storage2, projectKey('branch', 'snapshots-demo'), snap)
+    put(storage2, 'branch-snapshots-demo', 'feature/repair')
+    migrateStoredProject(storage2, 'snapshots-demo')
+    expect(get(storage2, projectKey('branch', 'snapshots-demo'))).toBe('feature/repair')
+  })
+
+  test('useStored fallback validates shape per destination base', () => {
+    const storage = new MemoryStorage()
+    put(storage, 'branch-snapshots-demo', snap)
+    // Incompatible destination: initial wins, materialized canonically,
+    // raw legacy entry kept for its compatible owner.
+    expect(resolveStoredValue(projectKey('branch', 'snapshots-demo'), 'main', storage))
+      .toBe('main')
+    expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('main')
+    expect(get(storage, 'branch-snapshots-demo')).toEqual(snap)
+    // Compatible destination adopts the raw value.
+    expect(resolveStoredValue(projectKey('branch-snapshots', 'demo'), {}, storage))
+      .toEqual(snap)
+    expect(get(storage, projectKey('branch-snapshots', 'demo'))).toEqual(snap)
+
+    // Poisoned canonical resolves to initial and is overwritten.
+    const storage2 = new MemoryStorage()
+    put(storage2, projectKey('branch', 'snapshots-demo'), snap)
+    expect(resolveStoredValue(projectKey('branch', 'snapshots-demo'), 'main', storage2))
+      .toBe('main')
+    expect(get(storage2, projectKey('branch', 'snapshots-demo'))).toBe('main')
+  })
+
+  test('compose exports defaults/omissions instead of parser-rejected state', () => {
+    const storage = new MemoryStorage()
+    seedComplete(storage, 'demo')
+    put(storage, projectKey('branch', 'demo'), snap) // poisoned required
+    put(storage, projectKey('environment-vars', 'demo'), 'Staging') // poisoned optional
+    const snapshot = composeProjectSnapshot(storage, 'demo', 'blank', {})
+    expect(snapshot.state[projectKey('branch', 'demo')]).toBe('main')
+    expect(snapshot.state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+    expect(() => serializeProjectSnapshot(snapshot)).not.toThrow()
+  })
+})
+
+describe('import omission tombstones (Dot P2-02)', () => {
+  const completeLegacyState = (name: string): Record<string, unknown> => ({
+    [`schema-version-${name}`]: 1, [`stage-v2-${name}`]: 0,
+    [`approved-v2-${name}`]: [],
+    [`product-plan-${name}`]: { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+    [`task-board-${name}`]: [], [`task-plan-version-${name}`]: '',
+    [`plan-stage-review-${name}`]: [], [`screens-${name}`]: [],
+    [`screen-${name}`]: '',
+    [`design-${name}`]: { accent: '#7250d5', typography: 'Modern', headline: '' },
+    [`branches-${name}`]: ['main'], [`branch-${name}`]: 'main',
+    [`branch-snapshots-${name}`]: {}, [`notes-${name}`]: [],
+    [`tasks-${name}`]: [], [`tests-${name}`]: [], [`test-fix-${name}`]: false,
+    [`environment-${name}`]: 'Production', [`releases-${name}`]: [],
+    [`preflight-${name}`]: [false, false, false, false, false],
+    [`published-${name}`]: false,
+  })
+  const importDemo = (storage: MemoryStorage, extra: Record<string, unknown> = {}) =>
+    applyProjectSnapshot(storage, parseProjectSnapshot(JSON.stringify({
+      app: 'bikinpakeai', schemaVersion: 1,
+      exportedAt: '2026-12-14T00:00:00.000Z',
+      project: { name: 'demo', template: 'blank' },
+      state: { ...completeLegacyState('demo'), ...extra },
+    })))
+
+  test('omitted environment-vars does not resurrect old rows on reload/re-export', () => {
+    const storage = new MemoryStorage()
+    const oldRows = [{ key: 'SECRET', value: 'old' }]
+    // Legacy entry retained: vars-demo (environment claimant) unmigrated.
+    put(storage, 'environment-vars-demo', oldRows)
+    importDemo(storage) // complete import, environment-vars omitted
+
+    // Other claimant's copy untouched; deletion recorded as tombstone.
+    expect(get(storage, 'environment-vars-demo')).toEqual(oldRows)
+    expect(get(storage, tombstoneKey('environment-vars', 'demo'))).toBe(true)
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toBeNull()
+
+    // Reload: migration + hook fallback must not resurrect/materialize.
+    migrateStoredProject(storage, 'demo')
+    expect(resolveStoredValue(projectKey('environment-vars', 'demo'), [], storage))
+      .toEqual([])
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toBeNull()
+    expect(get(storage, 'environment-vars-demo')).toEqual(oldRows)
+
+    // Re-export omits it and round-trips through our own parser.
+    const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+    expect(snapshot.state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+    expect(JSON.stringify(snapshot.state)).not.toContain('SECRET')
+    expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+      .toEqual(snapshot.state)
+
+    // The other claimant then resolves (rows are not its string shape,
+    // so it defaults) and the shared legacy entry is finally released.
+    migrateStoredProject(storage, 'vars-demo')
+    expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Production')
+    expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+    // Still no resurrection for demo afterwards.
+    migrateStoredProject(storage, 'demo')
+    expect(collectProjectSnapshot(storage, 'demo', 'blank')
+      .state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+  })
+
+  test('tombstone preserves other claimant string until it migrates', () => {
+    const storage = new MemoryStorage()
+    put(storage, 'environment-vars-demo', 'Staging') // vars-demo environment
+    importDemo(storage)
+    migrateStoredProject(storage, 'demo')
+    // Not materialized as demo's default rows, legacy string intact.
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toBeNull()
+    expect(get(storage, 'environment-vars-demo')).toBe('Staging')
+    expect(collectProjectSnapshot(storage, 'demo', 'blank')
+      .state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+
+    migrateStoredProject(storage, 'vars-demo')
+    expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Staging')
+    expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+  })
+
+  test('later import including the entry clears the tombstone', () => {
+    const storage = new MemoryStorage()
+    put(storage, 'environment-vars-demo', [{ key: 'SECRET', value: 'old' }])
+    importDemo(storage)
+    expect(get(storage, tombstoneKey('environment-vars', 'demo'))).toBe(true)
+
+    const newRows = [{ key: 'APP_NAME', value: 'new' }]
+    importDemo(storage, { [projectKey('environment-vars', 'demo')]: newRows })
+    expect(get(storage, tombstoneKey('environment-vars', 'demo'))).toBeNull()
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toEqual(newRows)
+    migrateStoredProject(storage, 'demo')
+    expect(collectProjectSnapshot(storage, 'demo', 'blank')
+      .state[projectKey('environment-vars', 'demo')]).toEqual(newRows)
+  })
+
+  test('tombstone write failure rolls the whole import back', () => {
+    class TombstoneFailingStorage extends MemoryStorage {
+      override setItem(key: string, value: string) {
+        if (key.includes(':tombstone-')) throw new Error('QuotaExceededError')
+        super.setItem(key, value)
+      }
+    }
+    const storage = new TombstoneFailingStorage()
+    put(storage, 'environment-vars-demo', [{ key: 'SECRET', value: 'old' }])
+    const before = storage.dump()
+    expect(() => importDemo(storage)).toThrow('restored')
+    expect(storage.dump()).toEqual(before)
   })
 })

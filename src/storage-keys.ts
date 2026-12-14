@@ -75,3 +75,23 @@ export function legacyFallbackKey(key: string): string | null {
   const legacy = legacyProjectKey(parsed.base, parsed.project)
   return isGlobalStorageKey(legacy) ? null : legacy
 }
+
+/**
+ * Deletion marker (tombstone) for one project's `base` entry (Dot P2-02).
+ * A complete import that omits optional state must not let that state
+ * resurrect from a legacy entry retained for another colliding claimant,
+ * so applyProjectSnapshot records the deletion here instead of deleting
+ * the shared legacy entry. The `tombstone-` base is not a whitelisted
+ * state base, so markers are never exported; a present canonical entry
+ * always wins over a marker (the user re-created the value).
+ */
+export function tombstoneKey(base: string, project: string): string {
+  return projectKey(`tombstone-${base}`, project)
+}
+
+/** Tombstone key guarding a canonical project key, or null. */
+export function tombstoneKeyFor(key: string): string | null {
+  const parsed = parseProjectKey(key)
+  if (!parsed || parsed.base.startsWith('tombstone-')) return null
+  return tombstoneKey(parsed.base, parsed.project)
+}

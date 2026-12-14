@@ -40,11 +40,24 @@ so the split is exact for any project name. The pre-PR#7 spelling
 "demo" and `branch` for project "snapshots-demo" were the same key, as
 were the global `environment-vars` and `environment` for project "vars".
 Legacy keys are still read as a fallback and migrated on load: each is
-copied to its canonical key, and deleted only once every project that
-could claim it has a canonical entry, so colliding projects keep the
-shared value and then diverge with no data loss. The global
-`environment-vars` entry is never adopted as project "vars"'s
-`environment`.
+copied to its canonical key only when its shape is valid for the
+destination base (colliding bases have disjoint shapes, e.g.
+`branch-snapshots` object vs `branch` string), so the compatible
+claimant keeps the raw value and an incompatible destination gets its
+default instead of state the export parser would reject; an
+already-poisoned canonical entry is repaired the same way. A legacy
+entry is deleted only once every project that could claim it is
+resolved (canonical entry or tombstone, below), so colliding projects
+diverge with no data loss. The global `environment-vars` entry is
+never adopted as project "vars"'s `environment`.
+
+When a complete import omits optional state whose legacy copy must be
+retained for another colliding claimant, import stores a tombstone
+marker (`p:<len>:<project>:tombstone-<base>` = `true`) instead of
+deleting the shared legacy entry. Migration, the `useStored` fallback,
+and export collection all honor the marker, so the deleted state
+cannot resurrect on reload or re-export; a later import (or edit)
+that re-creates the entry clears it. Markers are never exported.
 
 | Base | Stage | Shape |
 | --- | --- | --- |
