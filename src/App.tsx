@@ -55,7 +55,7 @@ import {
 import { completedStages, deployReadiness } from './stage-readiness'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
+import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
 import { buildHandoff } from './handoff-contract'
 import {
   composeProjectSnapshot,
@@ -564,7 +564,25 @@ function Workspace({
     releaseCurrent,
     staleStages,
   })
-  const bridge = useBridgeConnection(project, importedResult)
+  const acceptResult = (applied: AppliedResult) => {
+    setImportedResult(applied.result)
+    setTasks(applied.implementation)
+    setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+  }
+  const bridge = useBridgeConnection(project, importedResult, {
+    // Bridge-detected results validate exactly like manual import,
+    // against the current spec ctx, and apply only on user accept.
+    validateResult: (text) =>
+      applyResultImport({
+        text,
+        expectedCtxId: currentCtxId,
+        projectName: project,
+        boardTaskIds: boardTasks.map((t) => t.id),
+        implementation: tasks,
+      }),
+    onAcceptResult: acceptResult,
+    validationKey: currentCtxId,
+  })
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
     buildDone,
@@ -1375,11 +1393,7 @@ function Workspace({
               stack={stack}
               setStack={setStack}
               onExportHandoff={setHandoffCtx}
-              onImportResult={(applied: AppliedResult) => {
-                setImportedResult(applied.result)
-                setTasks(applied.implementation)
-                setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
-              }}
+              onImportResult={acceptResult}
             />
           )}
           {activeStage === 4 && (
@@ -1395,6 +1409,7 @@ function Workspace({
               fix={() => runVerification(true)}
               onImportNewest={() => setStage(3)}
               resultExpired={resultExpired}
+              bridge={bridge}
               notify={notify}
             />
           )}

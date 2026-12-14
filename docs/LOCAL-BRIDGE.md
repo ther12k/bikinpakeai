@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slice 1 implemented (PR #9)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, optional `--workspace <dist/index.html>` serving). Slices 2–3 remain RFC. Written for M2
+Status: **Slices 1–2 implemented (PR #9, PR #11)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write and slice 3 remain RFC. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -102,7 +102,7 @@ Start bridge → pair → bind repo → show branch → show HEAD
 - Done when: Development can display observed repo state with no manual
   import, tested against the shipped standalone artifact.
 
-### Slice 2 — result watching + diff review (PR #11)
+### Slice 2 — result watching + diff review (PR #11, implemented except handoff write)
 
 - Bridge watches for `bikinpakeai-result.v1.json` (and its v1.1
   successor) in the repo root; on change it notifies the workspace.
@@ -118,9 +118,23 @@ Start bridge → pair → bind repo → show branch → show HEAD
 - Workspace shows actual git changes (observed) next to agent-reported
   changed files; the two sets may legitimately differ and both are
   labeled.
-- Handoff write: workspace may ask the bridge to write `handoff.md` /
+- Handoff write (not yet implemented; bridge stays read-only):
+  workspace may ask the bridge to write `handoff.md` /
   `bikinpakeai-handoff.v1.json` into the bound repo (named files only,
   overwrite is explicit and visible).
+- Implementation notes (PR #11): the bridge watches the repo root
+  (`fs.watch`, debounced, version counter on repo state) and every
+  state poll recomputes result-file metadata (size/mtime/sha256), so
+  missed fs events still surface. The result file is the only
+  allowlisted file read: exact name at the repo root, `O_NOFOLLOW`
+  (symlinks refused), regular file only, 2 MB cap. It is excluded
+  from dirty/changed-files/diff — it is transport, not source — and
+  reported separately. Observed diff is git numstat (working tree vs
+  HEAD, and per-commit via a validated hex sha), file list capped at
+  200 with totals over all files. A detected result is fetched once
+  per content identity, validated like manual import, quarantined
+  with reasons on failure, and applied only on explicit user accept;
+  re-detecting the accepted run's exact content does not re-prompt.
 
 ### Slice 3 — localhost preview (M2T4)
 

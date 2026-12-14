@@ -8,6 +8,33 @@ import type { ImportedResult } from './result-import'
 
 export type RepoChangedFile = { path: string; status: string }
 
+export type DiffFile = {
+  path: string
+  additions: number | null
+  deletions: number | null
+  binary: boolean
+}
+
+/** Bridge-observed git diff summary (numstat, capped file list). */
+export type DiffSummary = {
+  files: DiffFile[]
+  totalFiles: number
+  additions: number
+  deletions: number
+  truncated: boolean
+}
+
+/** Metadata for the one allowlisted result file at the repo root. */
+export type ResultFileMeta = {
+  name: string
+  exists: boolean
+  size: number
+  mtimeMs: number
+  sha256: string | null
+  tooLarge: boolean
+  refused?: string
+}
+
 export type RepoState = {
   /** Repository root directory name (not the full path). */
   repoName: string
@@ -17,6 +44,11 @@ export type RepoState = {
   head: string
   dirty: boolean
   changedFiles: RepoChangedFile[]
+  /** Observed working-tree diff vs HEAD (slice 2 bridges). */
+  diff?: DiffSummary
+  /** Watched result file metadata (slice 2 bridges). */
+  resultFile?: ResultFileMeta
+  resultVersion?: number
   observedAt: string
 }
 
