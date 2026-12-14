@@ -1,4 +1,5 @@
-// bikinpakeai local bridge — read-only slice (M2 PR #9, docs/LOCAL-BRIDGE.md).
+// bikinpakeai local bridge — read-only slices 1+2 (M2 PR #9/#11,
+// docs/LOCAL-BRIDGE.md): repo state, result-file watching, real diff.
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //
@@ -11,13 +12,15 @@
 //   token — fail-closed by default. Serve the workspace from loopback
 //   (vite dev/preview, or --workspace <built index.html> here).
 // - Exactly one bound repository, chosen at startup. Reads are fixed
-//   git invocations (rev-parse / branch / status); there is no command
-//   endpoint, no filesystem API, and no writes in this slice.
+//   git invocations (rev-parse / branch / status / diff / show) plus
+//   exactly one allowlisted file (bikinpakeai-result.v1.json at the repo
+//   root, symlink-refused, size-capped); there is no command endpoint,
+//   no general filesystem API, and no writes.
 
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { readFileSync, realpathSync, statSync } from 'node:fs'
-import { basename, resolve } from 'node:path'
+import { closeSync, constants, fstatSync, openSync, readFileSync, realpathSync, statSync, watch } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 
 export type BridgeOptions = {
   repo: string
@@ -28,6 +31,10 @@ export type BridgeOptions = {
 }
 
 const MAX_PAIR_ATTEMPTS = 5
+export const RESULT_FILENAME = 'bikinpakeai-result.v1.json'
+/** Matches MAX_RESULT_BYTES in src/handoff-contract.ts. */
+export const MAX_RESULT_BYTES = 2 * 1024 * 1024
+const MAX_DIFF_FILES = 200
 
 function git(repo: string, args: string[]): string {
   const run = spawnSync('git', ['-C', repo, ...args], {
@@ -60,7 +67,11 @@ export function readRepoState(repo: string) {
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]
     const status = entry.slice(0, 2).trim() || '??'
-    changedFiles.push({ path: entry.slice(3), status })
+    // The result transport file at the repo root is not a source
+    // change; it is reported separately as resultFile and must not
+    // dirty the tree evidence pin (docs/LOCAL-BRIDGE.md slice 2).
+    if (entry.slice(3) !== RESULT_FILENAME)
+      changedFiles.push({ path: entry.slice(3), status })
     // Rename/copy entries carry the original path as the next NUL field.
     if (/[RC]/.test(entry.slice(0, 2))) i++
   }
@@ -71,7 +82,143 @@ export function readRepoState(repo: string) {
     head,
     dirty: changedFiles.length > 0,
     changedFiles,
+    diff: readWorkingDiff(repo),
+    resultFile: readResultFile(repo).meta,
     observedAt: new Date().toISOString(),
+  }
+}
+
+
+export type DiffFile = {
+  path: string
+  additions: number | null
+  deletions: number | null
+  binary: boolean
+}
+export type DiffSummary = {
+  files: DiffFile[]
+  totalFiles: number
+  additions: number
+  deletions: number
+  truncated: boolean
+}
+
+/** Parse `git diff/show --numstat -z`. Rename entries carry an empty
+ * path field followed by old and new paths as separate NUL fields. */
+export function parseNumstat(raw: string): DiffSummary {
+  const fields = raw.split('\0')
+  const all: DiffFile[] = []
+  for (let i = 0; i < fields.length; i++) {
+    const field = fields[i]
+    if (!field) continue
+    const match = /^(-|\d+)\t(-|\d+)\t(.*)$/s.exec(field)
+    if (!match) continue
+    let path = match[3]
+    if (!path) {
+      // Rename/copy: next fields are old path, new path.
+      path = fields[i + 2] ?? ''
+      i += 2
+    }
+    if (!path || path === RESULT_FILENAME) continue
+    const binary = match[1] === '-' || match[2] === '-'
+    all.push({
+      path,
+      additions: binary ? null : Number(match[1]),
+      deletions: binary ? null : Number(match[2]),
+      binary,
+    })
+  }
+  return {
+    files: all.slice(0, MAX_DIFF_FILES),
+    totalFiles: all.length,
+    additions: all.reduce((n, f) => n + (f.additions ?? 0), 0),
+    deletions: all.reduce((n, f) => n + (f.deletions ?? 0), 0),
+    truncated: all.length > MAX_DIFF_FILES,
+  }
+}
+
+const excludeResult = ['--', '.', `:(exclude)${RESULT_FILENAME}`]
+
+/** Observed working-tree diff vs HEAD (staged + unstaged). Untracked
+ * files have no diff yet; they appear in changedFiles status only.
+ * The result transport file is excluded: it is not source change. */
+export function readWorkingDiff(repo: string): DiffSummary {
+  return parseNumstat(git(repo, ['diff', 'HEAD', '--numstat', '-z', ...excludeResult]))
+}
+
+/** Observed diff of one commit already in the bound repo. The sha is
+ * validated as hex and resolved by git; no other ref/path is accepted. */
+export function readCommitDiff(repo: string, sha: string) {
+  if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error('invalid commit sha')
+  const commit = git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).trim()
+  const diff = parseNumstat(
+    git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
+  )
+  return { commit, diff }
+}
+
+export type ResultFileMeta = {
+  name: string
+  exists: boolean
+  size: number
+  mtimeMs: number
+  sha256: string | null
+  tooLarge: boolean
+  refused?: string
+}
+
+/** Read the one allowlisted result file. O_NOFOLLOW + fstat on the open
+ * descriptor: a symlink (even to inside the repo) or a non-regular
+ * file is refused, and the size cap is checked before reading. The
+ * bridge transports bytes only — contract validation is the
+ * workspace's job, exactly as for manual import. */
+export function readResultFile(repo: string): {
+  meta: ResultFileMeta
+  content: string | null
+} {
+  const absent: ResultFileMeta = {
+    name: RESULT_FILENAME, exists: false, size: 0, mtimeMs: 0,
+    sha256: null, tooLarge: false,
+  }
+  let fd: number
+  try {
+    fd = openSync(
+      join(repo, RESULT_FILENAME),
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0),
+    )
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return { meta: absent, content: null }
+    // ELOOP = symlink under O_NOFOLLOW; anything else is refused too.
+    return {
+      meta: { ...absent, exists: true, refused: 'result file is not a regular file (symlinks are refused)' },
+      content: null,
+    }
+  }
+  try {
+    const stat = fstatSync(fd)
+    if (!stat.isFile())
+      return {
+        meta: { ...absent, exists: true, refused: 'result file is not a regular file' },
+        content: null,
+      }
+    const meta: ResultFileMeta = {
+      name: RESULT_FILENAME,
+      exists: true,
+      size: stat.size,
+      mtimeMs: Math.round(stat.mtimeMs),
+      sha256: null,
+      tooLarge: stat.size > MAX_RESULT_BYTES,
+    }
+    if (meta.tooLarge) return { meta, content: null }
+    const bytes = readFileSync(fd)
+    // File may have grown between fstat and read; cap on actual bytes.
+    if (bytes.length > MAX_RESULT_BYTES)
+      return { meta: { ...meta, size: bytes.length, tooLarge: true }, content: null }
+    meta.sha256 = createHash('sha256').update(bytes).digest('hex')
+    return { meta, content: bytes.toString('utf8') }
+  } finally {
+    closeSync(fd)
   }
 }
 
@@ -105,6 +252,25 @@ export function createBridge(options: BridgeOptions) {
   const pairingExpiresAt = Date.now() + 5 * 60_000
   let pairAttempts = 0
   let token: string | null = null
+  // Result watching (slice 2): fs.watch on the repo root, filtered to
+  // the one result filename, debounced. The version counter rides on
+  // repo state so the workspace notices between polls; metadata is
+  // always recomputed fresh on read, so a missed fs event (atomic
+  // rename, watcher failure) still surfaces on the next poll.
+  let resultVersion = 0
+  let watchTimer: ReturnType<typeof setTimeout> | null = null
+  let watcher: ReturnType<typeof watch> | null = null
+  try {
+    watcher = watch(repo, (_event, filename) => {
+      if (filename !== RESULT_FILENAME) return
+      if (watchTimer) clearTimeout(watchTimer)
+      watchTimer = setTimeout(() => { resultVersion++ }, 150)
+    })
+    watcher.on('error', () => { watcher = null })
+  } catch {
+    watcher = null // polling metadata remains the transport
+  }
+  const repoState = () => ({ ...readRepoState(repo), resultVersion })
   // Token is bound to the exact workspace origin that paired; another
   // loopback origin (different port/app) is a different workspace.
   let pairedOrigin: string | null = null
@@ -126,7 +292,20 @@ export function createBridge(options: BridgeOptions) {
     port: options.port ?? 4317,
     async fetch(req) {
       const url = new URL(req.url)
-      const origin = req.headers.get('origin')
+      // Browsers omit Origin on same-origin GETs — exactly the
+      // bridge-served workspace polling state/result/diff. Accept a
+      // missing Origin only for a same-origin fetch to a loopback
+      // Host (DNS-rebinding hosts are refused); the session token,
+      // bound to that effective origin, is still required. Cross-site
+      // requests always carry Origin and are judged by it.
+      const host = req.headers.get('host') ?? ''
+      const effectiveOrigin =
+        req.headers.get('origin') ??
+        (req.headers.get('sec-fetch-site') === 'same-origin' &&
+        /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
+          ? `http://${host}`
+          : null)
+      const origin = effectiveOrigin
       if (req.method === 'OPTIONS') {
         if (!isAllowedOrigin(origin)) return json({ error: 'origin refused' }, 403, origin)
         return new Response(null, {
@@ -188,13 +367,31 @@ export function createBridge(options: BridgeOptions) {
         pairedOrigin = origin
         token = randomBytes(32).toString('hex')
         log('Paired with workspace.')
-        return json({ token, repo: readRepoState(repo) }, 200, origin)
+        return json({ token, repo: repoState() }, 200, origin)
       }
       const auth = req.headers.get('authorization') ?? ''
       if (!token || origin !== pairedOrigin || !safeEqual(auth, `Bearer ${token}`))
         return json({ error: 'not paired' }, 401, origin)
       if (req.method === 'GET' && url.pathname === '/api/repo/state')
-        return json({ repo: readRepoState(repo) }, 200, origin)
+        return json({ repo: repoState() }, 200, origin)
+      if (req.method === 'GET' && url.pathname === '/api/result') {
+        const { meta, content } = readResultFile(repo)
+        if (!meta.exists) return json({ error: 'no result file', resultFile: meta }, 404, origin)
+        if (meta.refused) return json({ error: meta.refused, resultFile: meta }, 403, origin)
+        if (meta.tooLarge)
+          return json(
+            { error: `result file exceeds ${MAX_RESULT_BYTES} bytes; trim verification output`, resultFile: meta },
+            413, origin,
+          )
+        return json({ resultFile: meta, content }, 200, origin)
+      }
+      if (req.method === 'GET' && url.pathname === '/api/repo/commit-diff') {
+        try {
+          return json(readCommitDiff(repo, url.searchParams.get('sha') ?? ''), 200, origin)
+        } catch {
+          return json({ error: 'commit not found in bound repository' }, 404, origin)
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         token = null
         pairedOrigin = null
@@ -209,7 +406,11 @@ export function createBridge(options: BridgeOptions) {
     server,
     repo,
     pairingCode: () => pairingCode,
-    stop: () => server.stop(true),
+    stop: () => {
+      watcher?.close()
+      if (watchTimer) clearTimeout(watchTimer)
+      server.stop(true)
+    },
   }
 }
 
@@ -235,7 +436,7 @@ if (import.meta.main) {
     }
   }
   const bridge = createBridge({ repo, port, workspaceFile: workspace })
-  console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo}`)
+  console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo} — watching ${RESULT_FILENAME}`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

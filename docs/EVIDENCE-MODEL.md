@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade implemented (PR #9)** — Simulated / Agent reported / Repo matched; Locally verified remains RFC. Companion docs:
+Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains RFC. Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).

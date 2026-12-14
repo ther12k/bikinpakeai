@@ -7,11 +7,19 @@ import {
   bindStrictOnImport,
   evidenceGateRequired,
   resultId,
+  type DiffSummary,
   type EvidencePin,
   type RepoState,
   type StrictEvidence,
 } from '../bridge-evidence'
-import type { ImportedResult } from '../result-import'
+import type { AppliedResult, ImportedResult } from '../result-import'
+import type { Validation } from '../handoff-contract'
+import {
+  compareChangedFiles,
+  resultFileKey,
+  sameResultContent,
+  type PendingResult,
+} from '../result-watch'
 import { useStored } from '../model'
 import { projectKey } from '../storage-keys'
 
@@ -23,6 +31,13 @@ export type BridgeConnection = {
    * across disconnect until explicit manual mode. */
   repoMatchRequired: boolean
   returnToManual: () => void
+  /** Bridge-detected result awaiting review; never auto-applied. */
+  pendingResult: PendingResult | null
+  acceptPendingResult: () => void
+  dismissPendingResult: () => void
+  /** Bridge-observed diff of the pending/imported result's commit. */
+  commitDiff: { commit: string; diff: DiffSummary } | null
+  commitDiffError: string
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<void>
@@ -37,6 +52,13 @@ const POLL_MS = 5000
 export function useBridgeConnection(
   project: string,
   importedResult: ImportedResult | null,
+  options?: {
+    /** Same validation as manual import (ctx/project/task matching). */
+    validateResult?: (text: string) => Validation<AppliedResult>
+    onAcceptResult?: (applied: AppliedResult) => void
+    /** Changes when the spec changes; pending review revalidates. */
+    validationKey?: string
+  },
 ): BridgeConnection {
   const [repo, setRepo] = useState<RepoState | null>(null)
   // Strict mode + pin persist per project (PR #10): the release gate
@@ -53,6 +75,15 @@ export function useBridgeConnection(
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)
   const generation = useRef(0)
+  const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
+  const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
+  const [commitDiffError, setCommitDiffError] = useState('')
+  // Dismissed file identities are session-scoped: after reload the
+  // same unaccepted result is offered for review again, never applied.
+  const dismissed = useRef(new Set<string>())
+  const fetchedKey = useRef('')
+  const callbacks = useRef(options)
+  callbacks.current = options
 
   const observe = useCallback(
     (state: RepoState) => {
@@ -89,6 +120,9 @@ export function useBridgeConnection(
       // Bridge went away: visible disconnected state, pin goes stale.
       session.current = null
       setRepo(null)
+      setPendingResult(null)
+      setCommitDiff(null)
+      fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
     }
   }, [observe])
@@ -98,6 +132,13 @@ export function useBridgeConnection(
     const timer = setInterval(() => void refresh(), POLL_MS)
     return () => clearInterval(timer)
   }, [repo, refresh])
+
+  // A result accepted/imported while connected earns its pin from the
+  // current observation immediately, not at the next poll.
+  useEffect(() => {
+    if (repo && importedResult && matchResultToRepo(importedResult, repo).matched)
+      setPin(createPin(project, importedResult, repo))
+  }, [repo, project, importedResult])
 
   // Bind strict mode to a newly imported run immediately while the
   // bridge is active, not at the next observation/fetch.
@@ -150,6 +191,9 @@ export function useBridgeConnection(
     session.current = null
     generation.current++
     setRepo(null)
+    setPendingResult(null)
+    setCommitDiff(null)
+    fetchedKey.current = ''
     setError('')
     if (active)
       await fetch(`${active.baseUrl}/api/disconnect`, {
@@ -157,6 +201,116 @@ export function useBridgeConnection(
         headers: { authorization: `Bearer ${active.token}` },
       }).catch(() => {})
   }, [])
+
+
+  // Result watching: when the bridge reports a new result-file
+  // identity, fetch its bytes once and validate exactly like manual
+  // import. Valid or not, it waits for explicit review/acceptance.
+  const resultMeta = repo?.resultFile
+  const resultKey = resultMeta?.exists ? resultFileKey(resultMeta) : ''
+  useEffect(() => {
+    if (!repo || !resultMeta?.exists || !resultKey) return
+    const fetchKey = `${project}:${options?.validationKey ?? ''}:${resultKey}`
+    if (fetchedKey.current === fetchKey || dismissed.current.has(resultKey)) return
+    fetchedKey.current = fetchKey
+    if (resultMeta.refused || resultMeta.tooLarge) {
+      setPendingResult({
+        key: resultKey,
+        meta: resultMeta,
+        applied: null,
+        errors: [
+          resultMeta.refused ??
+            'Result file exceeds 2 MB — trim verification output.',
+        ],
+      })
+      return
+    }
+    const active = session.current
+    if (!active) return
+    void (async () => {
+      try {
+        const res = await fetch(`${active.baseUrl}/api/result`, {
+          headers: { authorization: `Bearer ${active.token}` },
+        })
+        const body = await res.json().catch(() => null)
+        // Late response from a dead session / superseded file: ignore.
+        if (session.current?.gen !== active.gen) return
+        if (fetchedKey.current !== fetchKey) return
+        if (!res.ok || typeof body?.content !== 'string') {
+          setPendingResult({
+            key: resultKey, meta: resultMeta, applied: null,
+            errors: [body?.error ?? `bridge result fetch failed (${res.status})`],
+          })
+          return
+        }
+        // Content changed between state poll and fetch: wait for the
+        // next poll to report the new identity instead of reviewing
+        // bytes that do not match the reported hash.
+        if (body.resultFile?.sha256 && body.resultFile.sha256 !== resultKey) {
+          fetchedKey.current = ''
+          return
+        }
+        const validate = callbacks.current?.validateResult
+        if (!validate) return
+        const applied = validate(body.content)
+        if (
+          applied.ok &&
+          importedResult &&
+          sameResultContent(applied.value.result, importedResult)
+        ) {
+          setPendingResult(null) // already the accepted run
+          return
+        }
+        setPendingResult({
+          key: resultKey,
+          meta: resultMeta,
+          applied: applied.ok ? applied.value : null,
+          errors: applied.ok ? [] : applied.errors,
+        })
+      } catch {
+        if (session.current?.gen !== active.gen) return
+        fetchedKey.current = '' // retry on next poll
+      }
+    })()
+    // importedResult read for already-accepted suppression; a new
+    // accepted run with the same file identity clears via accept path.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [repo, resultMeta, resultKey, project, options?.validationKey])
+
+  // Observed commit diff for the run under review (or accepted run).
+  const diffSha =
+    pendingResult?.applied?.result.commit?.sha ??
+    importedResult?.commit?.sha ??
+    null
+  useEffect(() => {
+    if (!repo || !diffSha) { setCommitDiff(null); setCommitDiffError(''); return }
+    const active = session.current
+    if (!active) return
+    let cancelled = false
+    void (async () => {
+      try {
+        const res = await fetch(
+          `${active.baseUrl}/api/repo/commit-diff?sha=${encodeURIComponent(diffSha)}`,
+          { headers: { authorization: `Bearer ${active.token}` } },
+        )
+        const body = await res.json().catch(() => null)
+        if (cancelled || session.current?.gen !== active.gen) return
+        if (!res.ok || !body?.diff) {
+          setCommitDiff(null)
+          setCommitDiffError('Reported commit was not found in the bound repository.')
+          return
+        }
+        setCommitDiffError('')
+        setCommitDiff({ commit: body.commit, diff: body.diff })
+      } catch {
+        if (!cancelled && session.current?.gen === active.gen) {
+          setCommitDiff(null)
+          setCommitDiffError('Could not fetch the observed commit diff from the bridge.')
+        }
+      }
+    })()
+    return () => { cancelled = true }
+  }, [repo, diffSha])
 
   const label = evidenceLabel({ result: importedResult, repo, pin })
   return {
@@ -166,6 +320,18 @@ export function useBridgeConnection(
     repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
+    pendingResult,
+    acceptPendingResult: () => {
+      if (!pendingResult?.applied) return
+      callbacks.current?.onAcceptResult?.(pendingResult.applied)
+      setPendingResult(null)
+    },
+    dismissPendingResult: () => {
+      if (pendingResult) dismissed.current.add(pendingResult.key)
+      setPendingResult(null)
+    },
+    commitDiff,
+    commitDiffError,
     connect,
     disconnect,
     refresh,
@@ -192,7 +358,7 @@ export function BridgePanel({
       : null
   return (
     <div className="bridge-panel">
-      <div className="section-eyebrow section-gap">LOCAL BRIDGE (READ-ONLY)</div>
+      <div className="section-eyebrow section-gap">LOCAL BRIDGE (READ-ONLY · RESULT WATCHING)</div>
       {!repo ? (
         <>
           <p className="handoff-note">
@@ -267,6 +433,115 @@ export function BridgePanel({
                 ' — repo match stale, reconnect/re-check to restore'}
               {mismatch && !mismatch.matched && !label.stale &&
                 ` — ${mismatch.reasons.join('; ')}`}
+            </p>
+          )}
+
+          {repo.resultFile && (
+            <p className="handoff-note" role="status">
+              Watching <code>{repo.resultFile.name}</code>:{' '}
+              {repo.resultFile.exists
+                ? repo.resultFile.refused
+                  ? repo.resultFile.refused
+                  : repo.resultFile.tooLarge
+                    ? 'present but over the 2 MB cap'
+                    : `present (${repo.resultFile.size} bytes, sha ${repo.resultFile.sha256?.slice(0, 8)})`
+                : 'not present yet'}
+            </p>
+          )}
+          {bridge.pendingResult && (
+            <div className="handoff-note" role="alert">
+              {bridge.pendingResult.applied ? (
+                <>
+                  <strong>New result available — review.</strong>{' '}
+                  {bridge.pendingResult.applied.result.agent.name} ·{' '}
+                  {bridge.pendingResult.applied.result.status} ·{' '}
+                  {bridge.pendingResult.applied.result.ctxId}
+                  {bridge.pendingResult.applied.result.commit
+                    ? ` · commit ${bridge.pendingResult.applied.result.commit.sha.slice(0, 7)}`
+                    : ' · no commit'}
+                  {' — not applied yet; accepting replaces the current run.'}
+                  <button
+                    type="button"
+                    className="secondary-btn full-width"
+                    onClick={() => {
+                      bridge.acceptPendingResult()
+                      notify('Accepted bridge-detected result (Agent reported)')
+                    }}
+                  >
+                    Accept result
+                  </button>
+                </>
+              ) : (
+                <>
+                  <strong>Result file quarantined — nothing applied.</strong>{' '}
+                  {bridge.pendingResult.errors.join(' ')}
+                </>
+              )}
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                onClick={() => bridge.dismissPendingResult()}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {repo.diff && repo.diff.totalFiles > 0 && (
+            <>
+              <p className="handoff-note" role="status">
+                Observed working-tree diff: {repo.diff.totalFiles} file(s),{' '}
+                +{repo.diff.additions} −{repo.diff.deletions}
+                {repo.diff.truncated ? ' (list truncated)' : ''}
+              </p>
+              {repo.diff.files.slice(0, 8).map((f) => (
+                <p className="handoff-note bridge-file" key={f.path}>
+                  {f.path} {f.binary ? '(binary)' : `+${f.additions} −${f.deletions}`}
+                </p>
+              ))}
+            </>
+          )}
+          {bridge.commitDiff && (
+            <>
+              <p className="handoff-note" role="status">
+                Observed commit diff {bridge.commitDiff.commit.slice(0, 7)}:{' '}
+                {bridge.commitDiff.diff.totalFiles} file(s),{' '}
+                +{bridge.commitDiff.diff.additions} −{bridge.commitDiff.diff.deletions}
+                {bridge.commitDiff.diff.truncated ? ' (list truncated)' : ''}
+              </p>
+              {bridge.commitDiff.diff.files.slice(0, 8).map((f) => (
+                <p className="handoff-note bridge-file" key={f.path}>
+                  {f.path} {f.binary ? '(binary)' : `+${f.additions} −${f.deletions}`}
+                </p>
+              ))}
+              {(() => {
+                const reported = (
+                  bridge.pendingResult?.applied?.result ?? importedResult
+                )?.changedFiles.map((f) => f.path) ?? []
+                const cmp = compareChangedFiles(
+                  reported,
+                  bridge.commitDiff.diff.files.map((f) => f.path),
+                )
+                return cmp.onlyReported.length || cmp.onlyObserved.length ? (
+                  <p className="handoff-note" role="status">
+                    Reported vs observed differ:
+                    {cmp.onlyReported.length
+                      ? ` only reported: ${cmp.onlyReported.join(', ')}.`
+                      : ''}
+                    {cmp.onlyObserved.length
+                      ? ` only observed: ${cmp.onlyObserved.join(', ')}.`
+                      : ''}
+                  </p>
+                ) : (
+                  <p className="handoff-note" role="status">
+                    Reported changed files match the observed commit diff.
+                  </p>
+                )
+              })()}
+            </>
+          )}
+          {bridge.commitDiffError && (
+            <p className="handoff-note import-error" role="alert">
+              {bridge.commitDiffError}
             </p>
           )}
           <button

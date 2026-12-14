@@ -760,7 +760,9 @@ export function TestingWorkspace({
   fix,
   onImportNewest,
   resultExpired = false,
+  bridge,
 }: Common & {
+  bridge?: BridgeConnection
   resultExpired?: boolean
   screens?: Screen[]
   settings: DesignSettings
@@ -862,6 +864,20 @@ export function TestingWorkspace({
                   ? `Verification from the imported ${importedResult.agent.name} run (${importedResult.ctxId}).`
                   : 'No agent-reported result imported yet — these checks are simulated. Import a result in Development for agent-reported verification.'}
               </p>
+              {bridge?.repo && (
+                <p className="handoff-note" role="status">
+                  Evidence: <strong>{bridge.label.label}</strong>
+                  {bridge.label.stale ? ' — repo match stale' : ''}
+                  {bridge.commitDiff
+                    ? ` · observed commit diff ${bridge.commitDiff.commit.slice(0, 7)}: ${bridge.commitDiff.diff.totalFiles} file(s), +${bridge.commitDiff.diff.additions} −${bridge.commitDiff.diff.deletions}`
+                    : bridge.repo.diff && bridge.repo.diff.totalFiles > 0
+                      ? ` · observed working-tree diff: ${bridge.repo.diff.totalFiles} file(s), +${bridge.repo.diff.additions} −${bridge.repo.diff.deletions}`
+                      : ''}
+                  {bridge.pendingResult?.applied
+                    ? ' · new result available for review in Development'
+                    : ''}
+                </p>
+              )}
               <div className="test-list">
                 {importedResult
                   ? realRows.map((v, i) => (
