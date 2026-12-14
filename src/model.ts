@@ -136,12 +136,20 @@ export function clearStoredSessionState(): void {
 
 /**
  * Write-through hook (PR #10): project-store registers here so every
- * persisted edit also syncs the project into IndexedDB. Listener
- * errors must never break editing; the store surfaces its own failures.
+ * edit journals a pending-sync intent and syncs into IndexedDB.
+ * The listener runs in two phases: 'intent' BEFORE the cache write
+ * (journal first — if it throws, the cache write is aborted so boot
+ * hydration can never silently overwrite an unjournaled edit; the
+ * value stays in session state and the listener surfaces a notice),
+ * and 'persist-failed' when the cache write itself failed after the
+ * intent landed (intent kept, listener notified).
  */
-let storedWriteListener: ((key: string) => void) | null = null
+export type StoredWritePhase = 'intent' | 'persist-failed'
+let storedWriteListener:
+  | ((key: string, phase: StoredWritePhase) => void)
+  | null = null
 export function setStoredWriteListener(
-  listener: ((key: string) => void) | null,
+  listener: ((key: string, phase: StoredWritePhase) => void) | null,
 ): void {
   storedWriteListener = listener
 }
@@ -273,22 +281,32 @@ export function createStoredSetter<T>(
         : update
     latest.current = next
     sessionStore.set(key, next)
-    // Commit before navigating: a preview screen may unmount in the same event.
+    // Journal before edit (Dot P2): intent and cache state are one
+    // operation. If the intent cannot be written, abort the cache
+    // write — an unjournaled cache edit could be overwritten by boot
+    // hydration without a trace. Session state still advances and
+    // the listener has already surfaced the failure.
+    let journaled = true
     try {
-      const store = storage()
-      store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
-      // The value exists again: clear any import tombstone (P2-02).
-      // Only after a successful persist — if the write failed, the
-      // marker must stay so a reload cannot resurrect the legacy copy.
-      const tombstone = tombstoneKeyFor(key)
-      if (tombstone) store.removeItem?.(`${STORAGE_PREFIX}${tombstone}`)
+      storedWriteListener?.(key, 'intent')
     } catch {
-      /* Storage is optional in private browsing. */
+      journaled = false
     }
-    try {
-      storedWriteListener?.(key)
-    } catch {
-      /* Sync failures are reported by the store, not the editor. */
+    if (journaled) {
+      // Commit before navigating: a preview screen may unmount in the same event.
+      try {
+        const store = storage()
+        store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
+        // The value exists again: clear any import tombstone (P2-02).
+        // Only after a successful persist — if the write failed, the
+        // marker must stay so a reload cannot resurrect the legacy copy.
+        const tombstone = tombstoneKeyFor(key)
+        if (tombstone) store.removeItem?.(`${STORAGE_PREFIX}${tombstone}`)
+      } catch {
+        // Persist result is reported back: intent stays journaled,
+        // the listener warns that this edit is session-only.
+        try { storedWriteListener?.(key, 'persist-failed') } catch { /* notice only */ }
+      }
     }
     setState(next)
   }

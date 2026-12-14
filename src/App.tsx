@@ -171,7 +171,7 @@ export default function App() {
   useEffect(() => {
     let cancelled = false
     const timers = new Map<string, ReturnType<typeof setTimeout>>()
-    const syncSoon = (key: string) => {
+    const syncSoon = (key: string, phase: 'intent' | 'persist-failed') => {
       const parsed = parseProjectKey(key)
       const name =
         parsed?.project ??
@@ -181,14 +181,22 @@ export default function App() {
           } catch { return '' }
         })()
       if (!name) return
-      // Durable pending intent first, synchronously: a reload inside
-      // the debounce window must commit this edit cache -> IDB at
-      // boot, never let hydration overwrite it (Dot P2).
+      if (phase === 'persist-failed') {
+        if (!cancelled)
+          setStoreNotice('An edit could not be written to browser storage (it may be full); it is kept in this session only. Export a private backup to be safe.')
+        return
+      }
+      // Durable pending intent first, synchronously (the setter
+      // journals before writing the cache): a reload inside the
+      // debounce window must commit this edit cache -> IDB at boot,
+      // never let hydration overwrite it. If the intent write fails,
+      // rethrow so the setter aborts the cache write (Dot P2).
       try {
         markPendingSync(localStorage, name)
-      } catch {
+      } catch (error) {
         if (!cancelled)
-          setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
+          setStoreNotice('Could not journal a pending edit (storage may be full); the change is kept in this session only and was not written to the local cache. Export a private backup to be safe.')
+        throw error
       }
       clearTimeout(timers.get(name))
       timers.set(name, setTimeout(() => {
@@ -217,6 +225,8 @@ export default function App() {
           notices.push(`Migration quarantined ${report.quarantined.length} corrupt entr${report.quarantined.length === 1 ? 'y' : 'ies'} (${report.quarantined.map((q) => `${q.project}/${q.key}`).join(', ')}); originals retained locally.`)
         if (reconciled.recovered.length)
           notices.push(`Recovered pending edit(s) for ${reconciled.recovered.join(', ')} into the project store.`)
+        if (reconciled.conflicts.length)
+          notices.push(`Pending edit(s) conflicted with a newer project store version; kept both — pending copy saved as ${reconciled.conflicts.join(', ')}.`)
         if (reconciled.failed.length)
           notices.push(`Project store could not write the local cache for ${reconciled.failed.map((f) => f.name).join(', ')} (storage may be full); data is safe in IndexedDB and will retry next open.`)
         if (envReview)

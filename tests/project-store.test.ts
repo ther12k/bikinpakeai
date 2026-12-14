@@ -513,3 +513,157 @@ test('sync marker write failure keeps pending intent; boot recovers instead of h
   expect((await store.load(summary.projectId))!.state['branch']).toBe('markerless')
   expect(readPendingSync(storage, 'demo')).toBeNull()
 })
+
+test('old pending intent + partial import: boot keeps both versions, IDB import not overwritten', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  // pending edit diverged from the synced revision
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo')
+  // partial import: IDB commits imported record, cache rolls back to pending edit
+  const changed = { ...snap, state: { ...snap.state, branch: 'imported', branches: ['imported'] } }
+  storage.failMarker = true
+  storage.onMarkerFail = () => { failWrites = true }
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/partially committed/)
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  // boot: stale intent must NOT overwrite the imported record
+  storage.failMarker = false
+  failWrites = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.conflicts).toEqual(['demo (pending edit)'])
+  expect(report.recovered).toEqual([])
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('imported')
+  const clone = (await store.list()).find((p) => p.name === 'demo (pending edit)')!
+  expect((await store.load(clone.projectId))!.state['branch']).toBe('pending-edit')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  // retry boot: no duplicate clone
+  const again = await reconcileStoreToCache(storage, store)
+  expect(again.conflicts).toEqual([])
+  expect(await store.list()).toHaveLength(2)
+})
+
+test('intent appearing during in-flight save is kept and rebased, then recovered (incl. revision=null start)', async () => {
+  for (const withPriorIntent of [true, false]) {
+    const storage = new MemoryStorage()
+    seedV1(storage, 'demo')
+    const backend = new MemoryBackend()
+    let hook: (() => void) | null = null
+    const hooked = {
+      get: (s: never, k: string) => backend.get(s, k),
+      all: (s: never) => backend.all(s),
+      putMany: async (e: never[]) => { const r = await backend.putMany(e); hook?.(); hook = null; return r },
+      deleteMany: (e: never[]) => backend.deleteMany(e),
+    }
+    const store = new ProjectStoreImpl(hooked as never)
+    await migrateV1Projects(storage, store)
+    await syncProjectToStore(storage, 'demo', 'blank', store)
+    if (withPriorIntent) {
+      storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"edit-1"')
+      storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["edit-1"]')
+      markPendingSync(storage, 'demo')
+    }
+    hook = () => {
+      // newer edit lands while the save is in flight
+      storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"edit-2"')
+      storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["edit-2"]')
+      markPendingSync(storage, 'demo')
+    }
+    await syncProjectToStore(storage, 'demo', 'blank', store)
+    const pending = readPendingSync(storage, 'demo')
+    expect(pending).not.toBeNull() // never deleted by the finishing sync
+    const report = await reconcileStoreToCache(storage, store)
+    expect(report.conflicts).toEqual([])
+    expect(report.recovered).toEqual(['demo'])
+    const [summary] = await store.list()
+    expect((await store.load(summary.projectId))!.state['branch']).toBe('edit-2')
+    expect(readPendingSync(storage, 'demo')).toBeNull()
+  }
+})
+
+test('pending-key-only fault: journal failure aborts cache write; order is intent before edit', async () => {
+  const { createStoredSetter, setStoredWriteListener } = await import('../src/model')
+  const key = projectKey('branch', 'demo')
+  // success order
+  const order: string[] = []
+  const okStorage = new MemoryStorage()
+  seedV1(okStorage, 'demo')
+  const recording = {
+    getItem: (k: string) => okStorage.getItem(k),
+    setItem: (k: string, v: string) => { order.push(k); okStorage.setItem(k, v) },
+    removeItem: (k: string) => okStorage.removeItem(k),
+    key: (i: number) => okStorage.key(i),
+    get length() { return okStorage.length },
+  }
+  setStoredWriteListener((k, phase) => {
+    if (phase === 'intent') markPendingSync(recording, 'demo')
+  })
+  try {
+    const latest = { current: 'main' }
+    const setValue = createStoredSetter<string>(key, latest, () => {}, () => recording)
+    setValue('journaled')
+    expect(order[0]).toContain('store-pending:')
+    expect(order[1]).toContain(':branch')
+    expect(JSON.parse(okStorage.getItem(`studio-v1:${key}`)!)).toBe('journaled')
+
+    // pending-key-only fault: cache must stay at prior value
+    class PendingFailStorage extends MemoryStorage {
+      override setItem(k: string, v: string) {
+        if (k.includes('store-pending:')) throw new Error('QuotaExceededError (pending only)')
+        super.setItem(k, v)
+      }
+    }
+    const fault = new PendingFailStorage()
+    seedV1(fault, 'demo')
+    let notice = false
+    setStoredWriteListener((k, phase) => {
+      if (phase !== 'intent') return
+      try { markPendingSync(fault, 'demo') } catch (e) { notice = true; throw e }
+    })
+    const latest2 = { current: 'main' }
+    const setValue2 = createStoredSetter<string>(key, latest2, () => {}, () => fault)
+    setValue2('unjournaled')
+    expect(notice).toBe(true)
+    expect(latest2.current).toBe('unjournaled') // session advances
+    expect(JSON.parse(fault.getItem(`studio-v1:${key}`)!)).toBe('main') // cache untouched
+
+    // persist failure after intent: listener is told, intent kept
+    class BranchFailStorage extends MemoryStorage {
+      failBranch = false
+      override setItem(k: string, v: string) {
+        if (this.failBranch && k.endsWith(':branch')) throw new Error('QuotaExceededError (branch only)')
+        super.setItem(k, v)
+      }
+    }
+    const branchFault = new BranchFailStorage()
+    seedV1(branchFault, 'demo')
+    branchFault.failBranch = true
+    const phases: string[] = []
+    setStoredWriteListener((k, phase) => {
+      phases.push(phase)
+      if (phase === 'intent') markPendingSync(branchFault, 'demo')
+    })
+    const latest3 = { current: 'main' }
+    createStoredSetter<string>(key, latest3, () => {}, () => branchFault)('session-only')
+    expect(phases).toEqual(['intent', 'persist-failed'])
+    expect(readPendingSync(branchFault, 'demo')).not.toBeNull()
+  } finally {
+    setStoredWriteListener(null)
+  }
+})

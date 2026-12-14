@@ -819,6 +819,9 @@ type PendingSync = {
   revision: string
   baseProjectId: string | null
   baseUpdatedAt: string | null
+  baseDigest: string | null
+  /** Revisions this intent supersedes (edit chain during a sync). */
+  superseded: string[]
   since: string
 }
 
@@ -878,26 +881,75 @@ let pendingCounter = 0
  * debounce, so the intent survives a reload/crash inside the window.
  */
 export function markPendingSync(storage: StorageLike, name: string): PendingSync {
+  const existing = readPendingSync(storage, name)
   const marker = readSyncMarker(storage, name)
   const pending: PendingSync = {
     revision: `${Date.now()}-${++pendingCounter}-${Math.random().toString(36).slice(2, 8)}`,
-    baseProjectId: marker?.projectId ?? null,
-    baseUpdatedAt: marker?.updatedAt ?? null,
-    since: new Date().toISOString(),
+    // An edit chain keeps the ORIGINAL base: that is the IDB revision
+    // the whole chain diverged from, which conflict detection needs.
+    baseProjectId: existing?.baseProjectId ?? marker?.projectId ?? null,
+    baseUpdatedAt: existing?.baseUpdatedAt ?? marker?.updatedAt ?? null,
+    baseDigest: existing?.baseDigest ?? marker?.digest ?? null,
+    superseded: existing
+      ? [...(existing.superseded ?? []), existing.revision].slice(-20)
+      : [],
+    since: existing?.since ?? new Date().toISOString(),
   }
   storage.setItem(pendingSyncKey(name), JSON.stringify(pending))
   return pending
 }
 
-/** Clear the intent only if no newer edit landed while syncing. */
-function clearPendingSync(
+/**
+ * Clear/rebase the intent after a successful sync. revision=null
+ * (no intent when the sync started) must NEVER delete an intent that
+ * appeared during the save. A newer intent from the same edit chain
+ * is rebased onto the just-synced record so boot recovery commits it
+ * as a sequential edit, not a conflict.
+ */
+function settlePendingSync(
   storage: StorageLike,
-  name: string,
-  revision: string | null,
+  record: ProjectRecord,
+  capturedRevision: string | null,
 ): void {
-  if (revision !== null && readPendingSync(storage, name)?.revision !== revision)
+  const current = readPendingSync(storage, record.name)
+  if (!current) return
+  if (capturedRevision !== null && current.revision === capturedRevision) {
+    storage.removeItem(pendingSyncKey(record.name))
     return
-  storage.removeItem(pendingSyncKey(name))
+  }
+  if (
+    capturedRevision === null ||
+    (current.superseded ?? []).includes(capturedRevision)
+  ) {
+    storage.setItem(
+      pendingSyncKey(record.name),
+      JSON.stringify({
+        ...current,
+        baseProjectId: record.projectId,
+        baseUpdatedAt: record.updatedAt,
+        baseDigest: recordDigest(record),
+      }),
+    )
+  }
+  // Unrelated intent: leave it; boot conflict detection decides.
+}
+
+/** Deterministic clone identity for a conflicted pending edit, so a
+ * retry after a partial recovery reuses the same copy. */
+function conflictCloneId(name: string, revision: string): string {
+  let hex = ''
+  let seed = `${name}:${revision}`
+  while (hex.length < 32) {
+    let hash = 0x811c9dc5
+    for (let i = 0; i < seed.length; i++) {
+      hash ^= seed.charCodeAt(i)
+      hash = Math.imul(hash, 0x01000193)
+    }
+    hex += (hash >>> 0).toString(16).padStart(8, '0')
+    seed = `${seed}:${hex}`
+  }
+  const h = hex.slice(0, 32)
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-8${h.slice(17, 20)}-${h.slice(20, 32)}`
 }
 
 /** Cache materialization failed AND its rollback could not restore. */
@@ -1145,6 +1197,8 @@ export type ReconcileReport = {
   hydrated: string[]
   /** Pending cache edits committed cache -> IDB at boot. */
   recovered: string[]
+  /** Conflicted pending edits kept as copies (clone names). */
+  conflicts: string[]
   failed: { name: string; reason: string }[]
   envReview: boolean
 }
@@ -1165,6 +1219,7 @@ export async function reconcileStoreToCache(
   const report: ReconcileReport = {
     hydrated: [],
     recovered: [],
+    conflicts: [],
     failed: [],
     envReview: false,
   }
@@ -1173,7 +1228,8 @@ export async function reconcileStoreToCache(
     const record = await store.load(summary.projectId)
     if (!record) continue
     if (record.envReviewRequired) report.envReview = true
-    if (readPendingSync(storage, record.name)) {
+    const pending = readPendingSync(storage, record.name)
+    if (pending) {
       try {
         const templates = (() => {
           try {
@@ -1182,14 +1238,66 @@ export async function reconcileStoreToCache(
             )
           } catch { return {} }
         })()
-        await syncProjectToStore(
-          storage,
-          record.name,
+        const template =
           templates[record.name] === 'blank' || templates[record.name] === 'clinic'
             ? templates[record.name]
-            : record.template,
-          store,
+            : record.template
+        const cacheRecord = recordFromV1(
+          collectProjectSnapshot(storage, record.name, template),
+          record.projectId,
         )
+        const sameContent =
+          cacheRecord.template === record.template &&
+          JSON.stringify(cacheRecord.state) === JSON.stringify(record.state) &&
+          JSON.stringify(cacheRecord.globals) === JSON.stringify(record.globals)
+        if (sameContent) {
+          // Sync landed but bookkeeping did not; just settle it.
+          writeSyncMarker(storage, record)
+          settlePendingSync(storage, record, pending.revision)
+          report.recovered.push(record.name)
+          continue
+        }
+        // Conflict: the intent diverged from a DIFFERENT IDB revision
+        // than the one now stored (e.g. a partial import committed a
+        // newer record and cache rollback restored the old intent).
+        // Committing the cache would silently overwrite that record —
+        // keep both versions instead.
+        const baseMismatch =
+          (pending.baseProjectId !== null &&
+            pending.baseProjectId !== record.projectId) ||
+          (pending.baseUpdatedAt !== null &&
+            pending.baseUpdatedAt !== record.updatedAt) ||
+          (pending.baseDigest !== null &&
+            pending.baseDigest !== recordDigest(record)) ||
+          (pending.baseProjectId === null &&
+            pending.baseUpdatedAt === null &&
+            record.updatedAt > pending.since)
+        if (baseMismatch) {
+          const cloneId = conflictCloneId(record.name, pending.revision)
+          const existingClone = await store.load(cloneId)
+          const taken = [
+            ...(await store.list()).map((x) => x.name),
+            record.name,
+          ]
+          const clone = recordFromV1(
+            collectProjectSnapshot(storage, record.name, template),
+            cloneId,
+          )
+          clone.name =
+            existingClone?.name ??
+            uniqueName(`${record.name} (pending edit)`, taken)
+          if (existingClone) clone.createdAt = existingClone.createdAt
+          remapEvidenceIdentity(clone)
+          clone.envReviewRequired = hasEnvValues(clone) || undefined
+          await store.save(clone)
+          // IDB authoritative version materializes into the cache
+          // (clears the intent); failure rolls cache back and the
+          // deterministic clone is reused on retry.
+          materializeRecord(storage, record)
+          report.conflicts.push(clone.name)
+          continue
+        }
+        await syncProjectToStore(storage, record.name, template, store)
         report.recovered.push(record.name)
       } catch (error) {
         report.failed.push({
@@ -1268,6 +1376,6 @@ export async function syncProjectToStore(
   // written the pending intent stays, so boot commits cache -> IDB
   // again instead of hydrating over the edit.
   writeSyncMarker(storage, record)
-  clearPendingSync(storage, name, pendingRevision)
+  settlePendingSync(storage, record, pendingRevision)
   return record
 }
