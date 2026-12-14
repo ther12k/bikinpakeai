@@ -53,6 +53,16 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import {
+  capturePublishRequest,
+  createPublishOwner,
+  createReleaseRecord,
+  setupPublishOwner,
+  decideRecordRelease,
+  nextReleaseVersion,
+  type PublishRequest,
+} from './release-metadata'
+import { resultId } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
@@ -516,6 +526,24 @@ function Workspace({
   )
   const [checks, setChecks] = useStored(projectKey('preflight', project), Array<boolean>(5).fill(isSample))
   const [publishing, setPublishing] = useState(false)
+  // Identity captured at the Publish click; completion records exactly
+  // this or aborts on drift (Dot PR14 P2).
+  const publishRequest = useRef<PublishRequest | null>(null)
+  const publishOwner = useRef(createPublishOwner(project))
+  // Project switch remounts Workspace (key=project): invalidate the
+  // owner + request on unmount so an in-flight publish continuation
+  // (timer fired, refresh awaited) cannot persist for the old project.
+  // StrictMode-safe: setup installs a fresh owner each time, cleanup
+  // invalidates only that setup's owner.
+  useEffect(() => {
+    const cleanup = setupPublishOwner(publishOwner, project)
+    return () => {
+      cleanup()
+      if (publishRequest.current?.owner?.cancelled)
+        publishRequest.current = null
+    }
+  }, [project])
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -596,6 +624,7 @@ function Workspace({
       label: bridge.label.label,
     },
   })
+  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -788,23 +817,67 @@ function Workspace({
   }, [testing, fixed, setResults, setStaleStages])
   useEffect(() => {
     if (!publishing) return
+    const request = publishRequest.current
     const t = setTimeout(() => {
-      setReleases((old) => [
-        {
-          version: `v0.4.${old.length - (isSample ? initialReleases.length : 0) + 1}`,
-          env: environment,
-          date: 'Just now',
-        },
-        ...old,
-      ])
-      setPublished(true)
-      setPublishing(false)
-      setStaleStages((old) => old.filter((step) => step !== 5))
-      setApproved((a) => [...new Set([...a, 5])])
-      notify('Your local release is ready to preview')
+      void (async () => {
+        // Strict records need a fresh bridge observation, not a cached
+        // label; manual records need no bridge.
+        const freshRepo = request?.repoMatchRequired
+          ? await liveRef.current.bridge?.refresh() ?? null
+          : liveRef.current.bridge?.repo ?? null
+        // Re-read identity + full gate AFTER the await, immediately
+        // before persisting; edits during refresh must abort.
+        const live = liveRef.current
+        const tokenCurrent = publishRequest.current === request
+        const decision = request && tokenCurrent
+          ? decideRecordRelease({
+              request,
+              current: {
+                project: live.project,
+                env: live.environment,
+                branch: live.branch,
+                ctxId: live.currentCtxId,
+                resultId:
+                  live.importedResult && !live.resultExpired
+                    ? resultId(live.importedResult)
+                    : null,
+                deployReady: live.deployReady,
+                repoMatchRequired: live.repoMatchRequired,
+              },
+              freshRepo,
+            })
+          : { ok: false as const, reason: 'publish request was superseded' }
+        publishRequest.current = null
+        setPublishing(false)
+        if (!decision.ok || !request || publishOwner.current.cancelled) {
+          notify(`Release not recorded: ${decision.ok ? 'publish cancelled by project switch' : decision.reason}.`)
+          return
+        }
+        setReleases((old) => [
+          createReleaseRecord({
+            version: nextReleaseVersion(old),
+            env: request.env,
+            project: request.project,
+            branch: request.branch,
+            result: request.result,
+            evidenceLabel: decision.evidenceLabel,
+            repoMatchRequired: request.repoMatchRequired,
+            previewProbe: request.previewProbe,
+            repoHead: freshRepo?.head ?? null,
+          }),
+          ...old,
+        ])
+        setPublished(true)
+        setStaleStages((old) => old.filter((step) => step !== 5))
+        setApproved((a) => [...new Set([...a, 5])])
+        notify('Release recorded locally with its evidence metadata')
+      })()
     }, 1600)
     return () => clearTimeout(t)
-  }, [publishing, environment, isSample, setReleases, setPublished, setStaleStages, setApproved, notify])
+    // Timer binds to the click-captured request only; renders with new
+    // bridge/environment objects must not restart or retarget it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [publishing])
   const navigateStage = (n: number) => {
     if (n >= 2 && (!hasBoard || boardStale || pendingTaskReviews > 0 || !approved.includes(1))) {
       setStage(1)
@@ -1582,6 +1655,18 @@ function Workspace({
               <button
                 className="primary-btn"
                 onClick={() => {
+                  publishRequest.current = capturePublishRequest({
+                    owner: publishOwner.current,
+                    project,
+                    env: environment,
+                    branch,
+                    ctxId: currentCtxId,
+                    result: resultExpired ? null : importedResult,
+                    evidenceLabel: bridge.label.label,
+                    repoMatchRequired: bridge.repoMatchRequired,
+                    previewProbe: bridge.previewProbe,
+                    deployReady: deploy.ready,
+                  })
                   setDialog(null)
                   setPublishing(true)
                 }}

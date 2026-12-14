@@ -65,6 +65,14 @@ import {
 import { ScreenPreview } from './ClinicPreview'
 import { BridgePanel, type BridgeConnection } from './BridgePanel'
 import { previewEvidence, validatePreviewUrl } from '../preview-probe'
+import {
+  exportReleaseMetadata,
+  isRecordedRelease,
+  releaseLabel,
+  type Release,
+} from '../release-metadata'
+
+export type { Release }
 
 type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
 export const taskNames = [
@@ -1180,7 +1188,6 @@ function MonitorIcon() {
   return <SquareTerminal size={16} />
 }
 
-export type Release = { version: string; env: string; date: string }
 export const initialReleases: Release[] = [
   { version: 'v0.4.0', env: 'Production', date: 'Today' },
   { version: 'v0.3.0', env: 'Staging', date: '2 hours ago' },
@@ -1240,7 +1247,7 @@ export function DeployWorkspace({
           'Release preparation complete',
           'Application screens validated',
           'Configuration saved',
-          'Local preview published successfully',
+          'Release recorded locally — no hosted deployment',
         ]
       : [
           'Workspace connected',
@@ -1425,12 +1432,32 @@ export function DeployWorkspace({
           <div className="panel-heading">
             <Layers2 size={15} />
             <h2>Release history</h2>
-            {isClinic && (
-              <span className="small-tag amber" title="Sample releases shipped with the Klinik Gigi template">
-                Sample data
-              </span>
-            )}
+            <button
+              type="button"
+              className="secondary-btn push-right"
+              disabled={!releases.length}
+              onClick={() => {
+                const blob = new Blob(
+                  [JSON.stringify(exportReleaseMetadata(project, releases), null, 2)],
+                  { type: 'application/json' },
+                )
+                const url = URL.createObjectURL(blob)
+                const link = document.createElement('a')
+                link.href = url
+                link.download = 'bikinpakeai-releases.v1.json'
+                link.click()
+                setTimeout(() => URL.revokeObjectURL(url), 1000)
+                notify('Exported release metadata JSON')
+              }}
+            >
+              Export metadata
+            </button>
           </div>
+          <p className="handoff-note">
+            Recorded releases bind commit, ctx, evidence label, and preview
+            status at record time. No deployment provider is connected —
+            this is local metadata, not a hosted deployment.
+          </p>
           {!releases.length && <p className="dp-empty">No releases yet.</p>}
           <div className="release-list">
             {releases.map((r, i) => (
@@ -1441,6 +1468,16 @@ export function DeployWorkspace({
                   className={`small-tag ${r.env === 'Production' ? 'green' : 'purple'}`}
                 >
                   {r.env}
+                </span>
+                <span
+                  className={`small-tag ${releaseLabel(r) === 'Repo matched' ? 'green' : releaseLabel(r) === 'Agent reported' ? 'purple' : 'amber'}`}
+                  title={
+                    isRecordedRelease(r)
+                      ? 'Historical evidence claim from record time — not re-observed'
+                      : 'Sample or legacy release — no evidence metadata'
+                  }
+                >
+                  {releaseLabel(r)}
                 </span>
                 <small>{r.date}</small>
               </button>
@@ -1504,7 +1541,7 @@ export function DeployWorkspace({
             <div className="review-details">
               <div>
                 <span>Branch</span>
-                <strong>{branch}</strong>
+                <strong>{isRecordedRelease(release) ? release.metadata.branch : branch}</strong>
               </div>
               <div>
                 <span>Environment</span>
@@ -1514,7 +1551,50 @@ export function DeployWorkspace({
                 <span>Version</span>
                 <strong>{release.version}</strong>
               </div>
+              <div>
+                <span>Evidence</span>
+                <strong>{releaseLabel(release)}</strong>
+              </div>
+              {isRecordedRelease(release) && (
+                <>
+                  <div>
+                    <span>Commit</span>
+                    <strong>{release.metadata.commit?.sha.slice(0, 12) ?? '—'}</strong>
+                  </div>
+                  <div>
+                    <span>Context</span>
+                    <strong>{release.metadata.ctxId ?? 'manual'}</strong>
+                  </div>
+                  <div>
+                    <span>Agent</span>
+                    <strong>{release.metadata.agent ?? '—'}</strong>
+                  </div>
+                  <div>
+                    <span>Preview</span>
+                    <strong>
+                      {release.metadata.preview.label}
+                      {release.metadata.preview.status
+                        ? ` · HTTP ${release.metadata.preview.status}`
+                        : ''}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Recorded</span>
+                    <strong>{release.metadata.recordedAt}</strong>
+                  </div>
+                </>
+              )}
             </div>
+            {isRecordedRelease(release) ? (
+              <p className="handoff-note">
+                Historical claim recorded at {release.metadata.recordedAt} —
+                not re-observed by this workspace.
+              </p>
+            ) : (
+              <p className="handoff-note">
+                Sample or legacy release — no evidence metadata was recorded.
+              </p>
+            )}
           </div>
         </Modal>
       )}

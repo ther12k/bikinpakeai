@@ -5,6 +5,7 @@
 
 import type { ProjectTemplate } from './model'
 import { isIsoDateTime, validateResult } from './handoff-contract'
+import { validateReleaseMetadata } from './release-metadata'
 import {
   STORAGE_PREFIX,
   isGlobalStorageKey,
@@ -644,9 +645,17 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'appointments':
       checkRows(key, value, ['name', 'email', 'service', 'date', 'time'])
       break
-    case 'releases':
+    case 'releases': {
       checkRows(key, value, ['version', 'env', 'date'])
+      // Recorded releases carry evidence metadata; if present it must
+      // pass full cross-field validation — partial or contradictory
+      // metadata must not mint an evidence-backed record on import.
+      // Imported labels remain unverified historical claims.
+      for (const row of value as Record<string, unknown>[])
+        if (row.metadata !== undefined && !validateReleaseMetadata(row.metadata))
+          fail(`${key} release metadata must be complete, consistent evidence metadata.`)
       break
+    }
     case 'diagram-actors':
     case 'diagram-app':
     case 'diagram-infra':

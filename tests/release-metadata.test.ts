@@ -1,0 +1,293 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  capturePublishRequest,
+  createPublishOwner,
+  invalidatePublishOwner,
+  setupPublishOwner,
+  createReleaseRecord,
+  decideRecordRelease,
+  exportReleaseMetadata,
+  isRecordedRelease,
+  nextReleaseVersion,
+  releaseLabel,
+  validateReleaseMetadata,
+  type Release,
+} from '../src/release-metadata'
+import { resultId, type RepoState } from '../src/bridge-evidence'
+import { isValidStoredEntry } from '../src/project-snapshot'
+import type { PreviewProbe } from '../src/preview-probe'
+import type { ImportedResult } from '../src/result-import'
+
+const HEAD = 'a'.repeat(40)
+const result = {
+  ctxId: 'ctx-12345678',
+  agent: { name: 'Pi' },
+  status: 'completed',
+  commit: { sha: HEAD, branch: 'main' },
+  changedFiles: [],
+  importedAt: '2026-12-15T00:00:00.000Z',
+} as unknown as ImportedResult
+const probe: PreviewProbe = {
+  url: 'http://127.0.0.1:5173/',
+  finalUrl: 'http://127.0.0.1:5173/',
+  reachable: true,
+  status: 200,
+  title: 'App',
+  contentType: 'text/html',
+  redirects: 0,
+  latencyMs: 5,
+  checkedAt: '2026-12-15T00:00:00.000Z',
+  repoHead: HEAD,
+  branch: 'main',
+  dirty: false,
+}
+const recorded = () =>
+  createReleaseRecord({
+    version: 'v0.4.1',
+    env: 'Production',
+    project: 'Demo',
+    branch: 'main',
+    result,
+    evidenceLabel: 'Repo matched',
+    repoMatchRequired: true,
+    previewProbe: probe,
+    repoHead: HEAD,
+    now: new Date('2026-12-15T01:00:00.000Z'),
+  })
+
+describe('release metadata record', () => {
+  test('binds commit, ctx, label, preview, timestamp', () => {
+    const r = recorded()
+    expect(isRecordedRelease(r)).toBe(true)
+    expect(releaseLabel(r)).toBe('Repo matched')
+    expect(r.metadata).toMatchObject({
+      source: 'evidence',
+      project: 'Demo',
+      ctxId: 'ctx-12345678',
+      commit: { sha: HEAD, branch: 'main' },
+      agent: 'Pi',
+      resultStatus: 'completed',
+      evidenceLabel: 'Repo matched',
+      repoMatchRequired: true,
+      recordedAt: '2026-12-15T01:00:00.000Z',
+      preview: {
+        label: 'Preview reachable',
+        status: 200,
+        repoHead: HEAD,
+      },
+    })
+  })
+  test('manual record: no result, not probed, label stays honest', () => {
+    const r = createReleaseRecord({
+      version: 'v0.4.1',
+      env: 'Staging',
+      project: 'Demo',
+      branch: 'main',
+      result: null,
+      evidenceLabel: 'Simulated',
+      repoMatchRequired: false,
+      previewProbe: null,
+      repoHead: null,
+    })
+    expect(r.metadata).toMatchObject({
+      ctxId: null,
+      commit: null,
+      evidenceLabel: 'Simulated',
+      preview: { label: 'Not probed', status: null },
+    })
+  })
+  test('offline probe recorded as Preview offline, never reachable', () => {
+    const r = createReleaseRecord({
+      version: 'v0.4.1',
+      env: 'Production',
+      project: 'Demo',
+      branch: 'main',
+      result,
+      evidenceLabel: 'Agent reported',
+      repoMatchRequired: false,
+      previewProbe: { ...probe, reachable: false, status: 500 },
+      repoHead: HEAD,
+    })
+    expect(r.metadata?.preview.label).toBe('Preview offline')
+  })
+  test('legacy/sample rows stay Simulated and export separately', () => {
+    const legacy: Release = { version: 'v0.4.0', env: 'Production', date: 'Today' }
+    expect(isRecordedRelease(legacy)).toBe(false)
+    expect(releaseLabel(legacy)).toBe('Simulated')
+    const out = exportReleaseMetadata('Demo', [recorded(), legacy])
+    expect(out.schema).toBe('bikinpakeai-release-metadata.v1')
+    expect(out.releases).toHaveLength(1)
+    expect(out.releases[0].commit?.sha).toBe(HEAD)
+    expect(out.simulated).toEqual([{ ...legacy, label: 'Simulated' }])
+  })
+})
+
+describe('release record flow decision', () => {
+  const repo = (over: Partial<RepoState> = {}): RepoState => ({
+    repoName: 'demo', repoId: 'repo-1', branch: 'main', head: HEAD,
+    dirty: false, changedFiles: [], observedAt: '2026-12-15T00:00:00.000Z', ...over,
+  })
+  const request = (over = {}) =>
+    capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true, ...over,
+    })
+  const current = {
+    project: 'Demo', env: 'Production', branch: 'main',
+    ctxId: 'ctx-12345678', resultId: resultId(result),
+    deployReady: true, repoMatchRequired: true,
+  }
+  test('strict records only on fresh matching observation', () => {
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo() }))
+      .toEqual({ ok: true, evidenceLabel: 'Repo matched' })
+    // Cached label is not enough: no fresh observation, dirty, HEAD moved.
+    expect(decideRecordRelease({ request: request(), current, freshRepo: null }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ dirty: true, changedFiles: [{ path: 'x', status: 'modified' }] }) }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request(), current, freshRepo: repo({ head: 'b'.repeat(40) }) }).ok).toBe(false)
+  })
+  test('identity drift since click aborts', () => {
+    for (const drift of [
+      { env: 'Staging' }, { branch: 'feat/x' }, { ctxId: 'ctx-87654321' },
+      { resultId: 'run-other' }, { project: 'Other' },
+    ])
+      expect(decideRecordRelease({ request: request(), current: { ...current, ...drift }, freshRepo: repo() }).ok).toBe(false)
+    expect(decideRecordRelease({ request: request({ deployReady: false }), current, freshRepo: repo() }).ok).toBe(false)
+  })
+  test('manual request records without bridge', () => {
+    const manual = capturePublishRequest({
+      project: 'Demo', env: 'Staging', branch: 'main', ctxId: 'ctx-12345678',
+      result: null, evidenceLabel: 'Simulated', repoMatchRequired: false,
+      previewProbe: null, deployReady: true,
+    })
+    expect(decideRecordRelease({
+      request: manual,
+      current: { ...current, env: 'Staging', resultId: null, repoMatchRequired: false },
+      freshRepo: null,
+    })).toEqual({ ok: true, evidenceLabel: 'Simulated' })
+  })
+  test('post-await gate drift aborts: preflight lost, manual-to-strict', () => {
+    expect(decideRecordRelease({ request: request(), current: { ...current, deployReady: false }, freshRepo: repo() }).ok).toBe(false)
+    const manual = capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Agent reported', repoMatchRequired: false,
+      previewProbe: null, deployReady: true,
+    })
+    // Bridge connected during refresh: strict now required, abort.
+    expect(decideRecordRelease({ request: manual, current, freshRepo: repo() }).ok).toBe(false)
+  })
+  test('expired run dropped at click records Simulated and round-trips', () => {
+    const req = capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-87654321',
+      result: null, evidenceLabel: 'Agent reported', repoMatchRequired: false,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(req.evidenceLabel).toBe('Simulated')
+    const r = createReleaseRecord({
+      version: 'v0.4.1', env: req.env, project: req.project, branch: req.branch,
+      result: req.result, evidenceLabel: req.evidenceLabel,
+      repoMatchRequired: req.repoMatchRequired, previewProbe: req.previewProbe,
+      repoHead: HEAD,
+    })
+    expect(r.metadata?.evidenceLabel).toBe('Simulated')
+    expect(validateReleaseMetadata(r.metadata)).toBe(true)
+    expect(isValidStoredEntry('releases', [r])).toBe(true)
+  })
+  test('project switch during delayed refresh cancels old owner record', () => {
+    const ownerA = createPublishOwner('Demo')
+    const reqA = capturePublishRequest({
+      owner: ownerA,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    // Switch to project B remounts Workspace: A unmount invalidates.
+    invalidatePublishOwner(ownerA)
+    const ownerB = createPublishOwner('Other')
+    expect(ownerB.cancelled).toBe(false)
+    // Delayed A continuation must not persist release/approval for A.
+    expect(decideRecordRelease({ request: reqA, current, freshRepo: repo() }).ok).toBe(false)
+    // B's own request is unaffected.
+    const reqB = capturePublishRequest({
+      owner: ownerB,
+      project: 'Other', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(decideRecordRelease({
+      request: reqB,
+      current: { ...current, project: 'Other' },
+      freshRepo: repo(),
+    }).ok).toBe(true)
+  })
+  test('StrictMode setup/cleanup/setup: fresh owner, old request stays cancelled', () => {
+    const holder = { current: createPublishOwner('Demo') }
+    const cleanup1 = setupPublishOwner(holder, 'Demo')
+    const owner1 = holder.current
+    const req1 = capturePublishRequest({
+      owner: owner1,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    cleanup1() // StrictMode simulated unmount
+    const cleanup2 = setupPublishOwner(holder, 'Demo') // replay setup
+    expect(holder.current).not.toBe(owner1)
+    expect(holder.current.cancelled).toBe(false)
+    // Request captured under first setup remains cancelled.
+    expect(decideRecordRelease({ request: req1, current, freshRepo: repo() }).ok).toBe(false)
+    // Publish after replay uses fresh owner and records.
+    const req2 = capturePublishRequest({
+      owner: holder.current,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(true)
+    cleanup2() // real unmount
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(false)
+  })
+  test('version allocation never collides with imported history', () => {
+    expect(nextReleaseVersion([])).toBe('v0.4.1')
+    expect(nextReleaseVersion([
+      { version: 'v0.4.9', env: 'Production', date: 'x' },
+      { version: 'v0.4.2', env: 'Staging', date: 'x' },
+    ])).toBe('v0.4.10')
+  })
+})
+
+describe('release metadata snapshot validation', () => {
+  test('complete metadata valid, partial metadata rejected, legacy valid', () => {
+    expect(isValidStoredEntry('releases', [recorded()])).toBe(true)
+    expect(
+      isValidStoredEntry('releases', [
+        { version: 'v1', env: 'Production', date: 'Today' },
+      ]),
+    ).toBe(true)
+    const partial = recorded()
+    // @ts-expect-error deliberately corrupt metadata
+    partial.metadata = { source: 'evidence', evidenceLabel: 'Repo matched' }
+    expect(isValidStoredEntry('releases', [partial])).toBe(false)
+    const badLabel = recorded()
+    // @ts-expect-error deliberately corrupt label
+    badLabel.metadata.evidenceLabel = 'Locally verified'
+    expect(isValidStoredEntry('releases', [badLabel])).toBe(false)
+    // Cross-field: Repo matched without commit/ctx is rejected.
+    const noCommit = recorded()
+    noCommit.metadata!.commit = null
+    expect(validateReleaseMetadata(noCommit.metadata)).toBe(false)
+    const noCtx = recorded()
+    noCtx.metadata!.ctxId = null
+    expect(validateReleaseMetadata(noCtx.metadata)).toBe(false)
+    // Preview label without status/timestamp, and raw URL, rejected.
+    const barePreview = recorded()
+    // @ts-expect-error deliberately incomplete preview
+    barePreview.metadata!.preview = { label: 'Preview reachable' }
+    expect(validateReleaseMetadata(barePreview.metadata)).toBe(false)
+    const withUrl = recorded()
+    // @ts-expect-error raw URL must never be stored
+    withUrl.metadata!.preview.url = 'http://127.0.0.1:5173/'
+    expect(validateReleaseMetadata(withUrl.metadata)).toBe(false)
+    expect(JSON.stringify(exportReleaseMetadata('Demo', [recorded()]))).not.toContain('127.0.0.1')
+  })
+})
