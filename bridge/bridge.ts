@@ -180,16 +180,18 @@ export function readResultFile(repo: string): {
     name: RESULT_FILENAME, exists: false, size: 0, mtimeMs: 0,
     sha256: null, tooLarge: false,
   }
-  if (constants.O_NOFOLLOW === undefined)
+  if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined)
     return {
-      meta: { ...absent, exists: true, refused: 'result file refused: no-follow open unavailable on this platform' },
+      meta: { ...absent, exists: true, refused: 'result file refused: no-follow/nonblocking open unavailable on this platform' },
       content: null,
     }
   let fd: number
   try {
     fd = openSync(
       join(repo, RESULT_FILENAME),
-      constants.O_RDONLY | constants.O_NOFOLLOW,
+      // O_NONBLOCK: a FIFO/device at the result path must not block
+      // the bridge before the regular-file check can refuse it.
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     )
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code

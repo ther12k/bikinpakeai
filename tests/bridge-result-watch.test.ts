@@ -127,6 +127,15 @@ describe('result watching + real diff', () => {
     unlinkSync(join(dir, 'elsewhere.json'))
   })
 
+  test('FIFO at result path is refused without blocking', async () => {
+    spawnSync('mkfifo', [join(dir, RESULT_FILENAME)])
+    const res = await call('/api/result', { headers: auth })
+    expect(res.status).toBe(403)
+    const state = await (await call('/api/repo/state', { headers: auth })).json()
+    expect(state.repo.resultFile.refused).toContain('not a regular file')
+    unlinkSync(join(dir, RESULT_FILENAME))
+  })
+
   test('oversize result file is capped, not transported', async () => {
     writeFileSync(join(dir, RESULT_FILENAME), 'x'.repeat(2 * 1024 * 1024 + 1))
     const res = await call('/api/result', { headers: auth })

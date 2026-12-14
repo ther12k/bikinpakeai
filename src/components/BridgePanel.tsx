@@ -210,9 +210,16 @@ export function useBridgeConnection(
   const resultMeta = repo?.resultFile
   const resultKey = resultMeta?.exists ? resultFileKey(resultMeta) : ''
   useEffect(() => {
-    if (!repo || !resultMeta?.exists || !resultKey) return
+    // Removal or replacement with a dismissed identity invalidates the
+    // previous preview and any in-flight fetch for it — before any
+    // early return can leave it actionable.
+    if (!repo || !resultMeta?.exists || !resultKey || dismissed.current.has(resultKey)) {
+      setPendingResult(null)
+      fetchedKey.current = ''
+      return
+    }
     const fetchKey = `${project}:${options?.validationKey ?? ''}:${resultKey}`
-    if (fetchedKey.current === fetchKey || dismissed.current.has(resultKey)) return
+    if (fetchedKey.current === fetchKey) return
     // Identity/context changed: the previous preview is no longer
     // actionable while the new one revalidates.
     setPendingResult(null)
@@ -332,6 +339,13 @@ export function useBridgeConnection(
     pendingResult,
     acceptPendingResult: () => {
       if (!pendingResult?.applied) return
+      // Bound to the currently observed file identity: a removed or
+      // replaced result file makes the preview unactionable.
+      if (!repo?.resultFile?.exists || resultFileKey(repo.resultFile) !== pendingResult.key) {
+        setPendingResult(null)
+        fetchedKey.current = ''
+        return
+      }
       const validate = callbacks.current?.validateResult
       if (!validate) return
       // Fresh validation against current ctx/tasks/checklist: the
@@ -554,10 +568,9 @@ export function BridgePanel({
                   </p>
                 ) : (
                   <p className="handoff-note" role="status">
-                    Reported changed files match the observed commit diff.
                     {bridge.commitDiff.diff.truncated
-                      ? ' Comparison incomplete: observed file list truncated.'
-                      : ''}
+                      ? 'Visible reported/observed entries match; comparison incomplete: observed file list truncated.'
+                      : 'Reported changed files match the observed commit diff.'}
                   </p>
                 )
               })()}
