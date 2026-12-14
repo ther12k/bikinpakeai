@@ -1124,3 +1124,10 @@
   font-size: 12px;
   padding: 6px 0;
 }
+
+.preview-probe-controls {
+  padding: 10px 14px 0;
+}
+.preview-probe-controls .bridge-field {
+  margin-bottom: 6px;
+}

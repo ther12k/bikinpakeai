@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slices 1–2 implemented (PR #9, PR #11)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write and slice 3 remain RFC. Written for M2
+Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write remains RFC. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -136,14 +136,28 @@ Start bridge → pair → bind repo → show branch → show HEAD
   with reasons on failure, and applied only on explicit user accept;
   re-detecting the accepted run's exact content does not re-prompt.
 
-### Slice 3 — localhost preview (M2T4)
+### Slice 3 — localhost preview (PR #12, implemented)
 
-- User-selected local preview URL (e.g. `http://localhost:5173`) shown
+- User-selected local preview URL (e.g. `http://127.0.0.1:5173`) shown
   in Testing with honest connected/offline/unavailable states and an
   open-in-browser fallback when embedding is blocked.
 - The bridge does not start dev servers in M2; it may only check
   reachability of the user-provided URL. Starting processes is a
   separate, explicitly approved design.
+- Implementation notes (PR #12): `POST /api/preview/probe` requires the
+  paired token plus explicit user confirmation of the exact URL. Guard
+  (`src/preview-probe.ts`): http(s) loopback host literal + explicit
+  port, no credentials/fragment, bridge's own port refused. One GET, no
+  forwarded headers/body, 3 s timeout, redirects manual and
+  same-origin only (max 3), one shared 3 s deadline, response read
+  bounded to 64 KB for `<title>` — the body is never returned. The
+  probe pins repo HEAD/branch/dirty at probe time, is bound to the
+  exact normalized URL (editing hides the old result), and its label
+  ceiling is "Preview reachable" (final 2xx) — transport only, never
+  Locally verified. Testing does not auto-embed the live preview
+  (an iframe load would escape the bridge redirect policy); it shows
+  text status plus explicit Open in browser. The URL is stored per
+  project on-device only and never exported in snapshots.
 
 ## Protocol sketch (bridge protocol v1)
 

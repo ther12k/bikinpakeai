@@ -21,6 +21,12 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, watch } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import {
+  extractTitle,
+  validatePreviewUrl,
+  validateRedirect,
+  type PreviewProbe,
+} from '../src/preview-probe'
 
 export type BridgeOptions = {
   repo: string
@@ -35,6 +41,9 @@ export const RESULT_FILENAME = 'bikinpakeai-result.v1.json'
 /** Matches MAX_RESULT_BYTES in src/handoff-contract.ts. */
 export const MAX_RESULT_BYTES = 2 * 1024 * 1024
 const MAX_DIFF_FILES = 200
+const MAX_PROBE_BYTES = 64 * 1024
+const PROBE_TIMEOUT_MS = 3000
+const MAX_PROBE_REDIRECTS = 3
 
 function git(repo: string, args: string[]): string {
   const run = spawnSync('git', ['-C', repo, ...args], {
@@ -237,6 +246,110 @@ export function readResultFile(repo: string): {
   }
 }
 
+
+/** Read-only reachability probe of a user-provided loopback preview
+ * URL (slice 3). One GET, no forwarded headers/body, redirects manual
+ * and same-origin only, response read bounded for <title> only — the
+ * body is never returned. The bridge never starts the dev server. */
+export async function probePreview(
+  repo: string,
+  input: unknown,
+): Promise<PreviewProbe> {
+  const state = readRepoState(repo)
+  const base = {
+    url: typeof input === 'string' ? input : '',
+    finalUrl: typeof input === 'string' ? input : '',
+    reachable: false,
+    status: null,
+    title: null,
+    contentType: null,
+    redirects: 0,
+    latencyMs: 0,
+    checkedAt: new Date().toISOString(),
+    repoHead: state.head,
+    branch: state.branch,
+    dirty: state.dirty,
+  } satisfies PreviewProbe
+  const checked = validatePreviewUrl(input)
+  if (!checked.ok) return { ...base, error: checked.error }
+  let url = checked.url
+  const started = Date.now()
+  // One shared deadline across redirect hops + body read (not per-hop).
+  const deadline = started + PROBE_TIMEOUT_MS
+  try {
+    for (let hop = 0; ; hop++) {
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+        headers: { accept: 'text/html,*/*;q=0.1' },
+      })
+      const location = res.headers.get('location')
+      if (res.status >= 300 && res.status < 400 && location) {
+        await res.body?.cancel().catch(() => {})
+        if (hop >= MAX_PROBE_REDIRECTS)
+          return {
+            ...base, url: checked.url.toString(), finalUrl: url.toString(),
+            redirects: hop, latencyMs: Date.now() - started,
+            error: 'too many preview redirects',
+          }
+        const next = validateRedirect(url, location)
+        if (!next.ok)
+          return {
+            ...base, url: checked.url.toString(), finalUrl: url.toString(),
+            redirects: hop, latencyMs: Date.now() - started,
+            error: next.error,
+          }
+        url = next.url
+        continue
+      }
+      // Bounded read: title only, never the whole body.
+      let html = ''
+      if (res.body) {
+        const reader = res.body.getReader()
+        const decoder = new TextDecoder()
+        let total = 0
+        try {
+          while (total < MAX_PROBE_BYTES) {
+            const { done, value } = await reader.read()
+            if (done) break
+            // Decode only the remaining prefix: never past the cap.
+            const slice = value.subarray(0, MAX_PROBE_BYTES - total)
+            total += slice.byteLength
+            html += decoder.decode(slice, { stream: true })
+            if (/<\/title>/i.test(html)) break
+          }
+        } finally {
+          await reader.cancel().catch(() => {})
+        }
+      }
+      return {
+        ...base,
+        url: checked.url.toString(),
+        finalUrl: url.toString(),
+        reachable: true,
+        status: res.status,
+        title: extractTitle(html),
+        contentType: res.headers.get('content-type'),
+        redirects: hop,
+        latencyMs: Date.now() - started,
+      }
+    }
+  } catch (e) {
+    const name = e instanceof Error ? e.name : ''
+    return {
+      ...base,
+      url: checked.url.toString(),
+      finalUrl: url.toString(),
+      latencyMs: Date.now() - started,
+      error:
+        name === 'TimeoutError' || name === 'AbortError'
+          ? `no answer within ${PROBE_TIMEOUT_MS} ms — is your dev server running?`
+          : 'connection refused — is your dev server running on that port?',
+    }
+  }
+}
+
 /** Only loopback http(s) origins are a known workspace identity. */
 export function isAllowedOrigin(origin: string | null): boolean {
   if (!origin || origin === 'null') return false
@@ -406,6 +519,23 @@ export function createBridge(options: BridgeOptions) {
         } catch {
           return json({ error: 'commit not found in bound repository' }, 404, origin)
         }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/preview/probe') {
+        const body = (await req.json().catch(() => null)) as
+          | { url?: unknown; confirmed?: unknown }
+          | null
+        // The port allowlist is the user's explicit confirmation in
+        // the workspace; without it the bridge probes nothing.
+        if (!body || body.confirmed !== true)
+          return json(
+            { error: 'preview probe requires explicit user confirmation of the loopback URL' },
+            400, origin,
+          )
+        const checked = validatePreviewUrl(body.url)
+        if (!checked.ok) return json({ error: checked.error }, 400, origin)
+        if (Number(checked.url.port) === server.port)
+          return json({ error: 'preview URL points at the bridge itself' }, 400, origin)
+        return json({ probe: await probePreview(repo, body.url) }, 200, origin)
       }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         token = null

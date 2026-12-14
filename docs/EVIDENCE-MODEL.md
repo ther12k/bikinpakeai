@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains RFC. Companion docs:
+Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains reserved (PR #12 preview probe is transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -135,9 +135,12 @@ single imported-result slot migrates as one historical run.
 - **Locally verified** requires executing the required checks against
   the matched revision through a user-approved, allowlisted mechanism.
   Commands from result/task files are never executed automatically.
-  M2 may ship this narrowly (fixed check list, explicit click) or
-  defer execution and cap labels at **Repo matched** — but the label
-  must not be claimable without execution.
+  PR #12's bridge HTTP probe of the user-confirmed loopback preview
+  URL is transport-only: it proves something answered, not that the
+  app serves the matched revision, so its ceiling is "Preview
+  reachable" (final 2xx required) and it never raises the run label
+  or release gate. **Locally verified** stays reserved for app
+  evidence bound to the revision via future required-check execution.
 
 ## Privacy: snapshots and environment data
 

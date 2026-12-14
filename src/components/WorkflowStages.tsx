@@ -64,6 +64,7 @@ import {
 } from '../result-import'
 import { ScreenPreview } from './ClinicPreview'
 import { BridgePanel, type BridgeConnection } from './BridgePanel'
+import { previewEvidence, validatePreviewUrl } from '../preview-probe'
 
 type Common = { project: string; template?: ProjectTemplate; notify: (text: string) => void }
 export const taskNames = [
@@ -780,6 +781,31 @@ export function TestingWorkspace({
   const [log, setLog] = useState(false)
   const [replay, setReplay] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  // Machine-local preview URL: stored per project on this device only,
+  // never exported in snapshots (it describes the user's machine).
+  const [previewUrl, setPreviewUrl] = useStored<string>(
+    projectKey('preview-url', project),
+    'http://127.0.0.1:5173',
+  )
+  const previewCheck = validatePreviewUrl(previewUrl)
+  // A probe result is bound to the exact normalized URL it probed:
+  // editing the URL hides the old result immediately.
+  const rawProbe = bridge?.previewProbe ?? null
+  const probe =
+    rawProbe && previewCheck.ok && rawProbe.url === previewCheck.url.toString()
+      ? rawProbe
+      : null
+  const previewState = previewEvidence({
+    probe,
+    repoHead: bridge?.repo?.head ?? null,
+    evidenceLabel: bridge?.label.label ?? 'Simulated',
+  })
+  const showRealPreview = Boolean(
+    probe?.reachable &&
+      probe.status !== null &&
+      probe.status >= 200 &&
+      probe.status < 300,
+  )
   const badge = runBadge(importedResult)
   const realRows = importedResult?.verification ?? []
   const selectedRow = Math.min(selected, Math.max(0, realRows.length - 1))
@@ -804,7 +830,11 @@ export function TestingWorkspace({
         <div className="panel-heading">
           <MonitorIcon />
           <h2>App preview</h2>
-          {screen && (
+          {showRealPreview ? (
+            <span className="small-tag green" title={previewState.detail}>
+              {previewState.label}
+            </span>
+          ) : screen && (
             <span className="small-tag amber" title="Local design render, not a running app">
               Simulated preview
             </span>
@@ -821,6 +851,50 @@ export function TestingWorkspace({
               setScreenId('')
             }}
           />
+        </div>
+        <div className="preview-probe-controls">
+          <label className="bridge-field">
+            Localhost preview URL (your dev server — the bridge never starts it)
+            <input
+              value={previewUrl}
+              onChange={(e) => setPreviewUrl(e.target.value)}
+              aria-label="Localhost preview URL"
+              placeholder="http://127.0.0.1:5173"
+            />
+          </label>
+          <div className="inline-actions">
+            <button
+              type="button"
+              className="secondary-btn small-btn"
+              disabled={!bridge?.repo || bridge.busy || !previewCheck.ok}
+              onClick={() => void bridge?.probePreview(previewUrl)}
+            >
+              Probe via bridge
+            </button>
+            {previewCheck.ok && (
+              <a
+                className="secondary-btn small-btn"
+                href={previewCheck.url.toString()}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Open in browser <ExternalLink size={11} />
+              </a>
+            )}
+          </div>
+          <p className="handoff-note" role="status">
+            {!bridge?.repo
+              ? 'Connect the local bridge in Development to probe a real preview. Simulated preview shown below.'
+              : !previewCheck.ok
+                ? previewCheck.error
+                : probe
+                  ? `${previewState.label}: ${previewState.detail}${probe.title ? ` Title: “${probe.title}”.` : ''} ${probe.latencyMs} ms. Use Open in browser to view it — the workspace does not auto-embed a live preview.`
+                  : rawProbe
+                    ? 'URL changed since the last probe — probe again for this URL.'
+                    : bridge?.error
+                      ? `Probe error: ${bridge.error}`
+                      : previewState.detail}
+          </p>
         </div>
         <div className="test-canvas">
           <div className="preview-browser">
