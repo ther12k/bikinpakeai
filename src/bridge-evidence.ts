@@ -25,6 +25,8 @@ export type EvidenceLabel = 'Simulated' | 'Agent reported' | 'Repo matched'
 export type EvidencePin = {
   project: string
   ctxId: string
+  /** Immutable identity of the exact result/run this pin matched. */
+  resultId: string
   repoId: string
   branch: string
   head: string
@@ -59,15 +61,36 @@ export function matchResultToRepo(
     reasons.push(
       `reported branch ${result.commit.branch} != observed branch ${repo.branch}`,
     )
-  if (repo.dirty) {
-    const observed = sortedPaths(repo.changedFiles)
-    const reported = result.changedFiles.map((f) => f.path).sort()
-    if (JSON.stringify(observed) !== JSON.stringify(reported))
-      reasons.push(
-        'working tree is dirty and its changed files differ from the reported set',
-      )
-  }
+  // Slice 1 has no verifiable tree identity (path lists do not bind
+  // file contents), so Repo matched is only earned on a clean tree at
+  // the reported commit. A dirty tree can be observed and shown, but
+  // it never raises the label.
+  if (repo.dirty)
+    reasons.push(
+      'working tree is dirty — Repo matched requires a clean tree at the reported commit',
+    )
   return { matched: reasons.length === 0, reasons }
+}
+
+/** Fingerprint of one exact result/run; a new result for the same ctx
+ * (re-run, different commit/agent/time) gets a different id and can
+ * never inherit an older run's pin. */
+export function resultId(result: ImportedResult): string {
+  const text = JSON.stringify([
+    result.ctxId,
+    result.agent.name,
+    result.status,
+    result.commit?.sha ?? null,
+    result.commit?.branch ?? null,
+    result.changedFiles.map((f) => `${f.change}:${f.path}`).sort(),
+    result.importedAt,
+  ])
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `run-${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
 
 export const createPin = (
@@ -77,6 +100,7 @@ export const createPin = (
 ): EvidencePin => ({
   project,
   ctxId: result.ctxId,
+  resultId: resultId(result),
   repoId: repo.repoId,
   branch: repo.branch,
   head: repo.head,
@@ -101,12 +125,14 @@ export function evidenceLabel(input: {
   if (!input.result) return { label: 'Simulated', stale: false }
   if (
     input.pin &&
-    input.pin.ctxId === input.result.ctxId &&
+    input.pin.resultId === resultId(input.result) &&
     pinIsCurrent(input.pin, input.repo)
   )
     return { label: 'Repo matched', stale: false }
-  // Had a match for this run but the pin no longer describes the repo
-  // (disconnect / HEAD move / dirty set change): downgrade, say stale.
-  const stale = Boolean(input.pin && input.pin.ctxId === input.result.ctxId)
+  // Had a match for this exact run but the pin no longer describes the
+  // repo (disconnect / HEAD move / dirty tree): downgrade, say stale.
+  const stale = Boolean(
+    input.pin && input.pin.resultId === resultId(input.result),
+  )
   return { label: 'Agent reported', stale }
 }

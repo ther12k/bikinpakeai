@@ -26,10 +26,12 @@ export function deployReadiness(input: {
   testsDone: boolean
   /** Stored preflight checkboxes; index 0/1 are derived, not trusted. */
   checks: boolean[]
-  /** Evidence gate (M2): with a bridge connected, release-ready
-   * requires a current "Repo matched" label; manual mode may accept
-   * "Agent reported" (the preflight UI must say so). Omit = manual. */
-  evidence?: { bridgeConnected: boolean; label: string }
+  /** Evidence gate (M2): once a run has been repo-matched (or a bridge
+   * is connected), release-ready requires a current "Repo matched"
+   * label — disconnecting does not relax the gate. Manual-only is an
+   * explicit mode the user chooses, not an automatic fallback.
+   * Omit = manual. */
+  evidence?: { repoMatchRequired: boolean; label: string }
 }): {
   upstreamDone: boolean
   ready: boolean
@@ -48,7 +50,7 @@ export function deployReadiness(input: {
   )
   const effectiveChecks = [input.buildDone, input.testsDone, ...manual]
   const evidenceOk =
-    !input.evidence?.bridgeConnected || input.evidence.label === 'Repo matched'
+    !input.evidence?.repoMatchRequired || input.evidence.label === 'Repo matched'
   return {
     upstreamDone,
     ready: upstreamDone && evidenceOk && effectiveChecks.every(Boolean),

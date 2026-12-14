@@ -98,8 +98,16 @@ export function createBridge(options: BridgeOptions) {
   let pairingCode =
     options.pairingCode ??
     String(randomBytes(3).readUIntBE(0, 3) % 1_000_000).padStart(6, '0')
+  // Explicit pairing state machine: pending -> consumed | locked |
+  // expired. Terminal states reject every later pairing attempt; a
+  // second pairing can never mint a token (restart the bridge instead).
+  let pairingState: 'pending' | 'consumed' | 'locked' | 'expired' = 'pending'
+  const pairingExpiresAt = Date.now() + 5 * 60_000
   let pairAttempts = 0
   let token: string | null = null
+  // Token is bound to the exact workspace origin that paired; another
+  // loopback origin (different port/app) is a different workspace.
+  let pairedOrigin: string | null = null
 
   const json = (body: unknown, status: number, origin: string | null) =>
     new Response(JSON.stringify(body), {
@@ -147,25 +155,45 @@ export function createBridge(options: BridgeOptions) {
           origin,
         )
       if (req.method === 'POST' && url.pathname === '/api/pair') {
-        if (pairAttempts >= MAX_PAIR_ATTEMPTS)
-          return json({ error: 'pairing locked: restart the bridge for a new code' }, 429, origin)
-        const body = (await req.json().catch(() => null)) as { code?: unknown } | null
+        // Reserve the attempt synchronously, before any await, so
+        // concurrent requests cannot slip past the attempt limit.
+        if (pairingState === 'pending' && Date.now() > pairingExpiresAt)
+          pairingState = 'expired'
+        if (pairingState !== 'pending')
+          return json(
+            { error: `pairing ${pairingState}: restart the bridge for a new code` },
+            pairingState === 'locked' ? 429 : 409,
+            origin,
+          )
         pairAttempts++
-        if (!body || typeof body.code !== 'string' || !safeEqual(body.code, pairingCode))
+        if (pairAttempts > MAX_PAIR_ATTEMPTS) {
+          pairingState = 'locked'
+          return json({ error: 'pairing locked: restart the bridge for a new code' }, 429, origin)
+        }
+        const body = (await req.json().catch(() => null)) as { code?: unknown } | null
+        if (pairingState !== 'pending')
+          return json({ error: `pairing ${pairingState}` }, 409, origin)
+        if (!body || typeof body.code !== 'string' || !safeEqual(body.code, pairingCode)) {
+          if (pairAttempts >= MAX_PAIR_ATTEMPTS) pairingState = 'locked'
           return json({ error: 'invalid pairing code' }, 401, origin)
-        // One-time code: consumed on success; token lives in memory only.
+        }
+        // One-time code: consumed terminally; token in memory only,
+        // bound to this exact origin.
+        pairingState = 'consumed'
         pairingCode = ''
+        pairedOrigin = origin
         token = randomBytes(32).toString('hex')
         log('Paired with workspace.')
         return json({ token, repo: readRepoState(repo) }, 200, origin)
       }
       const auth = req.headers.get('authorization') ?? ''
-      if (!token || !safeEqual(auth, `Bearer ${token}`))
+      if (!token || origin !== pairedOrigin || !safeEqual(auth, `Bearer ${token}`))
         return json({ error: 'not paired' }, 401, origin)
       if (req.method === 'GET' && url.pathname === '/api/repo/state')
         return json({ repo: readRepoState(repo) }, 200, origin)
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         token = null
+        pairedOrigin = null
         log('Workspace disconnected; token invalidated.')
         return json({ ok: true }, 200, origin)
       }

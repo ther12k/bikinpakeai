@@ -442,7 +442,10 @@ function Workspace({
     testsDone,
     checks,
     evidence: {
-      bridgeConnected: Boolean(bridge.repo),
+      // Requirement is pinned per run: connected now, or matched before
+      // and since disconnected — either way the gate stays strict
+      // until the user explicitly returns to manual mode.
+      repoMatchRequired: bridge.repoMatchRequired,
       label: bridge.label.label,
     },
   })

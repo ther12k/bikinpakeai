@@ -93,7 +93,17 @@ describe('pairing negative matrix', () => {
       method: 'POST',
       body: JSON.stringify({ code: '123456' }),
     })
-    expect(again.status).toBe(401)
+    // Terminal consumed state: second pairing never mints a token.
+    expect(again.status).toBe(409)
+    expect((await again.json()).token).toBeUndefined()
+    // Token is bound to the exact paired origin: another loopback
+    // origin with the same token is rejected.
+    const otherOrigin = await call(
+      '/api/repo/state',
+      { headers: { authorization: `Bearer ${body.token}` } },
+      'http://127.0.0.1:9999',
+    )
+    expect(otherOrigin.status).toBe(401)
 
     const auth = { authorization: `Bearer ${body.token}` }
     writeFileSync(join(dir, 'a.txt'), 'changed\n')

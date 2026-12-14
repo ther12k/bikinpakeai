@@ -65,12 +65,14 @@ describe('bridge evidence matching', () => {
         repo({ dirty: true, changedFiles: [{ path: 'src/b.ts', status: 'M' }] }),
       ).matched,
     ).toBe(false)
+    // Dirty tree never matches in slice 1, even with the same path set:
+    // paths do not bind file contents.
     expect(
       matchResultToRepo(
         result(),
         repo({ dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }] }),
       ).matched,
-    ).toBe(true)
+    ).toBe(false)
   })
 })
 
@@ -129,22 +131,33 @@ describe('release evidence gate', () => {
     expect(
       deployReadiness({
         ...base,
-        evidence: { bridgeConnected: false, label: 'Agent reported' },
+        evidence: { repoMatchRequired: false, label: 'Agent reported' },
       }).ready,
     ).toBe(true)
   })
-  test('bridge connected requires current Repo matched', () => {
+  test('repo-match requirement (incl. after disconnect) requires current Repo matched', () => {
     expect(
       deployReadiness({
         ...base,
-        evidence: { bridgeConnected: true, label: 'Agent reported' },
+        evidence: { repoMatchRequired: true, label: 'Agent reported' },
       }).ready,
     ).toBe(false)
     expect(
       deployReadiness({
         ...base,
-        evidence: { bridgeConnected: true, label: 'Repo matched' },
+        evidence: { repoMatchRequired: true, label: 'Repo matched' },
       }).ready,
     ).toBe(true)
+  })
+})
+
+describe('pin run identity', () => {
+  test('new result same ctx does not inherit old pin', () => {
+    const pin = createPin('Demo', result(), repo())
+    const rerun = result({ importedAt: '2026-12-14T01:00:00.000Z' })
+    expect(evidenceLabel({ result: rerun, repo: repo(), pin })).toEqual({
+      label: 'Agent reported',
+      stale: false,
+    })
   })
 })

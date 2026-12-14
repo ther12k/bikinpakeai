@@ -13,6 +13,10 @@ export type BridgeConnection = {
   repo: RepoState | null
   pin: EvidencePin | null
   label: ReturnType<typeof evidenceLabel>
+  /** True while connected or after a match: release gate stays strict
+   * across disconnect until explicit manual mode. */
+  repoMatchRequired: boolean
+  returnToManual: () => void
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<void>
@@ -107,10 +111,14 @@ export function useBridgeConnection(
     setError('')
   }, [])
 
+  const label = evidenceLabel({ result: importedResult, repo, pin })
   return {
     repo,
     pin,
-    label: evidenceLabel({ result: importedResult, repo, pin }),
+    label,
+    repoMatchRequired: Boolean(repo) || label.stale || label.label === 'Repo matched',
+    // Explicit manual mode: the only way the stricter gate relaxes.
+    returnToManual: () => setPin(null),
     connect,
     disconnect,
     refresh,
@@ -163,6 +171,22 @@ export function BridgePanel({
               placeholder="6-digit code from bridge terminal"
             />
           </label>
+          {bridge.label.stale && (
+            <>
+              <p className="handoff-note" role="status">
+                Evidence: <strong>Agent reported</strong> — repo match stale.
+                Release stays gated on Repo matched until you reconnect or
+                explicitly return to manual mode.
+              </p>
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                onClick={() => bridge.returnToManual()}
+              >
+                Return to manual mode (accept Agent reported)
+              </button>
+            </>
+          )}
           <button
             type="button"
             className="secondary-btn full-width"
