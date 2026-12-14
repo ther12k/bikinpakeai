@@ -1,7 +1,10 @@
 // bikinpakeai local bridge — read-only slices 1+2 (M2 PR #9/#11,
 // docs/LOCAL-BRIDGE.md): repo state, result-file watching, real diff.
+// M3 PR #18 adds ONE separately-authorized write capability, off by
+// default: explicit handoff write (exact names, repo root only).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
+//                        [--allow-handoff-write]
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -15,12 +18,24 @@
 //   git invocations (rev-parse / branch / status / diff / show) plus
 //   allowlisted result files at the repo root (bikinpakeai-result.v3.json
 //   preferred, legacy bikinpakeai-result.v1.json still read; both
-//   symlink-refused, size-capped); there is no command endpoint,
-//   no general filesystem API, and no writes.
+//   symlink-refused, size-capped); there is no command endpoint and
+//   no general filesystem API.
+// - Writes: none unless --allow-handoff-write was given at startup
+//   (pairing alone never grants it). The only writable names are
+//   handoff.md + bikinpakeai-handoff.v3.json at the bound repo root,
+//   content must validate as a digest-consistent v3 handoff whose
+//   markdown is exactly its render, each write is an explicit
+//   confirmed request bound to the previewed existing-file digests,
+//   and each file lands by atomic rename. Manual download remains
+//   the permanent path; nothing here executes the handoff.
 
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
-import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync, statSync, watch } from 'node:fs'
+import {
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync,
+  readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
+  watch, writeSync,
+} from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import {
   extractTitle,
@@ -28,12 +43,21 @@ import {
   validateRedirect,
   type PreviewProbe,
 } from '../src/preview-probe'
+import {
+  HANDOFF_FILENAME,
+  HANDOFF_MARKDOWN_FILENAME,
+  renderHandoffMarkdown,
+  validateHandoff,
+} from '../src/handoff-contract'
 
 export type BridgeOptions = {
   repo: string
   port?: number
   workspaceFile?: string
   pairingCode?: string
+  /** Separate write authorization (PR #18): default false, pairing
+   * never enables it; only the operator starting the bridge can. */
+  allowHandoffWrite?: boolean
   log?: (line: string) => void
 }
 
@@ -46,6 +70,19 @@ export const RESULT_FILENAME = RESULT_FILENAME_V3
 export const RESULT_FILENAMES = [RESULT_FILENAME_V3, RESULT_FILENAME_V1] as const
 const isResultFilename = (name: string): boolean =>
   (RESULT_FILENAMES as readonly string[]).includes(name)
+/** The only names the handoff-write capability may ever write. */
+export const HANDOFF_FILENAMES = [
+  HANDOFF_MARKDOWN_FILENAME,
+  HANDOFF_FILENAME,
+] as const
+export type HandoffFilename = (typeof HANDOFF_FILENAMES)[number]
+const isHandoffFilename = (name: string): boolean =>
+  (HANDOFF_FILENAMES as readonly string[]).includes(name)
+/** Transport files (result + handoff) are not source changes. */
+const isTransportFilename = (name: string): boolean =>
+  isResultFilename(name) || isHandoffFilename(name)
+/** Per-file cap for a handoff write; matches the result cap. */
+export const MAX_HANDOFF_BYTES = 2 * 1024 * 1024
 /** Matches MAX_RESULT_BYTES in src/handoff-contract.ts. */
 export const MAX_RESULT_BYTES = 2 * 1024 * 1024
 const MAX_DIFF_FILES = 200
@@ -91,7 +128,7 @@ export function readRepoState(repo: string) {
     // The result transport files at the repo root are not source
     // changes; they are reported separately as resultFile and must not
     // dirty the tree evidence pin (docs/LOCAL-BRIDGE.md slice 2).
-    if (!isResultFilename(entry.slice(3)))
+    if (!isTransportFilename(entry.slice(3)))
       changedFiles.push({ path: entry.slice(3), status })
     // Rename/copy entries carry the original path as the next NUL field.
     if (/[RC]/.test(entry.slice(0, 2))) i++
@@ -146,7 +183,7 @@ export function parseNumstat(raw: string): DiffSummary {
       path = fields[i + 2] ?? ''
       i += 2
     }
-    if (!path || isResultFilename(path)) continue
+    if (!path || isTransportFilename(path)) continue
     const binary = match[1] === '-' || match[2] === '-'
     all.push({
       path,
@@ -169,7 +206,9 @@ export function parseNumstat(raw: string): DiffSummary {
 
 const excludeResult = [
   '--', '.',
-  ...RESULT_FILENAMES.map((name) => `:(exclude)${name}`),
+  ...[...RESULT_FILENAMES, ...HANDOFF_FILENAMES].map(
+    (name) => `:(exclude)${name}`,
+  ),
 ]
 
 /** Observed working-tree diff vs HEAD (staged + unstaged). Untracked
@@ -240,9 +279,10 @@ export type ResultFileMeta = {
  * file is refused, and the size cap is checked before reading. The
  * bridge transports bytes only — contract validation is the
  * workspace's job, exactly as for manual import. */
-function readResultFileNamed(
+function readTransportFileNamed(
   repo: string,
   filename: string,
+  label = 'result file',
 ): { meta: ResultFileMeta; content: string | null } {
   const absent: ResultFileMeta = {
     name: filename, exists: false, size: 0, mtimeMs: 0,
@@ -250,7 +290,7 @@ function readResultFileNamed(
   }
   if (constants.O_NOFOLLOW === undefined || constants.O_NONBLOCK === undefined)
     return {
-      meta: { ...absent, exists: true, refused: 'result file refused: no-follow/nonblocking open unavailable on this platform' },
+      meta: { ...absent, exists: true, refused: `${label} refused: no-follow/nonblocking open unavailable on this platform` },
       content: null,
     }
   let fd: number
@@ -266,7 +306,7 @@ function readResultFileNamed(
     if (code === 'ENOENT') return { meta: absent, content: null }
     // ELOOP = symlink under O_NOFOLLOW; anything else is refused too.
     return {
-      meta: { ...absent, exists: true, refused: 'result file is not a regular file (symlinks are refused)' },
+      meta: { ...absent, exists: true, refused: `${label} is not a regular file (symlinks are refused)` },
       content: null,
     }
   }
@@ -274,7 +314,7 @@ function readResultFileNamed(
     const stat = fstatSync(fd)
     if (!stat.isFile())
       return {
-        meta: { ...absent, exists: true, refused: 'result file is not a regular file' },
+        meta: { ...absent, exists: true, refused: `${label} is not a regular file` },
         content: null,
       }
     const meta: ResultFileMeta = {
@@ -316,15 +356,209 @@ export function readResultFile(repo: string): {
   meta: ResultFileMeta
   content: string | null
 } {
-  const v3 = readResultFileNamed(repo, RESULT_FILENAME_V3)
+  const v3 = readTransportFileNamed(repo, RESULT_FILENAME_V3)
   // Fail closed: a refused v3 (symlink/non-regular/unreadable) must
   // never fall back to a legacy v1 file hiding behind it, and a
   // refused v1 must surface instead of reading as absent (Gemini
   // PR #16 P2). `refused` is checked explicitly, not only `exists`.
   if (v3.meta.exists || v3.meta.refused) return v3
-  const v1 = readResultFileNamed(repo, RESULT_FILENAME_V1)
+  const v1 = readTransportFileNamed(repo, RESULT_FILENAME_V1)
   if (v1.meta.exists || v1.meta.refused) return v1
   return v3 // neither exists: report the preferred v3 name as absent
+}
+
+export type HandoffFileMeta = ResultFileMeta
+
+/** Existing handoff files at the repo root (for the write preview):
+ * same bounded no-follow read as the result file. */
+export function readHandoffFiles(repo: string): HandoffFileMeta[] {
+  return HANDOFF_FILENAMES.map(
+    (name) => readTransportFileNamed(repo, name, 'handoff file').meta,
+  )
+}
+
+export type HandoffWriteRequest = {
+  confirmed?: unknown
+  markdown?: unknown
+  json?: unknown
+  /** sha256 of each existing file as previewed by the user, or null
+   * when previewed absent. A mismatch is a conflict, never a
+   * silent overwrite. */
+  expectedExisting?: unknown
+  [key: string]: unknown
+}
+
+export type HandoffWriteResult =
+  | {
+      ok: true
+      files: { name: HandoffFilename; sha256: string; size: number; written: boolean }[]
+      handoffDigest: string
+      runId: string
+    }
+  | { ok: false; status: number; error: string; handoffFiles?: HandoffFileMeta[] }
+
+const sha256Hex = (bytes: Buffer | string) =>
+  createHash('sha256').update(bytes).digest('hex')
+
+/** Stage content in a same-directory temp file (O_EXCL, no-follow)
+ * and fsync before the atomic rename, so an interrupted write never
+ * leaves a torn destination file. */
+function stageTempFile(repo: string, content: string): string {
+  const tmp = join(
+    repo,
+    `.bikinpakeai-handoff-${randomBytes(8).toString('hex')}.tmp`,
+  )
+  const fd = openSync(
+    tmp,
+    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL |
+      (constants.O_NOFOLLOW ?? 0),
+    0o600,
+  )
+  try {
+    writeSync(fd, content)
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+  return tmp
+}
+
+/**
+ * Explicit handoff write (PR #18). Authority is narrow by
+ * construction: the destination names are constants (any path/name
+ * field in the request is rejected), the JSON must validate as a
+ * digest-consistent v3 handoff, the markdown must be exactly that
+ * handoff's render (no arbitrary file content), symlinked or
+ * non-regular destinations are refused, and overwriting requires
+ * the caller to present the existing digests it previewed.
+ * Each file lands by atomic rename; if the second rename fails the
+ * first is rolled back from its in-memory prior bytes (or removed
+ * when it did not exist), so the pair is never silently half-new.
+ */
+export function writeHandoffFiles(
+  repo: string,
+  body: HandoffWriteRequest | null,
+): HandoffWriteResult {
+  const fail = (status: number, error: string): HandoffWriteResult => ({
+    ok: false, status, error, handoffFiles: readHandoffFiles(repo),
+  })
+  if (!body || typeof body !== 'object') return fail(400, 'handoff write requires a JSON body')
+  for (const key of Object.keys(body))
+    if (!['confirmed', 'markdown', 'json', 'expectedExisting'].includes(key))
+      return fail(400, `unexpected field "${key}": destination is fixed to ${HANDOFF_FILENAMES.join(' + ')} at the repository root`)
+  if (body.confirmed !== true)
+    return fail(400, 'handoff write requires explicit user confirmation')
+  const { markdown, json } = body
+  if (typeof markdown !== 'string' || !markdown || typeof json !== 'string' || !json)
+    return fail(400, 'handoff write requires markdown and json content')
+  for (const [name, content] of [
+    [HANDOFF_MARKDOWN_FILENAME, markdown],
+    [HANDOFF_FILENAME, json],
+  ] as const)
+    if (Buffer.byteLength(content, 'utf8') > MAX_HANDOFF_BYTES)
+      return fail(413, `${name} exceeds ${MAX_HANDOFF_BYTES} bytes`)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(json)
+  } catch {
+    return fail(400, `${HANDOFF_FILENAME} is not valid JSON`)
+  }
+  const validation = validateHandoff(parsed)
+  if (!validation.ok)
+    return fail(400, `handoff does not validate: ${validation.errors.join('; ')}`)
+  const handoff = validation.value
+  if (handoff.schemaVersion !== 3)
+    return fail(400, 'only a v3 handoff may be written to the repository')
+  if (renderHandoffMarkdown(handoff) !== markdown)
+    return fail(400, 'handoff.md must be exactly the render of the handoff JSON (digest-bound content only)')
+  // The bound root must still be itself (not swapped for a symlink).
+  try {
+    if (realpathSync(repo) !== repo)
+      return fail(409, 'bound repository root changed; restart the bridge')
+  } catch {
+    return fail(409, 'bound repository root is unavailable; restart the bridge')
+  }
+  const expected = body.expectedExisting
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected))
+    return fail(400, 'expectedExisting digests from the write preview are required')
+  const contents: Record<HandoffFilename, string> = {
+    [HANDOFF_MARKDOWN_FILENAME]: markdown,
+    [HANDOFF_FILENAME]: json,
+  }
+  type Plan = {
+    name: HandoffFilename
+    content: string
+    prior: string | null
+    written: boolean
+  }
+  const plans: Plan[] = []
+  for (const name of HANDOFF_FILENAMES) {
+    const want = (expected as Record<string, unknown>)[name]
+    if (want !== null && (typeof want !== 'string' || !/^[0-9a-f]{64}$/.test(want)))
+      return fail(400, `expectedExisting["${name}"] must be a sha256 hex digest or null`)
+    // lstat first: a symlink destination is refused outright, never
+    // followed and never silently replaced.
+    let lst
+    try {
+      lst = lstatSync(join(repo, name))
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'ENOENT')
+        return fail(409, `${name} cannot be inspected; nothing written`)
+      lst = null
+    }
+    if (lst && !lst.isFile())
+      return fail(409, `${name} exists and is not a regular file (symlinks are refused); nothing written`)
+    const current = readTransportFileNamed(repo, name, 'handoff file')
+    if (current.meta.refused) return fail(409, `${current.meta.refused}; nothing written`)
+    if (current.meta.tooLarge)
+      return fail(409, `${name} exists and exceeds ${MAX_HANDOFF_BYTES} bytes; resolve it manually, nothing written`)
+    const currentSha = current.meta.exists ? current.meta.sha256 : null
+    if (currentSha !== want)
+      return fail(
+        409,
+        `${name} changed since the write preview (expected ${want ? want.slice(0, 8) : 'absent'}, found ${currentSha ? currentSha.slice(0, 8) : 'absent'}); preview again before overwriting`,
+      )
+    plans.push({
+      name,
+      content: contents[name],
+      prior: current.meta.exists ? current.content : null,
+      written: sha256Hex(contents[name]) !== currentSha,
+    })
+  }
+  const staged: { plan: Plan; tmp: string }[] = []
+  const landed: Plan[] = []
+  try {
+    for (const plan of plans)
+      if (plan.written) staged.push({ plan, tmp: stageTempFile(repo, plan.content) })
+    for (const { plan, tmp } of staged) {
+      renameSync(tmp, join(repo, plan.name))
+      landed.push(plan)
+    }
+  } catch {
+    // Roll back any landed file from its prior bytes so the pair is
+    // never half-new; a file that did not exist is removed.
+    for (const plan of landed.reverse()) {
+      try {
+        if (plan.prior === null) unlinkSync(join(repo, plan.name))
+        else renameSync(stageTempFile(repo, plan.prior), join(repo, plan.name))
+      } catch { /* best effort; error below stays honest */ }
+    }
+    return fail(500, 'handoff write failed mid-write; prior files restored where possible')
+  } finally {
+    for (const { tmp } of staged)
+      try { unlinkSync(tmp) } catch { /* renamed away already */ }
+  }
+  return {
+    ok: true,
+    files: plans.map((plan) => ({
+      name: plan.name,
+      sha256: sha256Hex(plan.content),
+      size: Buffer.byteLength(plan.content, 'utf8'),
+      written: plan.written,
+    })),
+    handoffDigest: handoff.run.handoffDigest,
+    runId: handoff.run.runId,
+  }
 }
 
 /** Read-only reachability probe of a user-provided loopback preview
@@ -478,7 +712,14 @@ export function createBridge(options: BridgeOptions) {
   } catch {
     watcher = null // polling metadata remains the transport
   }
-  const repoState = () => ({ ...readRepoState(repo), resultVersion })
+  const repoState = () => ({
+    ...readRepoState(repo),
+    resultVersion,
+    // Capability is operator-authorized at startup, never pairing-
+    // granted; the workspace only offers write when this is true.
+    capabilities: { handoffWrite: options.allowHandoffWrite === true },
+    handoffFiles: readHandoffFiles(repo),
+  })
   // Token is bound to the exact workspace origin that paired; another
   // loopback origin (different port/app) is a different workspace.
   let pairedOrigin: string | null = null
@@ -625,6 +866,30 @@ export function createBridge(options: BridgeOptions) {
           return json({ error: 'preview URL points at the bridge itself' }, 400, origin)
         return json({ probe: await probePreview(repo, body.url) }, 200, origin)
       }
+      if (req.method === 'POST' && url.pathname === '/api/handoff/write') {
+        // Separate capability: pairing/token/origin are necessary but
+        // never sufficient — the operator must have started the
+        // bridge with --allow-handoff-write.
+        if (options.allowHandoffWrite !== true)
+          return json(
+            { error: 'handoff write is not enabled on this bridge (restart with --allow-handoff-write); download the handoff instead' },
+            403, origin,
+          )
+        const length = Number(req.headers.get('content-length') ?? 0)
+        if (length > 2 * MAX_HANDOFF_BYTES + 64 * 1024)
+          return json({ error: 'handoff write body too large' }, 413, origin)
+        const body = (await req.json().catch(() => null)) as
+          | HandoffWriteRequest
+          | null
+        const result = writeHandoffFiles(repo, body)
+        if (!result.ok)
+          return json(
+            { error: result.error, handoffFiles: result.handoffFiles },
+            result.status, origin,
+          )
+        log(`Handoff written to repository root (${result.runId}).`)
+        return json({ ...result, repo: repoState() }, 200, origin)
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         token = null
         pairedOrigin = null
@@ -668,8 +933,13 @@ if (import.meta.main) {
       process.exit(2)
     }
   }
-  const bridge = createBridge({ repo, port, workspaceFile: workspace })
-  console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
+  const allowHandoffWrite = args.includes('--allow-handoff-write')
+  const bridge = createBridge({
+    repo, port, workspaceFile: workspace, allowHandoffWrite,
+  })
+  console.log(`bikinpakeai bridge (${allowHandoffWrite ? 'read-only + explicit handoff write' : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
+  if (allowHandoffWrite)
+    console.log(`Handoff write ENABLED: paired workspace may write ${HANDOFF_FILENAMES.join(' + ')} at the repository root, only on explicit confirmed request.`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

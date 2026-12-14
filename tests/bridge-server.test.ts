@@ -125,3 +125,136 @@ describe('pairing negative matrix', () => {
     expect((await call('/api/repo/state', { headers: auth })).status).toBe(401)
   })
 })
+
+describe('handoff write capability (PR #18)', () => {
+  test('read-only bridge refuses write even paired; capability advertised false', async () => {
+    // `bridge` above was disconnected in the pairing test; use a fresh
+    // read-only bridge so the refusal is the capability, not auth.
+    const ro = createBridge({ repo: dir, port: 0, pairingCode: '654321', log: () => {} })
+    try {
+      const roBase = `http://127.0.0.1:${ro.server.port}`
+      const pair = await fetch(`${roBase}/api/pair`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: '654321' }),
+      })
+      const { token, repo } = await pair.json()
+      expect(repo.capabilities.handoffWrite).toBe(false)
+      const res = await fetch(`${roBase}/api/handoff/write`, {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN,
+          'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ confirmed: true, markdown: 'x', json: '{}', expectedExisting: {} }),
+      })
+      expect(res.status).toBe(403)
+      expect((await res.json()).error).toContain('--allow-handoff-write')
+    } finally {
+      ro.stop()
+    }
+  })
+
+  test('explicit write, overwrite digest gate, symlink/traversal/content guards', async () => {
+    const { buildHandoff, renderHandoffMarkdown } = await import('../src/handoff-contract')
+    const { createHash } = await import('node:crypto')
+    const { existsSync, readFileSync, symlinkSync, unlinkSync } = await import('node:fs')
+    const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+    const handoff = buildHandoff({
+      project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
+      stack: ['React + Vite'], plan: { overview: 'O', criteria: ['C'] },
+      boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
+      screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
+      exportedAt: new Date('2026-12-15T00:00:00.000Z'),
+    })
+    const markdown = renderHandoffMarkdown(handoff)
+    const json = JSON.stringify(handoff, null, 2)
+    const wb = createBridge({
+      repo: dir, port: 0, pairingCode: '111111', allowHandoffWrite: true, log: () => {},
+    })
+    try {
+      const wBase = `http://127.0.0.1:${wb.server.port}`
+      const pair = await fetch(`${wBase}/api/pair`, {
+        method: 'POST',
+        headers: { origin: ORIGIN, 'content-type': 'application/json' },
+        body: JSON.stringify({ code: '111111' }),
+      })
+      const { token, repo } = await pair.json()
+      expect(repo.capabilities.handoffWrite).toBe(true)
+      expect(repo.handoffFiles.map((f: { name: string }) => f.name)).toEqual([
+        'handoff.md', 'bikinpakeai-handoff.v3.json',
+      ])
+      const write = (body: unknown, headers: Record<string, string> = {}) =>
+        fetch(`${wBase}/api/handoff/write`, {
+          method: 'POST',
+          headers: {
+            origin: ORIGIN, 'content-type': 'application/json',
+            authorization: `Bearer ${token}`, ...headers,
+          },
+          body: JSON.stringify(body),
+        })
+      const absent = { 'handoff.md': null, 'bikinpakeai-handoff.v3.json': null }
+      // No confirmation, traversal field, arbitrary markdown, bad JSON.
+      expect((await write({ markdown, json, expectedExisting: absent })).status).toBe(400)
+      expect((await write({
+        confirmed: true, markdown, json, expectedExisting: absent, path: '../evil.md',
+      })).status).toBe(400)
+      expect((await write({
+        confirmed: true, markdown: '# arbitrary\n', json, expectedExisting: absent,
+      })).status).toBe(400)
+      expect((await write({
+        confirmed: true, markdown, json: '{"kind":"x"}', expectedExisting: absent,
+      })).status).toBe(400)
+      expect(existsSync(join(dir, 'handoff.md'))).toBe(false)
+      expect(existsSync(join(dir, '..', 'evil.md'))).toBe(false)
+      // Wrong origin / no token never write.
+      expect((await write(
+        { confirmed: true, markdown, json, expectedExisting: absent },
+        { origin: 'http://127.0.0.1:9999' },
+      )).status).toBe(401)
+      // Explicit confirmed write lands exact files; tree stays clean
+      // (transport files are not source changes).
+      const ok = await write({ confirmed: true, markdown, json, expectedExisting: absent })
+      expect(ok.status).toBe(200)
+      const okBody = await ok.json()
+      expect(okBody.handoffDigest).toBe(handoff.run.handoffDigest)
+      expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(markdown)
+      expect(readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8')).toBe(json)
+      expect(okBody.repo.changedFiles.map((f: { path: string }) => f.path)).not.toContain('handoff.md')
+      // Overwrite without previewed digests conflicts; with them succeeds.
+      const handoff2 = buildHandoff({
+        project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
+        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'] },
+        boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
+        screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
+        exportedAt: new Date('2026-12-15T01:00:00.000Z'),
+      })
+      const md2 = renderHandoffMarkdown(handoff2)
+      const json2 = JSON.stringify(handoff2, null, 2)
+      expect((await write({
+        confirmed: true, markdown: md2, json: json2, expectedExisting: absent,
+      })).status).toBe(409)
+      expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(markdown)
+      const ok2 = await write({
+        confirmed: true, markdown: md2, json: json2,
+        expectedExisting: { 'handoff.md': sha(markdown), 'bikinpakeai-handoff.v3.json': sha(json) },
+      })
+      expect(ok2.status).toBe(200)
+      expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(md2)
+      // Symlink destination refused, target untouched.
+      unlinkSync(join(dir, 'handoff.md'))
+      symlinkSync(join(dir, 'a.txt'), join(dir, 'handoff.md'))
+      const before = readFileSync(join(dir, 'a.txt'), 'utf8')
+      const sym = await write({
+        confirmed: true, markdown: md2, json: json2,
+        expectedExisting: { 'handoff.md': sha(before), 'bikinpakeai-handoff.v3.json': sha(json2) },
+      })
+      expect(sym.status).toBe(409)
+      expect(readFileSync(join(dir, 'a.txt'), 'utf8')).toBe(before)
+      unlinkSync(join(dir, 'handoff.md'))
+    } finally {
+      wb.stop()
+    }
+  })
+})

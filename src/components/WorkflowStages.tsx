@@ -174,6 +174,19 @@ export function DevelopmentWorkspace({
   const [artifact, setArtifact] = useState<string | null>(null)
   const [stackOpen, setStackOpen] = useState(false)
   const [importError, setImportError] = useState('')
+  const [writePreview, setWritePreview] = useState<{
+    ctxId: string
+    runId: string
+    handoffDigest: string
+    repoId: string
+    repoName: string
+    repoHead: string
+    markdown: string
+    json: string
+    expectedExisting: Record<string, string | null>
+    existing: { name: string; exists: boolean; sha256: string | null; refused?: string }[]
+  } | null>(null)
+  const [writeError, setWriteError] = useState('')
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
@@ -336,6 +349,81 @@ export function DevelopmentWorkspace({
       `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
     )
   }
+  // Explicit handoff write (PR #18): preview first (destination +
+  // existing digests), write only on the confirm click. The bridge
+  // capability is operator-authorized; manual download stays above.
+  const prepareWrite = () => {
+    setWriteError('')
+    if (!bridge.repo?.capabilities?.handoffWrite) {
+      setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
+      return
+    }
+    const handoff = validatedHandoff()
+    if (!handoff) return
+    const existing = bridge.repo.handoffFiles ?? []
+    const expectedExisting: Record<string, string | null> = {}
+    for (const name of [HANDOFF_MARKDOWN_FILENAME, HANDOFF_FILENAME]) {
+      const meta = existing.find((f) => f.name === name)
+      expectedExisting[name] = meta?.exists ? meta.sha256 : null
+    }
+    setWritePreview({
+      ctxId: handoff.ctxId,
+      runId: handoff.run.runId,
+      handoffDigest: handoff.run.handoffDigest,
+      repoId: bridge.repo.repoId,
+      repoName: bridge.repo.repoName,
+      repoHead: bridge.repo.head,
+      markdown: renderHandoffMarkdown(handoff),
+      json: JSON.stringify(handoff, null, 2),
+      expectedExisting,
+      existing: existing.map((f) => ({
+        name: f.name, exists: f.exists, sha256: f.sha256, refused: f.refused,
+      })),
+    })
+  }
+  const confirmWrite = async () => {
+    const preview = writePreview
+    if (!preview) return
+    const stale =
+      !mounted.current ||
+      latestImport.current.project !== project ||
+      specIdentityOf(latestImport.current.specInput).ctxId !== preview.ctxId ||
+      bridge.repo?.repoId !== preview.repoId ||
+      bridge.repo?.head !== preview.repoHead ||
+      !bridge.repo?.capabilities?.handoffWrite ||
+      [HANDOFF_MARKDOWN_FILENAME, HANDOFF_FILENAME].some((name) => {
+        const meta = bridge.repo?.handoffFiles?.find((f) => f.name === name)
+        return (meta?.exists ? meta.sha256 : null) !== preview.expectedExisting[name]
+      })
+    if (stale) {
+      setWritePreview(null)
+      setWriteError('Write preview is stale (spec, repository, or existing handoff files changed) — preview again before writing.')
+      return
+    }
+    const generation = exportGuard.current.begin(project)
+    const result = await bridge.writeHandoff({
+      markdown: preview.markdown,
+      json: preview.json,
+      expectedExisting: preview.expectedExisting,
+    })
+    if (!mounted.current) return
+    if (!result.ok) {
+      setWritePreview(null)
+      setWriteError(result.error ?? 'Handoff write failed — nothing was confirmed written; download instead.')
+      void bridge.refresh()
+      return
+    }
+    setWritePreview(null)
+    setWriteError('')
+    if (
+      exportGuard.current.isCurrent(generation, project) &&
+      specIdentityOf(latestImport.current.specInput).ctxId === preview.ctxId
+    ) {
+      const handoff = JSON.parse(preview.json)
+      onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff))
+    }
+    notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.ctxId}, ${shortRunId(preview.runId)})`)
+  }
   const importContextOf = (
     state: typeof latestImport.current,
   ): ResultImportContext => {
@@ -464,6 +552,65 @@ export function DevelopmentWorkspace({
             <Braces size={13} />
             Download {HANDOFF_FILENAME}
           </button>
+          <button
+            type="button"
+            className="secondary-btn full-width"
+            disabled={!bridge.repo?.capabilities?.handoffWrite || bridge.busy}
+            onClick={prepareWrite}
+          >
+            <Upload size={13} />
+            Write handoff to repository…
+          </button>
+          {!bridge.repo?.capabilities?.handoffWrite && (
+            <p className="handoff-note">
+              Repository write needs the bridge started with{' '}
+              <code>--allow-handoff-write</code>; copy/download above
+              always work.
+            </p>
+          )}
+          {writePreview && (
+            <div className="handoff-note" role="alert">
+              <strong>Write handoff to {writePreview.repoName}?</strong>{' '}
+              Destination: repository root · {writePreview.ctxId} ·{' '}
+              {shortRunId(writePreview.runId)} · digest{' '}
+              {writePreview.handoffDigest.slice(0, 19)}…
+              {writePreview.existing.map((f) => (
+                <span key={f.name}>
+                  <br />
+                  <code>{f.name}</code>:{' '}
+                  {f.refused
+                    ? f.refused
+                    : f.exists
+                      ? `exists (sha ${f.sha256?.slice(0, 8)}) — will be overwritten`
+                      : 'does not exist — will be created'}
+                </span>
+              ))}
+              <br />
+              Nothing else is written and nothing is executed.
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                disabled={bridge.busy}
+                onClick={() => void confirmWrite()}
+              >
+                {writePreview.existing.some((f) => f.exists)
+                  ? 'Confirm overwrite'
+                  : 'Confirm write'}
+              </button>
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                onClick={() => setWritePreview(null)}
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+          {writeError && (
+            <p className="handoff-note import-error" role="alert">
+              {writeError}
+            </p>
+          )}
           <button
             type="button"
             className="secondary-btn full-width"

@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write remains RFC. Written for M2
+Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write implemented (M3 PR #18)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write is a separate operator-authorized capability (`--allow-handoff-write`, off by default). Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -81,7 +81,7 @@ PR #9; the security contract below is not.
 | Repository scope | Exactly one bound repository per bridge process, chosen by the user at startup or pairing. All file access is confined to that repository root (canonicalized, symlink escapes rejected). |
 | Filesystem | No unrestricted filesystem API. Reads are limited to: git metadata, working-tree status/diff summaries, the result file, and explicitly allowlisted paths. |
 | Execution | No arbitrary command execution endpoint. No automatic trust of commands found in task/result files. No automatic dependency installation. |
-| Writes | Read-only in the first slice. Later writes are limited to named artifacts inside the repo (handoff files) and require the same pairing; the bridge never commits, pushes, or modifies source files on its own. |
+| Writes | Read-only by default. The one write capability (PR #18) is separately authorized by the operator at startup (`--allow-handoff-write`); pairing never grants it. It writes only `handoff.md` + `bikinpakeai-handoff.v3.json` at the bound repo root, only on an explicit confirmed request bound to the previewed existing-file digests, content must validate as a digest-consistent v3 handoff whose markdown is exactly its render, symlinked/non-regular destinations are refused, each file lands by atomic rename (pair rolled back on mid-write failure). The bridge never commits, pushes, executes, or modifies source files. Manual copy/download remains permanent. |
 | State honesty | Connected / disconnected / stale are distinct, visible states. A disconnected bridge must never leave "Live"-looking UI behind. |
 
 ## Vertical slices
@@ -123,10 +123,16 @@ Start bridge → pair → bind repo → show branch → show HEAD
   (`/api/repo/commit-diff?sha=<head>&base=<base|none>`; legacy v1
   omits `base` for the single-commit diff), and a mismatch is shown
   with the differing paths instead of earning the label.
-- Handoff write (not yet implemented; bridge stays read-only):
+- Handoff write (PR #18, implemented as a separate capability):
   workspace may ask the bridge to write `handoff.md` /
-  `bikinpakeai-handoff.v3.json` into the bound repo (named files only,
-  overwrite is explicit and visible).
+  `bikinpakeai-handoff.v3.json` into the bound repo root — named
+  files only, preview of destination + existing digests first,
+  overwrite only with the previewed digests (a change since preview
+  conflicts with 409), atomic rename per file. Without
+  `--allow-handoff-write` the endpoint refuses (403) even paired.
+  Handoff files are transport, like the result file: excluded from
+  dirty/changed-files/diff so writing one cannot dirty the evidence
+  pin.
 - Implementation notes (PR #11): the bridge watches the repo root
   (`fs.watch`, debounced, version counter on repo state) and every
   state poll recomputes result-file metadata (size/mtime/sha256), so

@@ -89,6 +89,13 @@ Rules:
   only when no v3 file exists) and excludes both from dirty/diff. A
   refused v3 file (symlink/non-regular) fails closed — never a
   fallback to v1 — and a refused v1 surfaces instead of reading absent.
+- Export paths: copy prompt, download `handoff.md` / JSON (permanent
+  manual path), or — only when the bridge operator started it with
+  `--allow-handoff-write` — explicit write of both files into the
+  bound repository root after a destination/digest preview and a
+  confirm click (PR #18, docs/LOCAL-BRIDGE.md). The written JSON is
+  byte-identical to the download; the bridge re-validates it and
+  requires the markdown to be exactly its render.
 - Evidence pins bind `runId`/`baseCommit`/`headCommit`/digests for v3
   results (see EVIDENCE-MODEL.md). On snapshot import, pin provenance
   is cross-checked: `run-v3` requires all five binding fields valid,

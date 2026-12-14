@@ -71,6 +71,14 @@ export type BridgeConnection = {
   /** Last bridge preview probe (session only, cleared on disconnect). */
   previewProbe: PreviewProbe | null
   probePreview: (url: string) => Promise<void>
+  /** Explicit handoff write (PR #18): only when the bridge operator
+   * enabled the capability; expectedExisting carries the digests
+   * the user previewed, so an unseen change conflicts (409). */
+  writeHandoff: (input: {
+    markdown: string
+    json: string
+    expectedExisting: Record<string, string | null>
+  }) => Promise<{ ok: boolean; error?: string }>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<RepoState | null>
@@ -541,6 +549,43 @@ export function useBridgeConnection(
     }
   }, [])
 
+  const writeHandoff = useCallback(
+    async (input: {
+      markdown: string
+      json: string
+      expectedExisting: Record<string, string | null>
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const active = session.current
+      if (!active) return { ok: false, error: 'Connect the bridge before writing the handoff.' }
+      setBusy(true)
+      try {
+        const res = await fetch(`${active.baseUrl}/api/handoff/write`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          // The confirm click in Development is the explicit action;
+          // the bridge re-checks capability, content, and digests.
+          body: JSON.stringify({ confirmed: true, ...input }),
+        })
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen)
+          return { ok: false, error: 'Bridge session changed during the write — check the repository files before retrying.' }
+        if (!res.ok)
+          return { ok: false, error: body?.error ?? `handoff write failed (${res.status})` }
+        if (body?.repo) observe(body.repo as RepoState)
+        setError('')
+        return { ok: true }
+      } catch {
+        return { ok: false, error: 'Could not reach the bridge to write the handoff — download it instead.' }
+      } finally {
+        if (session.current?.gen === active.gen) setBusy(false)
+      }
+    },
+    [observe],
+  )
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -630,6 +675,7 @@ export function useBridgeConnection(
     fetchStrictSnapshot,
     previewProbe,
     probePreview,
+    writeHandoff,
     connect,
     disconnect,
     refresh,
@@ -668,13 +714,16 @@ export function BridgePanel({
       : null
   return (
     <div className="bridge-panel">
-      <div className="section-eyebrow section-gap">LOCAL BRIDGE (READ-ONLY · RESULT WATCHING)</div>
+      <div className="section-eyebrow section-gap">LOCAL BRIDGE ({repo?.capabilities?.handoffWrite ? 'READ-ONLY + HANDOFF WRITE' : 'READ-ONLY'} · RESULT WATCHING)</div>
       {!repo ? (
         <>
           <p className="handoff-note">
             Run <code>bun bridge/bridge.ts --repo &lt;path&gt;</code> in your
-            repository, then pair with the code it prints. Manual
-            export/import keeps working without it.
+            repository, then pair with the code it prints. Add{' '}
+            <code>--allow-handoff-write</code> only if the workspace may
+            write the handoff files into the repository root on your
+            explicit confirmation. Manual export/import keeps working
+            without it.
           </p>
           <label className="bridge-field">
             Bridge URL
