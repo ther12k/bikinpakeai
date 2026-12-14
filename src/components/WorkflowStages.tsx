@@ -51,7 +51,12 @@ import {
   validateHandoff,
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
+  RESULT_FILENAME,
+  RESULT_FILENAME_V1,
+  type ExportedRunRecord,
+  type HandoffV3,
 } from '../handoff-contract'
+import { shortRunId } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
 import { copyAgentPrompt } from '../clipboard'
 import { projectKey } from '../storage-keys'
@@ -59,6 +64,7 @@ import {
   applyResultImport,
   implTaskId,
   runBadge,
+  runBindingLabel,
   type AppliedResult,
   type ImportedResult,
 } from '../result-import'
@@ -127,6 +133,7 @@ export function DevelopmentWorkspace({
   importedResult,
   bridge,
   handoffCtx,
+  handoffRun,
   agent,
   setAgent,
   stack,
@@ -141,7 +148,10 @@ export function DevelopmentWorkspace({
   importedResult: ImportedResult | null
   bridge: BridgeConnection
   handoffCtx: string
-  onExportHandoff: (ctxId: string) => void
+  /** Last exported run binding; a v3 result must answer this exact
+   * export when it matches the current spec ctx. */
+  handoffRun: ExportedRunRecord | null
+  onExportHandoff: (ctxId: string, run: ExportedRunRecord) => void
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
   setTasks: (tasks: boolean[]) => void
@@ -189,6 +199,10 @@ export function DevelopmentWorkspace({
       })),
       screens,
       settings,
+      // Bridge-observed identity when connected; explicit nulls in the
+      // handoff when not (unknown/new repo is stated, not omitted).
+      repositoryId: bridge.repo?.repoId ?? null,
+      baseCommit: bridge.repo?.head ?? null,
     })
     // Gate both downloads on the contract: e.g. a board task id colliding
     // with a generated impl-* id would make the result file ambiguous.
@@ -199,6 +213,13 @@ export function DevelopmentWorkspace({
     }
     return handoff
   }
+  const exportedRunRecord = (handoff: HandoffV3): ExportedRunRecord => ({
+    ctxId: handoff.ctxId,
+    runId: handoff.run.runId,
+    specDigest: handoff.run.specDigest,
+    handoffDigest: handoff.run.handoffDigest,
+    baseCommit: handoff.run.baseCommit,
+  })
   const copyPrompt = async () => {
     const handoff = validatedHandoff()
     if (!handoff) return
@@ -206,10 +227,15 @@ export function DevelopmentWorkspace({
     const copied = await copyAgentPrompt({
       text: renderHandoffMarkdown(handoff),
       ctxId: handoff.ctxId,
-      onExportHandoff,
+      run: exportedRunRecord(handoff),
+      onExportHandoff: (ctxId, run) => {
+        if (run) onExportHandoff(ctxId, run)
+      },
     })
     if (copied) {
-      notify(`Copied agent prompt (${handoff.ctxId}) — paste it into ${agent}`)
+      notify(
+        `Copied agent prompt (${handoff.ctxId}, ${shortRunId(handoff.run.runId)}) — paste it into ${agent}`,
+      )
     } else {
       notify('Clipboard unavailable — download handoff.md instead')
     }
@@ -228,29 +254,43 @@ export function DevelopmentWorkspace({
     link.click()
     // Deferred revoke: Safari/Firefox may cancel the download otherwise.
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    onExportHandoff(handoff.ctxId)
-    notify(`Exported ${link.download} (${handoff.ctxId})`)
+    onExportHandoff(handoff.ctxId, exportedRunRecord(handoff))
+    notify(
+      `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
+    )
   }
-  const currentCtxId = () =>
+  // ctxId/specDigest are deterministic for the current spec (the fresh
+  // runId each build mints is discarded here — only exports persist it).
+  const currentHandoff = () =>
     buildHandoff({
       project, template, agent, branch, stack, plan, boardTasks,
       implementationTasks: implementationTasks.map((name, i) => ({
         name, done: Boolean(tasks[i]),
       })),
       screens, settings,
-    }).ctxId
+    })
+  const currentCtxId = () => currentHandoff().ctxId
   const importResult = async (file: File) => {
     if (file.size > 2 * 1024 * 1024) {
       setImportError('Result file is larger than 2 MB — trim verification output and re-import.')
       notify('Result import rejected — nothing changed')
       return
     }
+    const current = currentHandoff()
+    // The stored exported run binds only while it answers the current
+    // spec; after a spec change the ctx/specDigest checks reject stale
+    // results and a fresh export mints the next run.
+    const storedRun =
+      handoffRun && handoffRun.ctxId === current.ctxId ? handoffRun : null
     const applied = applyResultImport({
       text: await file.text(),
       // Bind to the CURRENT spec hash only. The stored exported ctx may
       // predate a plan change (same task ids, new content) — accepting
       // it would let a stale result pass the new plan (Dot P1).
-      expectedCtxId: currentCtxId(),
+      expectedCtxId: current.ctxId,
+      expectedSpecDigest: current.run.specDigest,
+      expectedRunId: storedRun?.runId,
+      expectedHandoffDigest: storedRun?.handoffDigest,
       projectName: project,
       boardTaskIds: boardTasks.map((t) => t.id),
       implementation: tasks,
@@ -307,7 +347,9 @@ export function DevelopmentWorkspace({
           <div className="section-eyebrow section-gap">AGENT HANDOFF</div>
           <p className="handoff-note">
             Export the approved plan, tasks, and design for {agent}. The agent
-            replies with <code>bikinpakeai-result.v1.json</code>.
+            replies with <code>{RESULT_FILENAME}</code> echoing the run
+            binding (legacy <code>{RESULT_FILENAME_V1}</code> still imports,
+            labeled legacy).
           </p>
           <button
             type="button"
@@ -331,7 +373,7 @@ export function DevelopmentWorkspace({
             onClick={() => exportHandoff('json')}
           >
             <Braces size={13} />
-            Download bikinpakeai-handoff.v1.json
+            Download {HANDOFF_FILENAME}
           </button>
           <button
             type="button"
@@ -339,7 +381,7 @@ export function DevelopmentWorkspace({
             onClick={() => resultInput.current?.click()}
           >
             <Upload size={13} />
-            Import bikinpakeai-result.v1.json
+            Import {RESULT_FILENAME}
           </button>
           <input
             ref={resultInput}
@@ -356,7 +398,8 @@ export function DevelopmentWorkspace({
           {importedResult ? (
             <p className="handoff-note" role="status">
               Agent-reported result attached: {importedResult.agent.name} ·{' '}
-              {importedResult.status} · {importedResult.ctxId}
+              {importedResult.status} · {importedResult.ctxId} ·{' '}
+              {runBindingLabel(importedResult)}
               {importedResult.commit
                 ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
                 : ' · no commit'}

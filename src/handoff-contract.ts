@@ -1,19 +1,52 @@
-// Structured handoff contract v1 (M1 Task 3).
+// Structured handoff contract v3 (M3 PR #16) with legacy v1 read support.
 // Development export emits two files for an external coding agent
 // (Pi, Claude Code, Codex, OpenCode):
 //   - handoff.md                  human/agent-readable prompt
-//   - bikinpakeai-handoff.v1.json machine contract (this module)
-// The agent replies with bikinpakeai-result.v1.json, validated here and
-// imported by Development/Testing in M1 Task 4. See docs/HANDOFF-CONTRACT.md.
+//   - bikinpakeai-handoff.v3.json machine contract (this module)
+// The agent replies with bikinpakeai-result.v3.json echoing the run
+// binding (runId + spec/handoff digests + base/head commits), validated
+// here and imported by Development/Testing. v1 handoff/result files
+// remain readable/importable as legacy provenance — never upgraded.
+// There is no contract v2 (2 is the project snapshot schema).
+// See docs/HANDOFF-CONTRACT.md and src/run-contract.ts.
 
 import type { BoardTask, ProjectPlan } from './planning'
 import type { DesignSettings, ProjectTemplate, Screen } from './model'
+import {
+  digestOf,
+  generateRunId,
+  isCommitSha,
+  isDigest,
+  isNullableCommit,
+  isRunId,
+  type HandoffRunBinding,
+  type ResultRunBinding,
+} from './run-contract'
+
+export type {
+  ExportedRunRecord,
+  HandoffRunBinding,
+  ResultRunBinding,
+  RunProvenance,
+} from './run-contract'
+export { runProvenanceOf } from './run-contract'
 
 export const HANDOFF_KIND = 'bikinpakeai-handoff'
 export const RESULT_KIND = 'bikinpakeai-result'
-export const HANDOFF_SCHEMA_VERSION = 1
-export const HANDOFF_FILENAME = 'bikinpakeai-handoff.v1.json'
-export const RESULT_FILENAME = 'bikinpakeai-result.v1.json'
+/** Current contract version emitted by buildHandoff. */
+export const HANDOFF_SCHEMA_VERSION = 3
+export const RESULT_SCHEMA_VERSION = 3
+export const HANDOFF_SCHEMA_VERSION_V3 = 3
+export const RESULT_SCHEMA_VERSION_V3 = 3
+/** Legacy contract version, still accepted on read/import. */
+export const HANDOFF_SCHEMA_VERSION_V1 = 1
+export const RESULT_SCHEMA_VERSION_V1 = 1
+export const HANDOFF_FILENAME = 'bikinpakeai-handoff.v3.json'
+export const RESULT_FILENAME = 'bikinpakeai-result.v3.json'
+export const HANDOFF_FILENAME_V3 = HANDOFF_FILENAME
+export const RESULT_FILENAME_V3 = RESULT_FILENAME
+export const HANDOFF_FILENAME_V1 = 'bikinpakeai-handoff.v1.json'
+export const RESULT_FILENAME_V1 = 'bikinpakeai-result.v1.json'
 export const HANDOFF_MARKDOWN_FILENAME = 'handoff.md'
 
 export type HandoffTask = {
@@ -28,9 +61,7 @@ export type HandoffTask = {
   source?: string
 }
 
-export type HandoffV1 = {
-  kind: typeof HANDOFF_KIND
-  schemaVersion: typeof HANDOFF_SCHEMA_VERSION
+type HandoffBody = {
   ctxId: string
   exportedAt: string
   project: { id: string; name: string; template: ProjectTemplate }
@@ -47,10 +78,21 @@ export type HandoffV1 = {
   result: { filename: string; contract: string }
 }
 
+export type HandoffV1 = {
+  kind: typeof HANDOFF_KIND
+  schemaVersion: typeof HANDOFF_SCHEMA_VERSION_V1
+} & HandoffBody
+
+export type HandoffV3 = {
+  kind: typeof HANDOFF_KIND
+  schemaVersion: typeof HANDOFF_SCHEMA_VERSION_V3
+  run: HandoffRunBinding
+} & HandoffBody
+
+export type Handoff = HandoffV1 | HandoffV3
+
 export type ResultTaskStatus = 'done' | 'in-progress' | 'blocked' | 'skipped'
-export type ResultV1 = {
-  kind: typeof RESULT_KIND
-  schemaVersion: typeof HANDOFF_SCHEMA_VERSION
+type ResultBody = {
   ctxId: string
   project: { name: string }
   agent: { name: string }
@@ -68,6 +110,19 @@ export type ResultV1 = {
   notes: string[]
 }
 
+export type ResultV1 = {
+  kind: typeof RESULT_KIND
+  schemaVersion: typeof RESULT_SCHEMA_VERSION_V1
+} & ResultBody
+
+export type ResultV3 = {
+  kind: typeof RESULT_KIND
+  schemaVersion: typeof RESULT_SCHEMA_VERSION_V3
+  run: ResultRunBinding
+} & ResultBody
+
+export type Result = ResultV1 | ResultV3
+
 export type Validation<T> =
   | { ok: true; value: T }
   | { ok: false; errors: string[] }
@@ -78,6 +133,7 @@ export const slugify = (name: string) =>
   name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'
 
 // FNV-1a 32-bit: stable across runs/platforms, no async crypto needed.
+// ctxId semantics are unchanged from v1; v3 adds SHA-256 digests on top.
 function fnv1a(text: string): string {
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
@@ -99,11 +155,52 @@ export type HandoffInput = {
   screens: Screen[]
   settings: DesignSettings
   exportedAt?: Date
+  /** Injectable for tests/fixtures; default: a fresh unique runId. */
+  runId?: string
+  /** Bridge-observed repository identity when known, else null. */
+  repositoryId?: string | null
+  /** Bridge-observed HEAD the run starts from when known, else null
+   * (unknown or brand-new repository — stated explicitly, not omitted). */
+  baseCommit?: string | null
+}
+
+/** The spec object both ctxId (FNV) and run.specDigest (SHA-256) bind:
+ * project/repository/plan/tasks/implementation/design, with volatile
+ * progress (task status) stripped. Agent preference is excluded. */
+function specFromBody(body: {
+  project: HandoffBody['project']
+  repository: HandoffBody['repository']
+  plan: HandoffBody['plan']
+  tasks: HandoffTask[]
+  implementation: HandoffTask[]
+  design: HandoffBody['design']
+}) {
+  return {
+    project: body.project,
+    repository: body.repository,
+    plan: body.plan,
+    tasks: body.tasks.map(({ status: _s, ...t }) => t),
+    implementation: body.implementation.map(({ status: _s, ...t }) => t),
+    design: body.design,
+  }
+}
+
+/** Recompute the specDigest a v3 handoff must carry, from its fields. */
+export function handoffSpecDigest(handoff: HandoffV3): string {
+  return digestOf(specFromBody(handoff))
+}
+
+/** Recompute the handoffDigest: canonical handoff content excluding
+ * `exportedAt` (re-export time) and `run.handoffDigest` itself. */
+export function handoffContentDigest(handoff: HandoffV3): string {
+  const { exportedAt: _exportedAt, run, ...rest } = handoff
+  const { handoffDigest: _handoffDigest, ...runRest } = run
+  return digestOf({ ...rest, run: runRest })
 }
 
 const STACK_LABELS = ['Frontend', 'Services', 'Database', 'Styling']
 
-export function buildHandoff(input: HandoffInput): HandoffV1 {
+export function buildHandoff(input: HandoffInput): HandoffV3 {
   const tasks: HandoffTask[] = input.boardTasks.map((t) => ({
     id: t.id,
     title: t.title,
@@ -151,41 +248,63 @@ export function buildHandoff(input: HandoffInput): HandoffV1 {
   // ctxId is a content hash of the spec: identical project state exports
   // the same id, so a result file can be matched to the exact handoff it
   // answers. Agent preference is excluded — switching Pi/Claude Code does
-  // not change the spec.
-  const { agent: _agent, ...specBody } = body
-  // Volatile progress (board status, impl done) is NOT spec: importing a
-  // result flips those, and re-import must stay idempotent. Everything
-  // else — plan, task content/ids, design, stack, branch — binds the ctx,
-  // so a result for plan A cannot pass a changed plan B with the same ids.
-  const spec = {
-    ...specBody,
-    tasks: specBody.tasks.map(({ status: _s, ...t }) => t),
-    implementation: specBody.implementation.map(({ status: _s, ...t }) => t),
-  }
+  // not change the spec. Volatile progress (board status, impl done) is
+  // NOT spec: importing a result flips those, and re-import must stay
+  // idempotent. Everything else — plan, task content/ids, design, stack,
+  // branch — binds the ctx, so a result for plan A cannot pass a changed
+  // plan B with the same ids. run.specDigest binds the same spec object
+  // with SHA-256; runId is unique per export even for an unchanged spec.
+  const spec = specFromBody(body)
   const ctxId = `ctx-${fnv1a(JSON.stringify(spec))}`
-  return {
-    kind: HANDOFF_KIND,
-    schemaVersion: HANDOFF_SCHEMA_VERSION,
+  const exportedAt = (input.exportedAt ?? new Date()).toISOString()
+  const runId = input.runId ?? generateRunId()
+  const specDigest = digestOf(spec)
+  const baseCommit = input.baseCommit ?? null
+  const instructions = [
+    `You are implementing "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId}).`,
+    `Read ${HANDOFF_FILENAME} for the machine-readable task list; task ids are stable — report results against them.`,
+    'Implement the tasks in order, keeping changes scoped to the approved plan and design screens.',
+    'Run the project verification (typecheck, tests, build) and record every command with its real result.',
+    `Write ${RESULT_FILENAME} in the repository root with kind "${RESULT_KIND}", schemaVersion ${RESULT_SCHEMA_VERSION_V3}, and ctxId "${ctxId}".`,
+    `Echo the run binding exactly: run.runId "${runId}", run.specDigest "${specDigest}", run.handoffDigest copied from run.handoffDigest in ${HANDOFF_FILENAME}, and run.baseCommit ${baseCommit === null ? 'null' : `"${baseCommit}"`}. Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).`,
+    'In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.',
+    'Never claim a task or check passed without having run it; report partial/failed honestly.',
+  ]
+  const draft = {
+    kind: HANDOFF_KIND as typeof HANDOFF_KIND,
+    schemaVersion: HANDOFF_SCHEMA_VERSION_V3 as typeof HANDOFF_SCHEMA_VERSION_V3,
     ctxId,
-    exportedAt: (input.exportedAt ?? new Date()).toISOString(),
+    run: {
+      runId,
+      projectId: body.project.id,
+      repositoryId: input.repositoryId ?? null,
+      specDigest,
+      baseCommit,
+      createdAt: exportedAt,
+    },
     ...body,
-    instructions: [
-      `You are implementing "${input.project}" from a bikinpakeai handoff (${ctxId}).`,
-      `Read ${HANDOFF_FILENAME} for the machine-readable task list; task ids are stable — report results against them.`,
-      'Implement the tasks in order, keeping changes scoped to the approved plan and design screens.',
-      'Run the project verification (typecheck, tests, build) and record every command with its real result.',
-      `Write ${RESULT_FILENAME} in the repository root with kind "${RESULT_KIND}", schemaVersion ${HANDOFF_SCHEMA_VERSION}, and ctxId "${ctxId}".`,
-      'In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.',
-      'Never claim a task or check passed without having run it; report partial/failed honestly.',
-    ],
+    instructions,
     result: {
       filename: RESULT_FILENAME,
-      contract: 'docs/HANDOFF-CONTRACT.md (bikinpakeai-result v1)',
+      contract: 'docs/HANDOFF-CONTRACT.md (bikinpakeai-result v3)',
+    },
+  }
+  return {
+    ...draft,
+    exportedAt,
+    run: {
+      runId: draft.run.runId,
+      projectId: draft.run.projectId,
+      repositoryId: draft.run.repositoryId,
+      specDigest,
+      handoffDigest: digestOf(draft),
+      baseCommit,
+      createdAt: exportedAt,
     },
   }
 }
 
-export function renderHandoffMarkdown(h: HandoffV1): string {
+export function renderHandoffMarkdown(h: Handoff): string {
   const taskLines = (list: HandoffTask[]) =>
     list.length
       ? list
@@ -199,10 +318,22 @@ export function renderHandoffMarkdown(h: HandoffV1): string {
           )
           .join('\n')
       : '- (none)'
+  const isV3 = h.schemaVersion === HANDOFF_SCHEMA_VERSION_V3
   return [
     `# Handoff: ${h.project.name} (${h.ctxId})`,
     '',
     `Exported ${h.exportedAt} from bikinpakeai. Preferred agent: ${h.agent.preferred} (supported: ${h.agent.supported.join(', ')}).`,
+    ...(isV3
+      ? [
+          '',
+          '## Run binding (echo exactly in the result file)',
+          `- runId: \`${h.run.runId}\``,
+          `- specDigest: \`${h.run.specDigest}\``,
+          `- handoffDigest: \`${h.run.handoffDigest}\``,
+          `- baseCommit: ${h.run.baseCommit === null ? 'null' : `\`${h.run.baseCommit}\``}`,
+          '- headCommit: the commit sha you produce, or null if uncommitted',
+        ]
+      : []),
     '',
     '## Repository',
     `- Suggested slug: \`${h.repository.suggestedSlug}\`, branch \`${h.repository.branch}\``,
@@ -229,12 +360,12 @@ export function renderHandoffMarkdown(h: HandoffV1): string {
     '## Instructions',
     ...h.instructions.map((line, i) => `${i + 1}. ${line}`),
     '',
-    `Machine contract: \`${HANDOFF_FILENAME}\`. Reply with \`${RESULT_FILENAME}\` (see docs/HANDOFF-CONTRACT.md).`,
+    `Machine contract: \`${isV3 ? HANDOFF_FILENAME : HANDOFF_FILENAME_V1}\`. Reply with \`${h.result.filename}\` (see docs/HANDOFF-CONTRACT.md).`,
     '',
   ].join('\n')
 }
 
-// --- Validation (result files are untrusted input) ---
+// --- Validation (handoff/result files are untrusted input) ---
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
@@ -252,18 +383,49 @@ function checkEnvelope(
   }
   if (value.kind !== kind)
     errors.push(`kind must be "${kind}", got ${JSON.stringify(value.kind)}`)
-  if (value.schemaVersion !== HANDOFF_SCHEMA_VERSION)
+  if (value.schemaVersion === 2)
+    // No v2 handoff/result contract was ever shipped; 2 is the project
+    // snapshot/store schema. Reject clearly instead of guessing.
     errors.push(
-      `schemaVersion must be ${HANDOFF_SCHEMA_VERSION}, got ${JSON.stringify(value.schemaVersion)}`,
+      'schemaVersion 2 is not a handoff/result contract version (2 is the project snapshot schema); expected 3, or 1 for a legacy file',
+    )
+  else if (
+    value.schemaVersion !== HANDOFF_SCHEMA_VERSION_V1 &&
+    value.schemaVersion !== HANDOFF_SCHEMA_VERSION_V3
+  )
+    errors.push(
+      `schemaVersion must be ${HANDOFF_SCHEMA_VERSION_V3} (or ${HANDOFF_SCHEMA_VERSION_V1} legacy), got ${JSON.stringify(value.schemaVersion)}`,
     )
   if (!isNonEmptyString(value.ctxId)) errors.push('ctxId must be a non-empty string')
   return value
 }
 
-export function validateResult(value: unknown): Validation<ResultV1> {
+/** Shared run-binding field checks. `label` is 'run' in both files. */
+function checkRunFields(
+  run: Record<string, unknown>,
+  errors: string[],
+  fields: ('runId' | 'specDigest' | 'handoffDigest' | 'baseCommit')[],
+) {
+  for (const field of fields) {
+    if (field === 'runId' && !isRunId(run.runId))
+      errors.push('run.runId must be "run-<uuid>"')
+    if (
+      (field === 'specDigest' || field === 'handoffDigest') &&
+      !isDigest(run[field])
+    )
+      errors.push(`run.${field} must be "sha256:<64 hex chars>"`)
+    if (field === 'baseCommit' && !isNullableCommit(run.baseCommit))
+      errors.push(
+        'run.baseCommit must be present as null (unknown/new repo) or a 7-40 hex commit sha',
+      )
+  }
+}
+
+export function validateResult(value: unknown): Validation<Result> {
   const errors: string[] = []
   const root = checkEnvelope(value, RESULT_KIND, errors)
   if (!root) return { ok: false, errors }
+  const isV3 = root.schemaVersion === RESULT_SCHEMA_VERSION_V3
   if (!isRecord(root.project) || !isNonEmptyString(root.project.name))
     errors.push('project.name must be a non-empty string')
   if (!isRecord(root.agent) || !isNonEmptyString(root.agent.name))
@@ -298,8 +460,7 @@ export function validateResult(value: unknown): Validation<ResultV1> {
     })
 
   if (root.commit !== null) {
-    if (!isRecord(root.commit) || typeof root.commit.sha !== 'string' ||
-        !/^[0-9a-f]{7,40}$/i.test(root.commit.sha))
+    if (!isRecord(root.commit) || !isCommitSha(root.commit.sha))
       errors.push('commit must be null or { sha: 7-40 hex chars, branch? }')
     else if (root.commit.branch !== undefined && typeof root.commit.branch !== 'string')
       errors.push('commit.branch must be a string')
@@ -332,14 +493,60 @@ export function validateResult(value: unknown): Validation<ResultV1> {
   if (!Array.isArray(root.notes) || root.notes.some((n) => typeof n !== 'string'))
     errors.push('notes must be an array of strings')
 
+  if (isV3) {
+    if (!isRecord(root.run))
+      errors.push(
+        'run must be an object echoing the handoff run binding { runId, specDigest, handoffDigest, baseCommit, headCommit }',
+      )
+    else {
+      checkRunFields(root.run, errors, [
+        'runId',
+        'specDigest',
+        'handoffDigest',
+        'baseCommit',
+      ])
+      if (!isNullableCommit(root.run.headCommit))
+        errors.push(
+          'run.headCommit must be present as null (uncommitted) or a 7-40 hex commit sha',
+        )
+      // Cross-field: headCommit and commit describe the same revision.
+      const head = root.run.headCommit
+      if (isNullableCommit(head)) {
+        if (head === null && root.commit !== null)
+          errors.push(
+            'run.headCommit is null but commit is present; headCommit must equal commit.sha (null exactly when commit is null)',
+          )
+        else if (head !== null && root.commit === null)
+          errors.push(
+            'run.headCommit is set but commit is null; headCommit must be null exactly when commit is null',
+          )
+        else if (
+          head !== null &&
+          isRecord(root.commit) &&
+          isCommitSha(root.commit.sha) &&
+          root.commit.sha.toLowerCase() !== head.toLowerCase()
+        )
+          errors.push(
+            `run.headCommit ${head} must equal commit.sha ${root.commit.sha}`,
+          )
+      }
+    }
+  } else if (root.schemaVersion === RESULT_SCHEMA_VERSION_V1 && root.run !== undefined) {
+    // A legacy file must not carry a run binding it cannot be checked
+    // against; v1 provenance is labeled legacy, never upgraded.
+    errors.push(
+      'run is only valid in schemaVersion 3 results; a legacy v1 result carries no run binding',
+    )
+  }
+
   return errors.length
     ? { ok: false, errors }
-    : { ok: true, value: root as unknown as ResultV1 }
+    : { ok: true, value: root as unknown as Result }
 }
 
 export const MAX_RESULT_BYTES = 2 * 1024 * 1024
 
-export function parseResultJson(text: string): Validation<ResultV1> {
+export function parseResultJson(text: string): Validation<Result> {
   if (new TextEncoder().encode(text).length > MAX_RESULT_BYTES)
     return {
       ok: false,
@@ -371,10 +578,15 @@ const SCREEN_KINDS = [
 // A handoff that validates must be renderable (renderHandoffMarkdown) and
 // answerable: task ids across tasks + implementation form ONE namespace in
 // the result file, so empty/duplicate ids there are ambiguous (Dot P2).
-export function validateHandoff(value: unknown): Validation<HandoffV1> {
+// A v3 handoff must additionally be digest-consistent: specDigest and
+// handoffDigest are recomputed from the content, so a tampered or
+// hand-edited handoff is rejected instead of binding a run to a spec
+// nobody exported.
+export function validateHandoff(value: unknown): Validation<Handoff> {
   const errors: string[] = []
   const root = checkEnvelope(value, HANDOFF_KIND, errors)
   if (!root) return { ok: false, errors }
+  const isV3 = root.schemaVersion === HANDOFF_SCHEMA_VERSION_V3
   if (!isIsoDateTime(root.exportedAt))
     errors.push('exportedAt must be an ISO date string')
 
@@ -477,12 +689,71 @@ export function validateHandoff(value: unknown): Validation<HandoffV1> {
 
   if (!isRecord(root.result)) errors.push('result must be an object')
   else {
-    if (root.result.filename !== RESULT_FILENAME)
-      errors.push(`result.filename must be "${RESULT_FILENAME}"`)
+    const expectedFilename = isV3
+      ? RESULT_FILENAME
+      : root.schemaVersion === HANDOFF_SCHEMA_VERSION_V1
+        ? RESULT_FILENAME_V1
+        : null
+    if (expectedFilename !== null && root.result.filename !== expectedFilename)
+      errors.push(`result.filename must be "${expectedFilename}"`)
     if (!isNonEmptyString(root.result.contract))
       errors.push('result.contract must be a non-empty string')
   }
+
+  if (isV3) {
+    if (!isRecord(root.run))
+      errors.push(
+        'run must be an object { runId, projectId, repositoryId, specDigest, handoffDigest, baseCommit, createdAt }',
+      )
+    else {
+      checkRunFields(root.run, errors, [
+        'runId',
+        'specDigest',
+        'handoffDigest',
+        'baseCommit',
+      ])
+      if (!isNonEmptyString(root.run.projectId))
+        errors.push('run.projectId must be a non-empty string')
+      else if (
+        isRecord(root.project) &&
+        isNonEmptyString(root.project.id) &&
+        root.run.projectId !== root.project.id
+      )
+        errors.push(
+          `run.projectId "${root.run.projectId}" must match project.id "${root.project.id}"`,
+        )
+      if (
+        root.run.repositoryId !== null &&
+        !isNonEmptyString(root.run.repositoryId)
+      )
+        errors.push('run.repositoryId must be present as null or a non-empty string')
+      if (!isIsoDateTime(root.run.createdAt))
+        errors.push('run.createdAt must be an ISO date string')
+    }
+    // Digest recomputation only on a structurally sound handoff: field
+    // errors above already reject it, and recomputing over malformed
+    // content would only add noise.
+    if (errors.length === 0) {
+      const handoff = root as unknown as HandoffV3
+      if (handoffSpecDigest(handoff) !== handoff.run.specDigest)
+        errors.push(
+          'run.specDigest does not match the handoff spec content (tampered or stale handoff)',
+        )
+      if (handoffContentDigest(handoff) !== handoff.run.handoffDigest)
+        errors.push(
+          'run.handoffDigest does not match the handoff content (tampered or stale handoff)',
+        )
+    }
+  } else if (
+    root.schemaVersion === HANDOFF_SCHEMA_VERSION_V1 &&
+    root.run !== undefined
+  ) {
+    errors.push(
+      'run is only valid in schemaVersion 3 handoffs; a legacy v1 handoff carries no run binding',
+    )
+  }
+
   return errors.length
     ? { ok: false, errors }
-    : { ok: true, value: root as unknown as HandoffV1 }
+    : { ok: true, value: root as unknown as Handoff }
 }

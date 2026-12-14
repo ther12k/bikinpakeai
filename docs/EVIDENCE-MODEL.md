@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9) and result watching + observed diff (PR #11) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains reserved (PR #12 preview probe is transport-only, below). Companion docs:
+Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains reserved (PR #12 preview probe is transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -78,8 +78,21 @@ new-run/old-HEAD pairings) → dirty the matched file set (downgrade).
 
 `ctxId` identifies the approved specification. It does not identify an
 execution: the same spec can be run twice, fail then pass, and a late
-result from run A must not supersede run B. Contract v1.1 (additive,
-backward compatible) adds:
+result from run A must not supersede run B. **Run contract v3
+(PR #16, HANDOFF-CONTRACT.md) implements this binding**: each export
+mints a unique `runId` with `specDigest`/`handoffDigest` (SHA-256 over
+canonical JSON) and an explicit `baseCommit` (bridge-observed HEAD or
+null); the result echoes them plus `headCommit`. Import checks the
+spec digest always and the exact exported run when known, so a stale
+or replayed result cannot satisfy the current run. Repo matching for
+v3 requires `headCommit` to match observed HEAD, explicit
+present-or-null base/head, and rejects `baseCommit == headCommit`
+with claimed changes on a clean tree as contradictory. Evidence pins
+record the run binding + provenance (`run-v3` vs `legacy-v1`); legacy
+v1 results keep matching under the old rules with legacy provenance —
+missing identity is never fabricated. The earlier v1.1 sketch below
+is superseded by v3 (there is no contract v2; 2 is the snapshot
+schema):
 
 | Field | In | Purpose |
 | --- | --- | --- |

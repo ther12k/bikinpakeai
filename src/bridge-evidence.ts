@@ -5,6 +5,14 @@
 // branch switch, or a changed dirty set downgrades to "Agent reported".
 
 import type { ImportedResult } from './result-import'
+import {
+  isDigest,
+  isNullableCommit,
+  isRunId,
+  type RunProvenance,
+} from './run-contract'
+
+export type { RunProvenance }
 
 export type RepoChangedFile = { path: string; status: string }
 
@@ -65,6 +73,16 @@ export type EvidencePin = {
   /** Sorted dirty paths at match time; [] means clean tree. */
   changedPaths: string[]
   observedAt: string
+  /** Run-contract provenance of the matched result. Optional so pins
+   * written before PR #16 stay readable; new pins always set it. */
+  provenance?: RunProvenance
+  /** v3 run binding the pin matched (absent for legacy v1 — missing
+   * identity is shown as missing, never fabricated). */
+  runId?: string
+  baseCommit?: string | null
+  headCommit?: string | null
+  specDigest?: string
+  handoffDigest?: string
 }
 
 const sortedPaths = (files: RepoChangedFile[]) =>
@@ -76,11 +94,52 @@ export const commitMatchesHead = (sha: string, head: string) =>
   /^[0-9a-f]+$/i.test(sha) &&
   head.toLowerCase().startsWith(sha.toLowerCase())
 
+/** Same commit, allowing one side to be a >=7-char prefix of the other. */
+const sameCommit = (a: string, b: string) =>
+  commitMatchesHead(a, b) || commitMatchesHead(b, a)
+
 export function matchResultToRepo(
   result: ImportedResult,
   repo: RepoState,
 ): { matched: boolean; reasons: string[] } {
   const reasons: string[] = []
+  if (result.schemaVersion === 3) {
+    // Run binding must be complete and well-formed before any repo
+    // observation can raise the label. (validateResult enforces this
+    // at import; re-checking here keeps cast/restored state honest.)
+    const run = result.run
+    if (!run || !isRunId(run.runId))
+      reasons.push('v3 result has no valid run.runId — nothing to bind')
+    if (!run || !isDigest(run.specDigest) || !isDigest(run.handoffDigest))
+      reasons.push('v3 result is missing spec/handoff digests — nothing to bind')
+    if (!run || !isNullableCommit(run.baseCommit))
+      reasons.push(
+        'v3 result run.baseCommit must be explicit (null for a new repo, or the base sha)',
+      )
+    if (!run || !isNullableCommit(run.headCommit))
+      reasons.push('v3 result run.headCommit must be explicit (null if uncommitted)')
+    else if (run.headCommit !== null && !commitMatchesHead(run.headCommit, repo.head))
+      reasons.push(
+        `reported headCommit ${run.headCommit.slice(0, 7)} != observed HEAD ${repo.head.slice(0, 7)}`,
+      )
+    // base == head with claimed changes on a clean tree is contradictory:
+    // no commit advanced and no working-tree change explains the files.
+    // (base == head with a dirty tree is ordinary uncommitted work; the
+    // dirty-tree rule below still blocks Repo matched for it.)
+    if (
+      run &&
+      isNullableCommit(run.baseCommit) &&
+      run.baseCommit !== null &&
+      isNullableCommit(run.headCommit) &&
+      run.headCommit !== null &&
+      sameCommit(run.baseCommit, run.headCommit) &&
+      result.changedFiles.length > 0 &&
+      !repo.dirty
+    )
+      reasons.push(
+        'baseCommit equals headCommit but the result claims changed files on a clean tree — contradictory run binding',
+      )
+  }
   if (!result.commit) {
     reasons.push('result reports no commit — nothing to match against HEAD')
     return { matched: false, reasons }
@@ -116,6 +175,19 @@ export function resultId(result: ImportedResult): string {
     result.commit?.branch ?? null,
     result.changedFiles.map((f) => `${f.change}:${f.path}`).sort(),
     result.importedAt,
+    // v3: the run binding is part of the identity — the same content
+    // under a different runId/digests is a different run and can never
+    // inherit this run's pin. Legacy input is unchanged so pins and
+    // strict records written before PR #16 keep matching.
+    ...(result.schemaVersion === 3
+      ? [
+          result.run.runId,
+          result.run.specDigest,
+          result.run.handoffDigest,
+          result.run.baseCommit,
+          result.run.headCommit,
+        ]
+      : []),
   ])
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
@@ -138,6 +210,16 @@ export const createPin = (
   head: repo.head,
   changedPaths: sortedPaths(repo.changedFiles),
   observedAt: repo.observedAt,
+  ...(result.schemaVersion === 3
+    ? {
+        provenance: 'run-v3' as const,
+        runId: result.run.runId,
+        baseCommit: result.run.baseCommit,
+        headCommit: result.run.headCommit,
+        specDigest: result.run.specDigest,
+        handoffDigest: result.run.handoffDigest,
+      }
+    : { provenance: 'legacy-v1' as const }),
 })
 
 /** A pin is current only while the connected repo still matches it. */

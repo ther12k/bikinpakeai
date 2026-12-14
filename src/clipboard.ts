@@ -20,17 +20,20 @@ export async function copyTextToClipboard(
 
 /**
  * Copy the agent prompt and record the handoff as exported ONLY when the
- * copy actually succeeded — a failed copy must not mark the ctx as
- * handed off (the stored handoff ctx gates result expiry messaging).
+ * copy actually succeeded — a failed copy must not mark the ctx/run as
+ * handed off (the stored handoff ctx gates result expiry messaging and
+ * the stored run gates v3 result binding).
  * Extracted from WorkflowStages so the callback contract is testable.
  */
-export async function copyAgentPrompt(input: {
+export async function copyAgentPrompt<R>(input: {
   text: string
   ctxId: string
-  onExportHandoff: (ctxId: string) => void
+  /** Exported run record to persist alongside the ctx (PR #16). */
+  run?: R
+  onExportHandoff: (ctxId: string, run?: R) => void
   clipboard?: Pick<Clipboard, 'writeText'> | undefined
 }): Promise<boolean> {
   const copied = await copyTextToClipboard(input.text, input.clipboard)
-  if (copied) input.onExportHandoff(input.ctxId)
+  if (copied) input.onExportHandoff(input.ctxId, input.run)
   return copied
 }

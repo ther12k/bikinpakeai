@@ -1,4 +1,4 @@
-# Handoff contract v1
+# Handoff contract v3 (legacy v1 readable)
 
 bikinpakeai is spec-first and agent-agnostic: Planning, Tasks, and Design
 produce an approved spec, and an external coding agent (Pi, Claude Code,
@@ -10,20 +10,89 @@ Development/Testing import (M1 Task 4).
 
 | File | Direction | Purpose |
 | --- | --- | --- |
-| `handoff.md` | bikinpakeai → agent | Human/agent-readable prompt: plan, tasks, design, instructions. |
-| `bikinpakeai-handoff.v1.json` | bikinpakeai → agent | Machine contract with stable task ids. |
-| `bikinpakeai-result.v1.json` | agent → bikinpakeai | What was actually done, with verification evidence. |
+| `handoff.md` | bikinpakeai → agent | Human/agent-readable prompt: plan, tasks, design, run binding, instructions. |
+| `bikinpakeai-handoff.v3.json` | bikinpakeai → agent | Machine contract with stable task ids + run binding. |
+| `bikinpakeai-result.v3.json` | agent → bikinpakeai | What was actually done, echoing the run binding, with verification evidence. |
+| `bikinpakeai-handoff.v1.json` / `bikinpakeai-result.v1.json` | legacy | Pre-v3 files: still readable/importable, labeled legacy (below). |
 
 Working examples live in [`examples/`](../examples/).
 
-## `bikinpakeai-handoff.v1.json`
+## Run contract v3 (M3 PR #16)
+
+v1 identified only the specification (`ctxId`). v3 additionally binds
+one execution attempt, so a stale or replayed result from an earlier
+run of the same spec cannot satisfy the current run:
+
+```jsonc
+// in bikinpakeai-handoff.v3.json (schemaVersion: 3)
+"run": {
+  "runId": "run-<uuid>",        // unique per export, immutable
+  "projectId": "klinik-gigi",   // slug id for now (= project.id)
+  "repositoryId": null,         // bridge-observed repo id, or null
+  "specDigest": "sha256:<hex>", // canonical spec (same object ctxId hashes)
+  "handoffDigest": "sha256:<hex>", // canonical handoff content,
+                                // excluding exportedAt + this field
+  "baseCommit": null,           // bridge-observed HEAD at export, or
+                                // explicit null (unknown / new repo)
+  "createdAt": "2026-12-15T00:00:00.000Z"
+}
+```
+
+The agent echoes the binding in `bikinpakeai-result.v3.json`
+(`schemaVersion: 3`) and reports the revision it produced:
+
+```jsonc
+"run": {
+  "runId": "run-<uuid>",        // copied from the handoff
+  "specDigest": "sha256:<hex>", // copied
+  "handoffDigest": "sha256:<hex>", // copied
+  "baseCommit": null,           // copied (explicit null stays null)
+  "headCommit": "0123…cdef"     // commit produced, or null if uncommitted
+}
+```
+
+Rules:
+
+- Digests are SHA-256 over canonical JSON (sorted keys), computed
+  synchronously (`src/run-contract.ts`). `validateHandoff` recomputes
+  both digests: a tampered or hand-edited v3 handoff is rejected.
+- `headCommit` is null exactly when `commit` is null, and equals
+  `commit.sha` when both are present. `baseCommit`/`headCommit` are
+  7–40 hex chars or explicit `null` — omitting them is invalid.
+- Import binding: a v3 result's `specDigest` must match the current
+  spec; when the last exported run is known (persisted per project as
+  `handoff-run` at export/copy), `runId` + `handoffDigest` must match
+  that exact export.
+- The bridge watches/reads both result filenames (v3 preferred, v1
+  only when no v3 file exists) and excludes both from dirty/diff.
+- Evidence pins bind `runId`/`baseCommit`/`headCommit`/digests for v3
+  results (see EVIDENCE-MODEL.md).
+
+### Compatibility
+
+- **Legacy v1** handoff/result files remain readable and importable.
+  A v1 result is labeled **Legacy v1 — no run binding**; missing run
+  identity is shown as missing and is never fabricated or upgraded.
+  A `run` field inside a v1 file is rejected.
+- **There is no contract v2.** `schemaVersion: 2` is the project
+  snapshot/store schema (PROJECT-SCHEMA-V2.md), never a handoff/result
+  version; validators reject it with that explanation. Snapshot v2 is
+  unaffected and carries `handoff-run` as ordinary project state.
+- `ctxId` semantics are unchanged from v1 (same spec hash), so spec
+  expiry behavior carries over.
+
+## `bikinpakeai-handoff.v3.json` (body; v1 identical minus `run`)
 
 ```jsonc
 {
   "kind": "bikinpakeai-handoff",   // exact
-  "schemaVersion": 1,              // exact
+  "schemaVersion": 3,              // exact (1 = legacy, no run field)
   "ctxId": "ctx-09511932",         // content hash of the spec below
-  "exportedAt": "2026-12-14T00:00:00.000Z",
+  "run": { "runId": "run-<uuid>", "projectId": "klinik-gigi",
+           "repositoryId": null, "specDigest": "sha256:<hex>",
+           "handoffDigest": "sha256:<hex>", "baseCommit": null,
+           "createdAt": "2026-12-15T00:00:00.000Z" },
+  "exportedAt": "2026-12-15T00:00:00.000Z",
   "project": { "id": "klinik-gigi", "name": "Klinik Gigi", "template": "clinic" },
   "agent": { "preferred": "Pi", "supported": ["Pi", "Claude Code", "Codex", "OpenCode"] },
   "repository": {
@@ -46,7 +115,7 @@ Working examples live in [`examples/`](../examples/).
     "screens": [{ "id": "home", "name": "Landing / Home", "kind": "home" }]
   },
   "instructions": ["…"],            // numbered steps for the agent
-  "result": { "filename": "bikinpakeai-result.v1.json", "contract": "…" }
+  "result": { "filename": "bikinpakeai-result.v3.json", "contract": "…" }
 }
 ```
 
@@ -54,15 +123,18 @@ Working examples live in [`examples/`](../examples/).
 time): re-exporting an unchanged spec yields the same id, and any spec
 change yields a new one. A result file must echo the `ctxId` it answers.
 
-## `bikinpakeai-result.v1.json`
+## `bikinpakeai-result.v3.json` (v1 identical minus `run`)
 
 The agent writes this in the repository root when done (or when blocked).
 
 ```jsonc
 {
   "kind": "bikinpakeai-result",    // exact
-  "schemaVersion": 1,              // exact
+  "schemaVersion": 3,              // exact (1 = legacy, no run field)
   "ctxId": "ctx-09511932",         // must match the handoff
+  "run": { "runId": "run-<uuid>", "specDigest": "sha256:<hex>",
+           "handoffDigest": "sha256:<hex>", "baseCommit": null,
+           "headCommit": "0123456789abcdef…" }, // echo + produced head
   "project": { "name": "Klinik Gigi" },
   "agent": { "name": "Pi" },
   "status": "completed",           // completed | partial | failed
@@ -91,6 +163,8 @@ Rules for agents:
    `partial`/`failed` and `blocked` honestly.
 3. `commit.sha` is 7–40 hex chars, or `commit` is `null` when uncommitted.
 4. Validation is strict (`src/handoff-contract.ts`): wrong `kind` or
-   `schemaVersion`, missing fields, bad enum values, or duplicate task ids
-   are rejected with field-level errors. Unknown extra fields are ignored
-   so v1 readers tolerate additive extensions.
+   `schemaVersion`, missing fields, bad enum values, duplicate task ids,
+   malformed run bindings, or digest mismatches are rejected with
+   field-level errors. Unknown extra fields are ignored so readers
+   tolerate additive extensions (in a v3 handoff they still change the
+   handoff digest).

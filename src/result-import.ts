@@ -1,16 +1,21 @@
-// Real result import (M1 Task 4): apply a validated
-// bikinpakeai-result.v1.json to Development/Testing state.
+// Real result import (M1 Task 4, run binding M3 PR #16): apply a
+// validated bikinpakeai-result.v3.json (or legacy v1) to
+// Development/Testing state.
 // Pure logic only — the caller owns file reading and state setters, so a
 // rejected result (ctx mismatch, unknown task id) changes nothing.
 
 import {
   parseResultJson,
+  runProvenanceOf,
+  type Result,
   type ResultTaskStatus,
-  type ResultV1,
   type Validation,
 } from './handoff-contract'
+import { shortRunId, type RunProvenance } from './run-contract'
 
-export type ImportedResult = ResultV1 & { importedAt: string }
+export type { RunProvenance }
+
+export type ImportedResult = Result & { importedAt: string }
 
 export type TestingRow = {
   command: string
@@ -20,6 +25,9 @@ export type TestingRow = {
 
 export type AppliedResult = {
   result: ImportedResult
+  /** 'run-v3' when the result echoes a checked run binding;
+   * 'legacy-v1' for a v1 file (accepted, never upgraded). */
+  provenance: RunProvenance
   /** Implementation checkboxes after applying impl-* task statuses. */
   implementation: boolean[]
   /** Per-task status from the result, keyed by task id (board + impl). */
@@ -38,10 +46,21 @@ export const implTaskId = (index: number) =>
  * Re-importing the same result is idempotent. Task ids must belong to
  * the board or the implementation checklist — unknown ids reject the
  * whole file rather than silently dropping agent work.
+ *
+ * Run binding (v3): when `expectedSpecDigest` is given (deterministic
+ * from the current spec) a v3 result must echo it. When the last
+ * exported run is known (`expectedRunId` + `expectedHandoffDigest`,
+ * persisted at export), a v3 result must answer that exact export —
+ * a stale/replayed result from an earlier run of the same spec is
+ * rejected. A legacy v1 result has no binding to check: it is accepted
+ * with 'legacy-v1' provenance and never upgraded.
  */
 export function applyResultImport(input: {
   text: string
   expectedCtxId: string
+  expectedSpecDigest?: string
+  expectedRunId?: string
+  expectedHandoffDigest?: string
   projectName: string
   boardTaskIds: string[]
   implementation: boolean[]
@@ -55,6 +74,26 @@ export function applyResultImport(input: {
     errors.push(
       `ctxId mismatch: result answers ${result.ctxId}, current handoff is ${input.expectedCtxId}. Export a fresh handoff and run the agent against it.`,
     )
+  if (result.schemaVersion === 3) {
+    if (
+      input.expectedSpecDigest &&
+      result.run.specDigest !== input.expectedSpecDigest
+    )
+      errors.push(
+        `specDigest mismatch: result answers spec ${result.run.specDigest}, current spec is ${input.expectedSpecDigest}. Export a fresh handoff and run the agent against it.`,
+      )
+    if (input.expectedRunId && result.run.runId !== input.expectedRunId)
+      errors.push(
+        `runId mismatch: result answers run ${result.run.runId}, last exported run is ${input.expectedRunId}. A stale or replayed result cannot satisfy the current run.`,
+      )
+    if (
+      input.expectedHandoffDigest &&
+      result.run.handoffDigest !== input.expectedHandoffDigest
+    )
+      errors.push(
+        `handoffDigest mismatch: result answers handoff ${result.run.handoffDigest}, last exported handoff is ${input.expectedHandoffDigest}.`,
+      )
+  }
   if (result.project.name !== input.projectName)
     errors.push(
       `project mismatch: result is for "${result.project.name}", current project is "${input.projectName}".`,
@@ -80,6 +119,7 @@ export function applyResultImport(input: {
   return {
     ok: true,
     value: {
+      provenance: runProvenanceOf(result),
       result: {
         ...result,
         importedAt: (input.importedAt ?? new Date()).toISOString(),
@@ -128,3 +168,10 @@ export const runBadge = (imported: ImportedResult | null) =>
   imported
     ? { label: `Agent reported · ${imported.agent.name}`, simulated: false }
     : { label: 'Simulated', simulated: true }
+
+/** Provenance line for the imported-result UI: v3 shows the short run
+ * id it is bound to; legacy v1 says plainly that there is no binding. */
+export const runBindingLabel = (imported: ImportedResult): string =>
+  imported.schemaVersion === 3
+    ? `Run ${shortRunId(imported.run.runId)} · v3 bound`
+    : 'Legacy v1 — no run binding'

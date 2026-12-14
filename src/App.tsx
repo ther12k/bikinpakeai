@@ -66,7 +66,7 @@ import { resultId } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
-import { buildHandoff } from './handoff-contract'
+import { buildHandoff, type ExportedRunRecord } from './handoff-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -500,6 +500,12 @@ function Workspace({
     null,
   )
   const [handoffCtx, setHandoffCtx] = useStored(projectKey('handoff-ctx', project), '')
+  // Last exported run binding (PR #16): a v3 result must answer this
+  // exact export while it still matches the current spec ctx.
+  const [handoffRun, setHandoffRun] = useStored<ExportedRunRecord | null>(
+    projectKey('handoff-run', project),
+    null,
+  )
   // Lifted from DevelopmentWorkspace so the Workspace can compute the
   // current spec ctx and expire an imported result after any spec
   // change (branch/stack/design/plan), not just at import time.
@@ -562,7 +568,10 @@ function Workspace({
   const previousSave = useRef(saveSignature)
   const activeStage = Math.max(0, Math.min(stages.length - 1, stage))
   const StageIcon = stageIcons[activeStage]
-  const currentCtxId = buildHandoff({
+  // ctxId/specDigest are deterministic for the current spec; the fresh
+  // runId each build mints is discarded — only an actual export
+  // persists its run (handoffRun).
+  const currentHandoff = buildHandoff({
     project,
     template,
     agent,
@@ -575,7 +584,10 @@ function Workspace({
     ),
     screens,
     settings,
-  }).ctxId
+  })
+  const currentCtxId = currentHandoff.ctxId
+  const storedRun =
+    handoffRun && handoffRun.ctxId === currentCtxId ? handoffRun : null
   const resultExpired = isResultExpired(importedResult, currentCtxId)
   const buildDone =
     !staleStages.includes(3) && !resultExpired && tasks.every(Boolean)
@@ -604,12 +616,16 @@ function Workspace({
       applyResultImport({
         text,
         expectedCtxId: currentCtxId,
+        expectedSpecDigest: currentHandoff.run.specDigest,
+        expectedRunId: storedRun?.runId,
+        expectedHandoffDigest: storedRun?.handoffDigest,
         projectName: project,
         boardTaskIds: boardTasks.map((t) => t.id),
         implementation: tasks,
       }),
     onAcceptResult: acceptResult,
-    validationKey: currentCtxId,
+    // A new export (new runId) revalidates a pending result too.
+    validationKey: `${currentCtxId}:${storedRun?.runId ?? ''}`,
   })
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -682,6 +698,7 @@ function Workspace({
         [projectKey('published', project)]: published,
         [projectKey('imported-result', project)]: importedResult,
         [projectKey('handoff-ctx', project)]: handoffCtx,
+        [projectKey('handoff-run', project)]: handoffRun,
       })
       const store = getBrowserStore()
       const registry = await store.registry()
@@ -904,6 +921,7 @@ function Workspace({
     // including via a simulated verification run clearing stale stage 4.
     setImportedResult(null)
     setHandoffCtx('')
+    setHandoffRun(null)
     if (hasBoard) {
       setStaleStages([2, 3, 4, 5])
       setBuilding(false)
@@ -1461,11 +1479,15 @@ function Workspace({
               importedResult={importedResult}
               bridge={bridge}
               handoffCtx={handoffCtx}
+              handoffRun={handoffRun}
               agent={agent}
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              onExportHandoff={setHandoffCtx}
+              onExportHandoff={(ctxId, run) => {
+                setHandoffCtx(ctxId)
+                setHandoffRun(run)
+              }}
               onImportResult={acceptResult}
             />
           )}

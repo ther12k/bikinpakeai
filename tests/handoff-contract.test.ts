@@ -61,7 +61,7 @@ test('handoff generation is deterministic and ctxId tracks content', () => {
     source: 'Book an appointment',
   })
   expect(a.implementation.map((t) => t.id)).toEqual(['impl-01', 'impl-02'])
-  expect(a.result.filename).toBe('bikinpakeai-result.v1.json')
+  expect(a.result.filename).toBe('bikinpakeai-result.v3.json')
   expect(validateHandoff(a).ok).toBe(true)
 })
 
@@ -70,7 +70,7 @@ test('handoff.md carries ctx, tasks, and result instructions', () => {
   const md = renderHandoffMarkdown(handoff)
   expect(md).toContain(handoff.ctxId)
   expect(md).toContain('`task-1` Build booking flow')
-  expect(md).toContain('bikinpakeai-result.v1.json')
+  expect(md).toContain('bikinpakeai-result.v3.json')
   expect(md).toContain('Pi, Claude Code, Codex, OpenCode')
 })
 
@@ -87,6 +87,26 @@ test('shipped example fixtures validate and round-trip', () => {
   if (parsed.ok) expect(parsed.value.ctxId).toBe(handoff.ctxId)
   const md = readFileSync(new URL('../examples/handoff.md', import.meta.url), 'utf8')
   expect(md).toContain(handoff.ctxId)
+})
+
+test('shipped v3 example fixtures validate and round-trip the run binding', () => {
+  const handoff = JSON.parse(
+    readFileSync(new URL('../examples/bikinpakeai-handoff.v3.json', import.meta.url), 'utf8'),
+  )
+  const result = JSON.parse(
+    readFileSync(new URL('../examples/bikinpakeai-result.v3.json', import.meta.url), 'utf8'),
+  )
+  expect(validateHandoff(handoff).ok).toBe(true)
+  const parsed = validateResult(result)
+  expect(parsed.ok).toBe(true)
+  if (parsed.ok && parsed.value.schemaVersion === 3) {
+    expect(parsed.value.ctxId).toBe(handoff.ctxId)
+    expect(parsed.value.run.runId).toBe(handoff.run.runId)
+    expect(parsed.value.run.specDigest).toBe(handoff.run.specDigest)
+    expect(parsed.value.run.handoffDigest).toBe(handoff.run.handoffDigest)
+    expect(parsed.value.run.baseCommit).toBe(handoff.run.baseCommit)
+    expect(parsed.value.run.headCommit).toBe(result.commit.sha)
+  }
 })
 
 const validResult = () => ({
