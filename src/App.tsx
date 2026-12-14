@@ -1241,6 +1241,7 @@ function Workspace({
               publishing={publishing}
               published={releaseCurrent}
               checks={deploy.effectiveChecks}
+              evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label }}
               setChecks={setChecks}
               notify={notify}
             />

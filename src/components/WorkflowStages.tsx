@@ -1110,8 +1110,10 @@ export function DeployWorkspace({
   published,
   checks,
   setChecks,
+  evidence,
   notify,
 }: Common & {
+  evidence?: { repoMatchRequired: boolean; label: string }
   screens?: Screen[]
   settings: DesignSettings
   branch: string
@@ -1247,6 +1249,19 @@ export function DeployWorkspace({
                 {s}
               </label>
             ))}
+            {evidence?.repoMatchRequired && evidence.label !== 'Repo matched' && (
+              <p className="handoff-note import-error" role="alert">
+                Release gate blocked: bridge evidence is {evidence.label},
+                not Repo matched. Reconnect the bridge on a clean tree at
+                the reported commit, or explicitly return to manual mode
+                in Development.
+              </p>
+            )}
+            {evidence && !evidence.repoMatchRequired && (
+              <p className="handoff-note">
+                Evidence mode: manual — Agent reported is accepted.
+              </p>
+            )}
           </div>
         </section>
       </div>

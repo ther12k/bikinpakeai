@@ -95,6 +95,13 @@ describe('pairing negative matrix', () => {
     })
     // Terminal consumed state: second pairing never mints a token.
     expect(again.status).toBe(409)
+    // Neon P1: empty code after consumption must never pair.
+    const empty = await call('/api/pair', {
+      method: 'POST',
+      body: JSON.stringify({ code: '' }),
+    })
+    expect(empty.status).toBe(409)
+    expect((await empty.json()).token).toBeUndefined()
     expect((await again.json()).token).toBeUndefined()
     // Token is bound to the exact paired origin: another loopback
     // origin with the same token is rejected.

@@ -4,8 +4,11 @@ import {
   evidenceLabel,
   matchResultToRepo,
   createPin,
+  strictRequired,
+  resultId,
   type EvidencePin,
   type RepoState,
+  type StrictEvidence,
 } from '../bridge-evidence'
 import type { ImportedResult } from '../result-import'
 
@@ -34,6 +37,7 @@ export function useBridgeConnection(
 ): BridgeConnection {
   const [repo, setRepo] = useState<RepoState | null>(null)
   const [pin, setPin] = useState<EvidencePin | null>(null)
+  const [strict, setStrict] = useState<StrictEvidence>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string } | null>(null)
@@ -44,6 +48,12 @@ export function useBridgeConnection(
       // A fresh observation that matches earns (or restores) the pin;
       // a non-matching observation leaves the old pin stale, which
       // evidenceLabel reports as a downgrade.
+      // Entering bridge mode is explicit strict mode for this
+      // project/run, whether or not a match is earned yet.
+      setStrict({
+        project,
+        resultId: importedResult ? resultId(importedResult) : null,
+      })
       if (importedResult && matchResultToRepo(importedResult, state).matched)
         setPin(createPin(project, importedResult, state))
     },
@@ -62,7 +72,7 @@ export function useBridgeConnection(
       // Bridge went away: visible disconnected state, pin goes stale.
       session.current = null
       setRepo(null)
-      setError('Bridge disconnected — back to manual mode.')
+      setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
     }
   }, [observe])
 
@@ -116,9 +126,9 @@ export function useBridgeConnection(
     repo,
     pin,
     label,
-    repoMatchRequired: Boolean(repo) || label.stale || label.label === 'Repo matched',
+    repoMatchRequired: strictRequired(strict, project, importedResult),
     // Explicit manual mode: the only way the stricter gate relaxes.
-    returnToManual: () => setPin(null),
+    returnToManual: () => { setPin(null); setStrict(null) },
     connect,
     disconnect,
     refresh,
@@ -171,10 +181,10 @@ export function BridgePanel({
               placeholder="6-digit code from bridge terminal"
             />
           </label>
-          {bridge.label.stale && (
+          {(bridge.label.stale || bridge.repoMatchRequired) && (
             <>
               <p className="handoff-note" role="status">
-                Evidence: <strong>Agent reported</strong> — repo match stale.
+                Evidence: <strong>Agent reported</strong>{bridge.label.stale ? ' — repo match stale' : ' — bridge mode, no repo match yet'}.
                 Release stays gated on Repo matched until you reconnect or
                 explicitly return to manual mode.
               </p>

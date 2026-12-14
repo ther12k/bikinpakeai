@@ -173,9 +173,13 @@ export function createBridge(options: BridgeOptions) {
         const body = (await req.json().catch(() => null)) as { code?: unknown } | null
         if (pairingState !== 'pending')
           return json({ error: `pairing ${pairingState}` }, 409, origin)
-        if (!body || typeof body.code !== 'string' || !safeEqual(body.code, pairingCode)) {
+        if (!pairingCode || !body || typeof body.code !== 'string' || !body.code || !safeEqual(body.code, pairingCode)) {
           if (pairAttempts >= MAX_PAIR_ATTEMPTS) pairingState = 'locked'
           return json({ error: 'invalid pairing code' }, 401, origin)
+        }
+        if (Date.now() > pairingExpiresAt) {
+          pairingState = 'expired'
+          return json({ error: 'pairing expired: restart the bridge for a new code' }, 409, origin)
         }
         // One-time code: consumed terminally; token in memory only,
         // bound to this exact origin.
@@ -217,7 +221,20 @@ if (import.meta.main) {
   }
   const repo = flag('--repo') ?? process.cwd()
   const port = Number(flag('--port') ?? 4317)
-  const bridge = createBridge({ repo, port, workspaceFile: flag('--workspace') })
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    console.error(`Invalid --port: ${flag('--port')}`)
+    process.exit(2)
+  }
+  const workspace = flag('--workspace')
+  if (workspace) {
+    try {
+      if (!statSync(workspace).isFile()) throw new Error('not a file')
+    } catch {
+      console.error(`--workspace file not found: ${workspace}`)
+      process.exit(2)
+    }
+  }
+  const bridge = createBridge({ repo, port, workspaceFile: workspace })
   console.log(`bikinpakeai bridge (read-only) bound to ${bridge.repo}`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)

@@ -3,6 +3,8 @@ import {
   createPin,
   evidenceLabel,
   matchResultToRepo,
+  resultId,
+  strictRequired,
   type RepoState,
 } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
@@ -159,5 +161,24 @@ describe('pin run identity', () => {
       label: 'Agent reported',
       stale: false,
     })
+  })
+})
+
+describe('strict evidence mode (Dot PR#9 round 2)', () => {
+  test('disconnect before any match stays strict', () => {
+    // Connected with dirty/mismatched repo: strict entered, no pin.
+    const strict = { project: 'Demo', resultId: resultId(result()) }
+    expect(strictRequired(strict, 'Demo', result())).toBe(true)
+  })
+  test('strict entered before result import binds project', () => {
+    const strict = { project: 'Demo', resultId: null }
+    expect(strictRequired(strict, 'Demo', result())).toBe(true)
+    expect(strictRequired(strict, 'Other', result())).toBe(false)
+  })
+  test('explicit manual mode (strict cleared) relaxes; other run not bound', () => {
+    expect(strictRequired(null, 'Demo', result())).toBe(false)
+    const strict = { project: 'Demo', resultId: resultId(result()) }
+    const rerun = result({ importedAt: '2026-12-14T02:00:00.000Z' })
+    expect(strictRequired(strict, 'Demo', rerun)).toBe(false)
   })
 })

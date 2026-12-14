@@ -136,3 +136,19 @@ export function evidenceLabel(input: {
   )
   return { label: 'Agent reported', stale }
 }
+
+/** Strict evidence mode is explicit state, separate from the pin: it is
+ * entered when the bridge connects for a project/run and only the
+ * user's explicit return-to-manual clears it. Disconnecting before any
+ * match (dirty tree, HEAD mismatch) therefore stays strict. */
+export type StrictEvidence = { project: string; resultId: string | null } | null
+
+export const strictRequired = (
+  strict: StrictEvidence,
+  project: string,
+  result: ImportedResult | null,
+) =>
+  Boolean(strict) &&
+  strict!.project === project &&
+  (strict!.resultId === null ||
+    (result !== null && strict!.resultId === resultId(result)))
