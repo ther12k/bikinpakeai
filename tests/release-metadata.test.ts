@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 import {
   capturePublishRequest,
+  createPublishOwner,
+  invalidatePublishOwner,
   createReleaseRecord,
   decideRecordRelease,
   exportReleaseMetadata,
@@ -189,6 +191,33 @@ describe('release record flow decision', () => {
     expect(r.metadata?.evidenceLabel).toBe('Simulated')
     expect(validateReleaseMetadata(r.metadata)).toBe(true)
     expect(isValidStoredEntry('releases', [r])).toBe(true)
+  })
+  test('project switch during delayed refresh cancels old owner record', () => {
+    const ownerA = createPublishOwner('Demo')
+    const reqA = capturePublishRequest({
+      owner: ownerA,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    // Switch to project B remounts Workspace: A unmount invalidates.
+    invalidatePublishOwner(ownerA)
+    const ownerB = createPublishOwner('Other')
+    expect(ownerB.cancelled).toBe(false)
+    // Delayed A continuation must not persist release/approval for A.
+    expect(decideRecordRelease({ request: reqA, current, freshRepo: repo() }).ok).toBe(false)
+    // B's own request is unaffected.
+    const reqB = capturePublishRequest({
+      owner: ownerB,
+      project: 'Other', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(decideRecordRelease({
+      request: reqB,
+      current: { ...current, project: 'Other' },
+      freshRepo: repo(),
+    }).ok).toBe(true)
   })
   test('version allocation never collides with imported history', () => {
     expect(nextReleaseVersion([])).toBe('v0.4.1')

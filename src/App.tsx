@@ -55,7 +55,9 @@ import {
 import { completedStages, deployReadiness } from './stage-readiness'
 import {
   capturePublishRequest,
+  createPublishOwner,
   createReleaseRecord,
+  invalidatePublishOwner,
   decideRecordRelease,
   nextReleaseVersion,
   type PublishRequest,
@@ -527,6 +529,17 @@ function Workspace({
   // Identity captured at the Publish click; completion records exactly
   // this or aborts on drift (Dot PR14 P2).
   const publishRequest = useRef<PublishRequest | null>(null)
+  const publishOwner = useRef(createPublishOwner(project))
+  // Project switch remounts Workspace (key=project): invalidate the
+  // owner + request on unmount so an in-flight publish continuation
+  // (timer fired, refresh awaited) cannot persist for the old project.
+  useEffect(() => {
+    const owner = publishOwner.current
+    return () => {
+      invalidatePublishOwner(owner)
+      publishRequest.current = null
+    }
+  }, [])
   const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
@@ -833,8 +846,8 @@ function Workspace({
           : { ok: false as const, reason: 'publish request was superseded' }
         publishRequest.current = null
         setPublishing(false)
-        if (!decision.ok || !request) {
-          notify(`Release not recorded: ${decision.ok ? 'no request' : decision.reason}.`)
+        if (!decision.ok || !request || publishOwner.current.cancelled) {
+          notify(`Release not recorded: ${decision.ok ? 'publish cancelled by project switch' : decision.reason}.`)
           return
         }
         setReleases((old) => [
@@ -1640,6 +1653,7 @@ function Workspace({
                 className="primary-btn"
                 onClick={() => {
                   publishRequest.current = capturePublishRequest({
+                    owner: publishOwner.current,
                     project,
                     env: environment,
                     branch,

@@ -144,7 +144,21 @@ export function createReleaseRecord(input: {
 /** Identity captured at the user's Publish click. Completion records
  * exactly this — or aborts on drift — never whatever mutable state
  * happens to be current when the timer fires. */
+/** Owner token for one Workspace mount (one project). Project switch
+ * remounts Workspace; unmount invalidates the token so a delayed
+ * publish continuation can never persist release/approval state for
+ * the old project after the switch. */
+export type PublishOwner = { project: string; cancelled: boolean }
+export const createPublishOwner = (project: string): PublishOwner => ({
+  project,
+  cancelled: false,
+})
+export const invalidatePublishOwner = (owner: PublishOwner) => {
+  owner.cancelled = true
+}
+
 export type PublishRequest = {
+  owner?: PublishOwner
   project: string
   env: string
   branch: string
@@ -158,6 +172,7 @@ export type PublishRequest = {
 }
 
 export const capturePublishRequest = (input: {
+  owner?: PublishOwner
   project: string
   env: string
   branch: string
@@ -189,6 +204,8 @@ export function decideRecordRelease(input: {
   freshRepo: RepoState | null
 }): { ok: true; evidenceLabel: EvidenceLabel } | { ok: false; reason: string } {
   const { request, current } = input
+  if (request.owner && (request.owner.cancelled || request.owner.project !== request.project))
+    return { ok: false, reason: 'publish owner unmounted (project switched)' }
   if (!request.deployReady)
     return { ok: false, reason: 'release gate was not ready at publish click' }
   // Re-read after any await: current full gate + strict mode must still
