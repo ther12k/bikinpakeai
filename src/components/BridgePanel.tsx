@@ -4,6 +4,7 @@ import {
   evidenceLabel,
   matchResultToRepo,
   createPin,
+  bindStrictOnImport,
   evidenceGateRequired,
   resultId,
   type EvidencePin,
@@ -88,6 +89,19 @@ export function useBridgeConnection(
     return () => clearInterval(timer)
   }, [repo, refresh])
 
+  // Bind strict mode to a newly imported run immediately while the
+  // bridge is active, not at the next observation/fetch.
+  useEffect(() => {
+    setStrict((strict) =>
+      bindStrictOnImport({
+        strict,
+        connected: Boolean(repo),
+        project,
+        result: importedResult,
+      }),
+    )
+  }, [repo, project, importedResult])
+
   const connect = useCallback(
     async (baseUrl: string, code: string) => {
       const gen = ++generation.current
@@ -110,9 +124,10 @@ export function useBridgeConnection(
         session.current = { baseUrl: base, token: body.token, gen }
         observe(body.repo as RepoState)
       } catch (e) {
-        setError(e instanceof Error ? e.message : 'Could not reach the bridge.')
+        if (gen === generation.current)
+          setError(e instanceof Error ? e.message : 'Could not reach the bridge.')
       } finally {
-        setBusy(false)
+        if (gen === generation.current) setBusy(false)
       }
     },
     [observe],

@@ -4,6 +4,7 @@ import {
   evidenceLabel,
   matchResultToRepo,
   resultId,
+  bindStrictOnImport,
   evidenceGateRequired,
   strictRequired,
   type RepoState,
@@ -192,5 +193,25 @@ describe('gate transitions (Dot PR#9 round 3)', () => {
     // After disconnect the old strict record does not bind the new run.
     expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(false)
     expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: result() })).toBe(true)
+  })
+})
+
+describe('import while bridge active (Dot PR#9 round 4)', () => {
+  test('import -> disconnect before observation stays blocked', () => {
+    const rerun = result({ importedAt: '2026-12-14T04:00:00.000Z' })
+    let strict = bindStrictOnImport({
+      strict: { project: 'Demo', resultId: resultId(result()) },
+      connected: true,
+      project: 'Demo',
+      result: rerun,
+    })
+    // Disconnect before any refresh/observation of the new run:
+    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(true)
+    // Only explicit manual mode relaxes:
+    strict = null
+    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(false)
+  })
+  test('import while disconnected does not bind strict', () => {
+    expect(bindStrictOnImport({ strict: null, connected: false, project: 'Demo', result: result() })).toBeNull()
   })
 })

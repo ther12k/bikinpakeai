@@ -165,3 +165,16 @@ export const evidenceGateRequired = (input: {
 }) =>
   input.connected ||
   strictRequired(input.strict, input.project, input.result)
+
+/** Importing a result while the bridge is active binds strict mode to
+ * that run immediately — disconnecting before the next observation
+ * cannot revert the gate to manual. */
+export const bindStrictOnImport = (input: {
+  strict: StrictEvidence
+  connected: boolean
+  project: string
+  result: ImportedResult | null
+}): StrictEvidence =>
+  input.connected && input.result
+    ? { project: input.project, resultId: resultId(input.result) }
+    : input.strict
