@@ -759,7 +759,10 @@ function checkEntry(base: string, key: string, value: unknown): void {
           // schemaVersion must agree with provenance, pathVerification
           // must be a known value, and a 'full' claim on a v2 pin
           // requires complete path verification. Absent fields are
-          // pre-v2 pins, grandfathered as recorded.
+          // pre-v2 pins: accepted for compat (readable/importable),
+          // but a stored 'full' claim without pathVerification is
+          // NOT honored as full — evidenceLabel shows it as
+          // historical/partial until a recheck records 'complete'.
           (value.pinVersion === undefined || value.pinVersion === 2) &&
           (value.schemaVersion === undefined ||
             (value.schemaVersion === 3 && value.provenance === 'run-v3') ||

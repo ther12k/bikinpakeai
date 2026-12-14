@@ -317,6 +317,65 @@ describe('S1b non-empty diff evidence', () => {
     })).toBe(pin)
   })
 
+  test('reload of pre-PR17 pin (binding full, no pathVerification) is historical/partial until exact recheck', () => {
+    const expected = expectedBindingFromRecord(recordA)
+    // Simulate a pin persisted before PR #17 recorded path
+    // verification: binding 'full' stored, pinVersion/schemaVersion/
+    // pathVerification absent, round-tripped through JSON as on reload.
+    const earned = createPin('Klinik Gigi', resultA, repo(), expected, observed)
+    const stored = JSON.parse(JSON.stringify(earned)) as Record<string, unknown>
+    delete stored.pinVersion
+    delete stored.schemaVersion
+    delete stored.pathVerification
+    const oldPin = stored as typeof earned
+    expect(oldPin.binding).toBe('full')
+    expect(oldPin.pathVerification).toBeUndefined()
+    // Reload, before any recheck diff arrives: compat keeps the pin
+    // (Repo matched), but never full and never claims the reported
+    // files were verified — with or without the export record.
+    for (const activeRun of [recordA, null]) {
+      const label = evidenceLabel({
+        result: resultA, repo: repo(), pin: oldPin, activeRun,
+      })
+      expect(label).toMatchObject({ label: 'Repo matched', binding: 'partial', stale: false })
+      expect(label.bindingNote).toContain('historical')
+      expect(label.bindingNote).toContain('not been re-verified')
+      expect(label.bindingNote).not.toContain('reported changed files verified')
+    }
+    // Weaker rechecks do not upgrade it: count-only and unavailable
+    // both stay partial with the weaker verification recorded.
+    const countOnly = reconcilePin({
+      pin: oldPin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected,
+      observedDiff: diffOf(['src/a.ts'], {
+        totalFiles: 2, truncated: true, paths: undefined,
+      }),
+    })
+    expect(countOnly).toMatchObject({ binding: 'partial', pathVerification: 'count-only' })
+    expect(evidenceLabel({
+      result: resultA, repo: repo(), pin: countOnly, activeRun: recordA,
+    })).toMatchObject({ label: 'Repo matched', binding: 'partial' })
+    expect(reconcilePin({
+      pin: oldPin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: null,
+    })).toMatchObject({ binding: 'partial', pathVerification: 'unavailable' })
+    // Only a recheck proving the exact reported path set upgrades it
+    // to full, recording complete verification on the pin.
+    const upgraded = reconcilePin({
+      pin: oldPin, project: 'Klinik Gigi', result: resultA, repo: repo(),
+      expected, observedDiff: observed,
+    })
+    expect(upgraded).toMatchObject({
+      binding: 'full', pinVersion: 2, schemaVersion: 3,
+      pathVerification: 'complete',
+    })
+    const fullLabel = evidenceLabel({
+      result: resultA, repo: repo(), pin: upgraded, activeRun: recordA,
+    })
+    expect(fullLabel).toMatchObject({ label: 'Repo matched', binding: 'full' })
+    expect(fullLabel.bindingNote).toContain('reported changed files verified')
+  })
+
   test('diff identity is exact: head commit, base sha, explicit null base vs single-commit', () => {
     // Wrong head commit in the diff identity.
     expect(verifyReportedPaths(resultA, diffOf(['src/a.ts', 'src/b.ts'], {

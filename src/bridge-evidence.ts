@@ -137,7 +137,10 @@ export type EvidencePin = {
   /** Path verification behind this pin. New pins are earned only
    * with 'complete'; a later count-only/unavailable recheck
    * downgrades the stored value (and binding) instead of leaving a
-   * stale full claim. Absent on older pins. */
+   * stale full claim. Absent on pins written before PR #17: such a
+   * pin stays readable (compat) but is historical/partial at label
+   * time — even if it stores binding 'full' — until a recheck
+   * proves the exact reported path set and records 'complete'. */
   pathVerification?: PathVerification
 }
 
@@ -745,22 +748,25 @@ export function evidenceLabel(input: {
     // must be known and matched (a stored pin claim never overrides a
     // record that says the repository was unknown). Without a record,
     // the completeness stored when the pin was earned governs.
+    // Full requires COMPLETE path verification recorded on the pin
+    // (Dot PR #17 P2). A pin stored before path verification was
+    // recorded (no pathVerification field) may carry binding 'full',
+    // but that claim predates reported-file checking: on reload,
+    // before any recheck diff arrives, it must not present as full
+    // or claim the reported files were verified. It stays readable
+    // as historical/partial until reconcilePin re-verifies the exact
+    // reported path set and records 'complete'. The export record
+    // alone cannot upgrade it either.
+    const pathVerified = input.pin.pathVerification === 'complete'
     const full = input.activeRun
       ? Boolean(
           input.activeRun.repositoryId &&
             input.pin.runId === input.activeRun.runId &&
             input.pin.repoId === input.activeRun.repositoryId &&
-            // A pin earned without complete path verification (PR
-            // #17 S1b) stays partial; the export record alone cannot
-            // upgrade it. Pins stored before path verification was
-            // recorded carry their earned claim, grandfathered.
             input.pin.binding === 'full' &&
-            (input.pin.pathVerification === undefined ||
-              input.pin.pathVerification === 'complete'),
+            pathVerified,
         )
-      : input.pin.binding === 'full' &&
-        (input.pin.pathVerification === undefined ||
-          input.pin.pathVerification === 'complete')
+      : input.pin.binding === 'full' && pathVerified
     return {
       label: 'Repo matched',
       stale: false,
@@ -769,7 +775,9 @@ export function evidenceLabel(input: {
         ? 'full run binding (run, base, and repository checked against the export record; reported changed files verified against the observed run diff)'
         : input.pin.provenance === 'legacy-v1'
           ? 'partial binding — legacy v1 result, no run binding; Repo matched binds the observed HEAD/tree only'
-          : 'partial run binding — repository identity was not recorded at export and/or the observed run diff was not fully verified, so Repo matched binds the observed HEAD/tree only',
+          : input.pin.pathVerification === undefined
+            ? 'partial/historical binding — this pin predates reported-file verification and has not been re-verified against the observed run diff yet, so Repo matched binds the observed HEAD/tree only'
+            : 'partial run binding — repository identity was not recorded at export and/or the observed run diff was not fully verified, so Repo matched binds the observed HEAD/tree only',
     }
   }
   // Had a match for this exact run but the pin no longer describes the
