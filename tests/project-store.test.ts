@@ -667,3 +667,20 @@ test('pending-key-only fault: journal failure aborts cache write; order is inten
     setStoredWriteListener(null)
   }
 })
+
+test('legacy pending intent shape (no baseDigest/superseded) recovers, not conflicts', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"legacy-pending"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["legacy-pending"]')
+  storage.setItem('studio-v1:store-pending:demo', JSON.stringify({
+    revision: 'old-1', baseProjectId: null, baseUpdatedAt: null,
+    since: new Date(Date.now() + 1000).toISOString(),
+  }))
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.conflicts).toEqual([])
+  expect(report.recovered).toEqual(['demo'])
+})

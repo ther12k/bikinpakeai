@@ -1262,15 +1262,16 @@ export async function reconcileStoreToCache(
         // newer record and cache rollback restored the old intent).
         // Committing the cache would silently overwrite that record —
         // keep both versions instead.
+        // != null: intents written by older builds lack newer fields.
         const baseMismatch =
-          (pending.baseProjectId !== null &&
+          (pending.baseProjectId != null &&
             pending.baseProjectId !== record.projectId) ||
-          (pending.baseUpdatedAt !== null &&
+          (pending.baseUpdatedAt != null &&
             pending.baseUpdatedAt !== record.updatedAt) ||
-          (pending.baseDigest !== null &&
+          (pending.baseDigest != null &&
             pending.baseDigest !== recordDigest(record)) ||
-          (pending.baseProjectId === null &&
-            pending.baseUpdatedAt === null &&
+          (pending.baseProjectId == null &&
+            pending.baseUpdatedAt == null &&
             record.updatedAt > pending.since)
         if (baseMismatch) {
           const cloneId = conflictCloneId(record.name, pending.revision)
