@@ -1,0 +1,35 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 1,
+  "ctxId": "ctx-81e4a4a2",
+  "project": {
+    "name": "Failed Run Sample"
+  },
+  "agent": {
+    "name": "Pi"
+  },
+  "status": "failed",
+  "summary": "Attempt broke verification",
+  "tasks": [],
+  "changedFiles": [
+    {
+      "path": "app.txt",
+      "change": "modified"
+    }
+  ],
+  "commit": {
+    "sha": "cb5d4a1274f90a4cbe1f5497c144ea2d37a61691",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "grep -q broken app.txt && exit 1",
+      "status": "failed",
+      "output": "broken found"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Dogfood scenario 3a: failed run"
+  ]
+}

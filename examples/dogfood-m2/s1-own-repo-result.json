@@ -1,0 +1,30 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 1,
+  "ctxId": "ctx-9ffef938",
+  "project": {
+    "name": "bikinpakeai M2 dogfood"
+  },
+  "agent": {
+    "name": "Pi"
+  },
+  "status": "completed",
+  "summary": "M2 slices merged through PR #14 (release metadata)",
+  "tasks": [],
+  "changedFiles": [],
+  "commit": {
+    "sha": "d7ffcbcb66fd1eb9543ac674a5cdb17b2211bf15",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "bun test tests/",
+      "status": "passed",
+      "output": "175/175"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Dogfood scenario 1: own repo"
+  ]
+}
