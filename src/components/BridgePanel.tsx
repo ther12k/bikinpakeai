@@ -4,7 +4,7 @@ import {
   evidenceLabel,
   matchResultToRepo,
   createPin,
-  strictRequired,
+  evidenceGateRequired,
   resultId,
   type EvidencePin,
   type RepoState,
@@ -40,7 +40,8 @@ export function useBridgeConnection(
   const [strict, setStrict] = useState<StrictEvidence>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  const session = useRef<{ baseUrl: string; token: string } | null>(null)
+  const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)
+  const generation = useRef(0)
 
   const observe = useCallback(
     (state: RepoState) => {
@@ -61,14 +62,19 @@ export function useBridgeConnection(
   )
 
   const refresh = useCallback(async () => {
-    if (!session.current) return
+    const active = session.current
+    if (!active) return
     try {
-      const res = await fetch(`${session.current.baseUrl}/api/repo/state`, {
-        headers: { authorization: `Bearer ${session.current.token}` },
+      const res = await fetch(`${active.baseUrl}/api/repo/state`, {
+        headers: { authorization: `Bearer ${active.token}` },
       })
-      if (!res.ok) throw new Error(`bridge state ${res.status}`)
-      observe((await res.json()).repo as RepoState)
+      const body = await res.json().catch(() => null)
+      // Late response from a dead session must not restore repo/pin.
+      if (session.current?.gen !== active.gen) return
+      if (!res.ok || !body?.repo) throw new Error(`bridge state ${res.status}`)
+      observe(body.repo as RepoState)
     } catch {
+      if (session.current?.gen !== active.gen) return
       // Bridge went away: visible disconnected state, pin goes stale.
       session.current = null
       setRepo(null)
@@ -84,6 +90,7 @@ export function useBridgeConnection(
 
   const connect = useCallback(
     async (baseUrl: string, code: string) => {
+      const gen = ++generation.current
       setBusy(true)
       setError('')
       try {
@@ -99,7 +106,8 @@ export function useBridgeConnection(
         })
         const body = await res.json().catch(() => ({}))
         if (!res.ok) throw new Error(body.error ?? `pairing failed (${res.status})`)
-        session.current = { baseUrl: base, token: body.token }
+        if (gen !== generation.current) return
+        session.current = { baseUrl: base, token: body.token, gen }
         observe(body.repo as RepoState)
       } catch (e) {
         setError(e instanceof Error ? e.message : 'Could not reach the bridge.')
@@ -111,14 +119,18 @@ export function useBridgeConnection(
   )
 
   const disconnect = useCallback(async () => {
-    if (session.current)
-      await fetch(`${session.current.baseUrl}/api/disconnect`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${session.current.token}` },
-      }).catch(() => {})
+    const active = session.current
+    // Invalidate locally first: in-flight refreshes become stale and
+    // cannot restore Repo matched after disconnect.
     session.current = null
+    generation.current++
     setRepo(null)
     setError('')
+    if (active)
+      await fetch(`${active.baseUrl}/api/disconnect`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${active.token}` },
+      }).catch(() => {})
   }, [])
 
   const label = evidenceLabel({ result: importedResult, repo, pin })
@@ -126,7 +138,7 @@ export function useBridgeConnection(
     repo,
     pin,
     label,
-    repoMatchRequired: strictRequired(strict, project, importedResult),
+    repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
     connect,

@@ -152,3 +152,16 @@ export const strictRequired = (
   strict!.project === project &&
   (strict!.resultId === null ||
     (result !== null && strict!.resultId === resultId(result)))
+
+/** While the bridge is connected the gate is strict for whatever run is
+ * current — a result imported mid-connection is gated immediately, not
+ * at the next poll/observation. After disconnect, the explicit strict
+ * record governs. */
+export const evidenceGateRequired = (input: {
+  connected: boolean
+  strict: StrictEvidence
+  project: string
+  result: ImportedResult | null
+}) =>
+  input.connected ||
+  strictRequired(input.strict, input.project, input.result)

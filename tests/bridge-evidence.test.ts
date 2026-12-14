@@ -4,6 +4,7 @@ import {
   evidenceLabel,
   matchResultToRepo,
   resultId,
+  evidenceGateRequired,
   strictRequired,
   type RepoState,
 } from '../src/bridge-evidence'
@@ -180,5 +181,16 @@ describe('strict evidence mode (Dot PR#9 round 2)', () => {
     const strict = { project: 'Demo', resultId: resultId(result()) }
     const rerun = result({ importedAt: '2026-12-14T02:00:00.000Z' })
     expect(strictRequired(strict, 'Demo', rerun)).toBe(false)
+  })
+})
+
+describe('gate transitions (Dot PR#9 round 3)', () => {
+  test('run change while connected is gated immediately, before refresh', () => {
+    const strict = { project: 'Demo', resultId: resultId(result()) }
+    const rerun = result({ importedAt: '2026-12-14T03:00:00.000Z' })
+    expect(evidenceGateRequired({ connected: true, strict, project: 'Demo', result: rerun })).toBe(true)
+    // After disconnect the old strict record does not bind the new run.
+    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(false)
+    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: result() })).toBe(true)
   })
 })
