@@ -120,7 +120,7 @@ export function MindMap({
       )
       const scale = Math.max(
         0.2,
-        mobileDetail && width < 620 ? Math.max(0.62, fitted) : fitted,
+        mobileDetail && width < 620 ? Math.max(0.45, fitted) : fitted,
       )
       const next = {
         scale,
