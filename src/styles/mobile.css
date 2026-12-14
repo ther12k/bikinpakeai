@@ -114,7 +114,7 @@
   }
 
   /* Testing preview controls wrap */
-  .preview-probe-controls .flex-actions,
+  .preview-probe-controls .inline-actions,
   .test-cases-panel .flex-actions {
     flex-wrap: wrap;
     gap: 8px;
@@ -186,10 +186,11 @@
   .workspace-main {
     padding: 0 12px 16px;
   }
-  .stage-step {
+  .stage-nav .stage-step {
     font-size: 10px;
     padding: 6px 2px;
     gap: 3px;
+    min-height: 44px;
   }
   .project-select {
     max-width: 36vw;
@@ -216,5 +217,60 @@
   .board-filters select,
   .board-filters input {
     min-height: 40px;
+  }
+}
+
+
+/* Phone idea list under the mind map (unscaled touch targets) */
+.mindmap-mobile-list {
+  display: none;
+}
+@media (max-width: 650px) {
+  .mindmap-mobile-list {
+    display: block;
+    padding: 12px 14px 4px;
+  }
+  .mindmap-mobile-branch {
+    margin-bottom: 14px;
+  }
+  .mindmap-mobile-branch-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+  }
+  .mindmap-mobile-branch-head .secondary-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+  .mindmap-mobile-item {
+    display: block;
+    width: 100%;
+    min-height: 44px;
+    text-align: left;
+    padding: 10px 12px;
+    margin-bottom: 6px;
+    border: 1px solid var(--line, #ddd6e8);
+    border-radius: 10px;
+    background: transparent;
+    color: inherit;
+    font-size: 13px;
+  }
+}
+
+@media (max-width: 650px) {
+  .workspace-grid.planning-v2 {
+    height: auto;
+  }
+  .planning-v2 > .planning-canvas-panel {
+    height: auto;
+  }
+  .planning-canvas-panel .mindmap-viewport {
+    flex: none;
+    height: 400px;
+  }
+  .expanded-mindmap .mindmap-mobile-list {
+    display: none;
   }
 }

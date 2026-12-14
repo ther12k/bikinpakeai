@@ -178,6 +178,7 @@ export function MindMap({
     }))
   }
   return (
+    <>
     <div
       className={`mindmap-viewport ${panning ? 'is-panning' : ''}`}
       ref={viewport}
@@ -445,5 +446,51 @@ export function MindMap({
         Pan to follow your ideas
       </span>
     </div>
+    {/* Unscaled phone list: the canvas transform shrinks map targets below
+        touch size, so phones get full-size rows for the same actions. */}
+    <nav className="mindmap-mobile-list" aria-label="Product ideas list">
+      {planBranches.map((branch) => {
+        const requirements = plan.requirements.filter(
+          (r) => r.branch === branch.id,
+        )
+        const flows = plan.flows.filter((f) => f.branch === branch.id)
+        return (
+          <section key={branch.id} className="mindmap-mobile-branch">
+            <div className="mindmap-mobile-branch-head">
+              <strong>{branch.name}</strong>
+              <button
+                className="secondary-btn"
+                aria-label={`Add idea to ${branch.name}`}
+                data-planning-trigger={`list-branch-${branch.id}`}
+                onClick={(event) => onAdd(branch.id, event.currentTarget)}
+              >
+                <Plus size={14} /> Add
+              </button>
+            </div>
+            {requirements.map((r) => (
+              <button
+                key={r.id}
+                className="mindmap-mobile-item"
+                data-planning-trigger={`list-requirement-${r.id}`}
+                onClick={(event) => onEditRequirement(r, event.currentTarget)}
+              >
+                {r.text}
+              </button>
+            ))}
+            {flows.map((f) => (
+              <button
+                key={f.id}
+                className="mindmap-mobile-item"
+                data-planning-trigger={`list-flow-${f.id}`}
+                onClick={(event) => onEditFlow(f, event.currentTarget)}
+              >
+                {f.name}
+              </button>
+            ))}
+          </section>
+        )
+      })}
+    </nav>
+    </>
   )
 }
