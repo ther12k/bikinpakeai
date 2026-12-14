@@ -23,6 +23,7 @@ import {
   makeId,
   useStored,
 } from '../model'
+import { projectKey } from '../storage-keys'
 import { Dropdown, MenuItem, Modal, SafeImage, Tooth } from './UI'
 
 const services = [
@@ -104,20 +105,20 @@ export function ClinicPreview({
     try {
       return Math.max(
         0,
-        Math.min(3, Number(sessionStorage.getItem(`service-${project}`)) || 0),
+        Math.min(3, Number(sessionStorage.getItem(projectKey('service', project))) || 0),
       )
     } catch {
       return 0
     }
   })
   const [bookings, setBookings] = useStored<Booking[]>(
-    `appointments-${project}`,
+    projectKey('appointments', project),
     [],
   )
   const startBooking = (service = 0) => {
     setSelectedService(service)
     try {
-      sessionStorage.setItem(`service-${project}`, String(service))
+      sessionStorage.setItem(projectKey('service', project), String(service))
     } catch {
       /* The booking works without persistence. */
     }

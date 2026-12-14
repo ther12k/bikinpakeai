@@ -13,6 +13,10 @@ import {
   type StorageLike,
 } from '../src/project-snapshot'
 import { getStoredSessionState, registerStoredValue } from '../src/model'
+import { projectKey } from '../src/storage-keys'
+
+/** Canonical storage key for the seeded clinic project. */
+const k = (base: string) => `studio-v1:${projectKey(base, 'Klinik Gigi')}`
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>()
@@ -146,10 +150,9 @@ test('export -> wipe -> import restores 100% of project state', () => {
   expect(JSON.parse(after['studio-v1:project-templates'])).toEqual({
     'Klinik Gigi': 'clinic',
   })
-  expect(JSON.parse(after['studio-v1:schema-version-Klinik Gigi'])).toBe(1)
-  expect(before['studio-v1:stage-v2-Klinik Gigi']).toBe(
-    after['studio-v1:stage-v2-Klinik Gigi'],
-  )
+  expect(JSON.parse(after[k('schema-version')])).toBe(1)
+  // Seeded under the legacy key, restored under the canonical key.
+  expect(before['studio-v1:stage-v2-Klinik Gigi']).toBe(after[k('stage-v2')])
 })
 
 test('v0 stored state migrates to schemaVersion 1 without data loss', () => {
@@ -159,7 +162,17 @@ test('v0 stored state migrates to schemaVersion 1 without data loss', () => {
   const before = storage.dump()
   expect(migrateStoredProject(storage, 'Klinik Gigi')).toEqual({ from: 0, to: 1 })
   const after = storage.dump()
-  for (const [key, value] of Object.entries(before)) expect(after[key]).toBe(value)
+  // Every seeded project value survives under its canonical key;
+  // registry/global entries are untouched.
+  for (const [key, value] of Object.entries(before)) {
+    if (key.endsWith('-Klinik Gigi')) {
+      const base = key.slice('studio-v1:'.length, -'-Klinik Gigi'.length)
+      expect(after[k(base)]).toBe(value)
+    } else {
+      expect(after[key]).toBe(value)
+    }
+  }
+  expect(JSON.parse(after[k('schema-version')])).toBe(1)
   expect(migrateStoredProject(storage, 'Klinik Gigi')).toEqual({ from: 1, to: 1 })
 })
 
@@ -254,7 +267,7 @@ test('mid-write storage failure rolls back to the previous project', () => {
   seedProject(storage)
   const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
   const before = storage.dump()
-  snapshot.state['stage-v2-Klinik Gigi'] = 5
+  snapshot.state[projectKey('stage-v2', 'Klinik Gigi')] = 5
   storage.writes = 0
   storage.failAfter = 4
   expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored')
@@ -269,6 +282,10 @@ test('global keys survive suffix collision and are never pruned on import', () =
     state: { ...completeState('vars'), 'environment-vars': [{ key: 'A', value: '1' }] },
   }))
   expect(snapshot.project.name).toBe('vars')
+  // The global rows stay global; vars' own environment (unrepresentable
+  // in the legacy spelling) defaults instead of rejecting the file.
+  expect(snapshot.state['environment-vars']).toEqual([{ key: 'A', value: '1' }])
+  expect(snapshot.state[projectKey('environment', 'vars')]).toBe('Production')
 
   const storage = new MemoryStorage()
   seedProject(storage)
@@ -306,7 +323,7 @@ test('state:{} and snapshots missing required keys are rejected', () => {
   )
   const partial = completeState('X')
   delete partial['notes-X']
-  expect(() => parseProjectSnapshot(snapshotText('X', partial))).toThrow('notes-X')
+  expect(() => parseProjectSnapshot(snapshotText('X', partial))).toThrow('notes')
   // A complete minimal snapshot parses.
   expect(parseProjectSnapshot(snapshotText('X', completeState('X'))).project.name).toBe('X')
 })
@@ -338,12 +355,16 @@ test('quota rollback deletes enlarged entries before restoring old values', () =
   storage.capacity = oldTotal + 50
   // Import shrinks notes (freeing quota), enlarges branch into the freed
   // space, then fails writing an enlarged screen entry.
-  const { 'notes-Klinik Gigi': _n, 'branch-Klinik Gigi': _b, 'screen-Klinik Gigi': _s, ...rest } =
-    snapshot.state
+  const {
+    [projectKey('notes', 'Klinik Gigi')]: _n,
+    [projectKey('branch', 'Klinik Gigi')]: _b,
+    [projectKey('screen', 'Klinik Gigi')]: _s,
+    ...rest
+  } = snapshot.state
   snapshot.state = {
-    'notes-Klinik Gigi': [],
-    'branch-Klinik Gigi': 'b'.repeat(1800),
-    'screen-Klinik Gigi': 's'.repeat(1800),
+    [projectKey('notes', 'Klinik Gigi')]: [],
+    [projectKey('branch', 'Klinik Gigi')]: 'b'.repeat(1800),
+    [projectKey('screen', 'Klinik Gigi')]: 's'.repeat(1800),
     ...rest,
   }
   expect(() => applyProjectSnapshot(storage, snapshot)).toThrow('restored and verified')
@@ -361,7 +382,7 @@ test('rollback that cannot restore reports failure honestly', () => {
   const storage = new DeadStorage()
   seedProject(storage)
   const snapshot = collectProjectSnapshot(storage, 'Klinik Gigi', 'clinic')
-  snapshot.state['stage-v2-Klinik Gigi'] = 5
+  snapshot.state[projectKey('stage-v2', 'Klinik Gigi')] = 5
   // First write succeeds, then storage dies for import AND rollback.
   const original = storage.setItem.bind(storage)
   let writes = 0
@@ -393,8 +414,8 @@ test('export composes from active state even when setItem fails', () => {
     'notes-Klinik Gigi': activeNotes,
     'stage-v2-Klinik Gigi': 4,
   })
-  expect(snapshot.state['notes-Klinik Gigi']).toEqual(activeNotes)
-  expect(snapshot.state['stage-v2-Klinik Gigi']).toBe(4)
+  expect(snapshot.state[projectKey('notes', 'Klinik Gigi')]).toEqual(activeNotes)
+  expect(snapshot.state[projectKey('stage-v2', 'Klinik Gigi')]).toBe(4)
 })
 
 test('unsupported version is rejected before export materializes anything', () => {

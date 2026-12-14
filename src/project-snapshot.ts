@@ -5,10 +5,17 @@
 
 import type { ProjectTemplate } from './model'
 import { isIsoDateTime, validateResult } from './handoff-contract'
+import {
+  STORAGE_PREFIX,
+  isGlobalStorageKey,
+  legacyProjectKey,
+  parseProjectKey,
+  projectKey,
+} from './storage-keys'
 
 export const SCHEMA_VERSION = 1
 export const SNAPSHOT_APP = 'bikinpakeai'
-const PREFIX = 'studio-v1:'
+const PREFIX = STORAGE_PREFIX
 export const MAX_SNAPSHOT_BYTES = 5 * 1024 * 1024
 
 export type ProjectSnapshot = {
@@ -30,9 +37,11 @@ export interface StorageLike {
 
 export class SnapshotError extends Error {}
 
-// Per-project keys are `<base>-<project name>`; chat keys embed the mode:
-// `chat-<mode>-<project name>`. Bases are whitelisted so an import can never
-// write arbitrary localStorage keys.
+// Per-project keys are canonical length-prefixed keys (see storage-keys.ts:
+// `p:<len>:<project>:<base>`); chat bases embed the mode: `chat-<mode>`.
+// The legacy `<base>-<project name>` spelling is accepted on read/import
+// and normalized to canonical. Bases are whitelisted so an import can
+// never write arbitrary localStorage keys.
 export const PROJECT_KEY_BASES = [
   'schema-version',
   'stage-v2',
@@ -105,41 +114,152 @@ export const REQUIRED_STATE_BASES = [
   'published',
 ] as const
 
-function isProjectKey(key: string, project: string): boolean {
-  if ((GLOBAL_KEYS as readonly string[]).includes(key)) return true
-  if (!key.endsWith(`-${project}`)) return false
+const isValidBase = (base: string): boolean =>
+  (PROJECT_KEY_BASES as readonly string[]).includes(base) ||
+  /^chat-[A-Za-z]+$/.test(base)
+
+const CHAT_BASES = ['chat-Planning', 'chat-Design'] as const
+
+/**
+ * Map any acceptable state/storage key for `project` to its canonical
+ * spelling, or null when the key is not this project's (or a global's).
+ * Accepts canonical keys, legacy `<base>-<project>` keys, and globals.
+ * A legacy key that is also a global (`environment-vars` for project
+ * "vars") maps to the global — never to that project's `environment`.
+ */
+function canonicalStateKey(key: string, project: string): string | null {
+  if ((GLOBAL_KEYS as readonly string[]).includes(key)) return key
+  const parsed = parseProjectKey(key)
+  if (parsed)
+    return parsed.project === project && isValidBase(parsed.base) ? key : null
+  if (isGlobalStorageKey(key)) return null
+  if (!key.endsWith(`-${project}`)) return null
   const base = key.slice(0, key.length - project.length - 1)
-  if ((PROJECT_KEY_BASES as readonly string[]).includes(base)) return true
-  return /^chat-[A-Za-z]+$/.test(base)
+  return isValidBase(base) ? projectKey(base, project) : null
+}
+
+function isProjectKey(key: string, project: string): boolean {
+  return canonicalStateKey(key, project) !== null
+}
+
+/**
+ * Every (base, project) pair a legacy key could belong to. Overlapping
+ * bases make some legacy keys ambiguous: `branch-snapshots-demo` is
+ * branch-snapshots/demo AND branch/snapshots-demo. Such an entry is the
+ * only copy both projects can read until each has migrated, so it may
+ * only be deleted once every other claimant has a canonical entry.
+ */
+function legacyInterpretations(
+  key: string,
+): { base: string; project: string }[] {
+  if (isGlobalStorageKey(key) || parseProjectKey(key)) return []
+  const found: { base: string; project: string }[] = []
+  for (const base of PROJECT_KEY_BASES)
+    if (key.startsWith(`${base}-`) && key.length > base.length + 1)
+      found.push({ base, project: key.slice(base.length + 1) })
+  const chat = /^(chat-[A-Za-z]+)-(.+)$/.exec(key)
+  if (chat) found.push({ base: chat[1], project: chat[2] })
+  return found
+}
+
+/**
+ * True when deleting legacy `key` cannot lose data: every claimant other
+ * than (`exceptBase`, `exceptProject`) — whose claim the caller is
+ * superseding — already has its canonical entry in storage.
+ */
+function legacyKeyReleasable(
+  storage: StorageLike,
+  key: string,
+  exceptBase: string,
+  exceptProject: string,
+): boolean {
+  return legacyInterpretations(key)
+    .filter((i) => !(i.base === exceptBase && i.project === exceptProject))
+    .every(
+      (i) => storage.getItem(`${PREFIX}${projectKey(i.base, i.project)}`) !== null,
+    )
 }
 
 export const schemaVersionKey = (project: string) =>
-  `${PREFIX}schema-version-${project}`
+  `${PREFIX}${projectKey('schema-version', project)}`
+
+const legacySchemaVersionKey = (project: string) =>
+  `${PREFIX}${legacyProjectKey('schema-version', project)}`
+
+/** Stored schema version: canonical key wins, legacy key is the fallback. */
+function readStoredSchemaVersion(
+  storage: StorageLike,
+  project: string,
+): { found: boolean; version: unknown } {
+  const raw =
+    storage.getItem(schemaVersionKey(project)) ??
+    storage.getItem(legacySchemaVersionKey(project))
+  if (raw === null) return { found: false, version: undefined }
+  try {
+    return { found: true, version: JSON.parse(raw) }
+  } catch {
+    return { found: true, version: NaN }
+  }
+}
+
+function unsupportedVersion(project: string, version: unknown): SnapshotError {
+  return new SnapshotError(
+    `Project "${project}" uses unsupported schema version ${String(version)}; this build understands version ${SCHEMA_VERSION}.`,
+  )
+}
 
 /**
- * Migration-on-load: state written before M1 Task 2 has no schema version
- * (v0). The v0 -> v1 migration is a pure stamp — the shape did not change —
- * so existing projects keep every byte. Returns the version found.
+ * Migration-on-load. Two lossless steps, both best-effort per write (a
+ * quota failure leaves the legacy copy in place, which every read path
+ * still falls back to):
+ *  1. v0 -> v1 stamp (M1 Task 2): no version key means pre-versioning
+ *     state; the shape did not change.
+ *  2. Legacy `<base>-<project>` keys (PR #7) are copied to canonical
+ *     length-prefixed keys. A legacy entry is deleted only once every
+ *     project that could claim it has a canonical entry, so colliding
+ *     projects (demo vs snapshots-demo) each keep the shared value and
+ *     then diverge independently — no data loss.
+ * Throws only for an unsupported stored schema version.
  */
 export function migrateStoredProject(
   storage: StorageLike,
   project: string,
 ): { from: number; to: number } {
-  const raw = storage.getItem(schemaVersionKey(project))
-  if (raw === null) {
-    storage.setItem(schemaVersionKey(project), JSON.stringify(SCHEMA_VERSION))
-    return { from: 0, to: SCHEMA_VERSION }
+  const { found, version } = readStoredSchemaVersion(storage, project)
+  if (found && version !== SCHEMA_VERSION)
+    throw unsupportedVersion(project, version)
+  const tryWrite = (write: () => void) => {
+    try {
+      write()
+    } catch {
+      /* Best-effort: legacy fallback keeps the data readable. */
+    }
   }
-  let version: unknown
-  try {
-    version = JSON.parse(raw)
-  } catch {
-    version = NaN
+  for (const base of [...PROJECT_KEY_BASES, ...CHAT_BASES]) {
+    const canonical = projectKey(base, project)
+    const legacy = legacyProjectKey(base, project)
+    if (isGlobalStorageKey(legacy)) continue
+    if (storage.getItem(`${PREFIX}${canonical}`) === null) {
+      const raw = storage.getItem(`${PREFIX}${legacy}`)
+      if (raw !== null)
+        tryWrite(() => storage.setItem(`${PREFIX}${canonical}`, raw))
+    }
   }
-  if (version === SCHEMA_VERSION) return { from: 1, to: 1 }
-  throw new SnapshotError(
-    `Project "${project}" uses unsupported schema version ${String(version)}; this build understands version ${SCHEMA_VERSION}.`,
-  )
+  if (storage.getItem(schemaVersionKey(project)) === null)
+    tryWrite(() =>
+      storage.setItem(schemaVersionKey(project), JSON.stringify(SCHEMA_VERSION)),
+    )
+  for (const base of [...PROJECT_KEY_BASES, ...CHAT_BASES]) {
+    const legacy = legacyProjectKey(base, project)
+    if (isGlobalStorageKey(legacy)) continue
+    if (
+      storage.getItem(`${PREFIX}${legacy}`) !== null &&
+      storage.getItem(`${PREFIX}${projectKey(base, project)}`) !== null &&
+      legacyKeyReleasable(storage, legacy, base, project)
+    )
+      tryWrite(() => storage.removeItem(`${PREFIX}${legacy}`))
+  }
+  return { from: found ? SCHEMA_VERSION : 0, to: SCHEMA_VERSION }
 }
 
 /**
@@ -153,18 +273,41 @@ export function assertStoredSchemaVersion(
   storage: StorageLike,
   project: string,
 ): void {
-  const raw = storage.getItem(schemaVersionKey(project))
-  if (raw === null) return
-  let version: unknown
-  try {
-    version = JSON.parse(raw)
-  } catch {
-    version = NaN
+  const { found, version } = readStoredSchemaVersion(storage, project)
+  if (found && version !== SCHEMA_VERSION)
+    throw unsupportedVersion(project, version)
+}
+
+/**
+ * Persisted entries for `project`, keyed canonically. Legacy entries are
+ * mapped to their canonical key; a valid canonical entry always wins
+ * over the legacy copy, and a corrupt entry is skipped (a valid legacy
+ * copy can still fill in for a corrupt canonical one).
+ */
+function collectStoredState(
+  storage: StorageLike,
+  project: string,
+): Record<string, unknown> {
+  const state: Record<string, unknown> = {}
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const key = full.slice(PREFIX.length)
+    const canonical = canonicalStateKey(key, project)
+    if (canonical === null) continue
+    const raw = storage.getItem(full)
+    if (raw === null) continue
+    let value: unknown
+    try {
+      value = JSON.parse(raw)
+    } catch {
+      continue
+    }
+    if (key === canonical) state[canonical] = value
+    else if (!Object.prototype.hasOwnProperty.call(state, canonical))
+      state[canonical] = value
   }
-  if (version !== SCHEMA_VERSION)
-    throw new SnapshotError(
-      `Project "${project}" uses unsupported schema version ${String(version)}; this build understands version ${SCHEMA_VERSION}.`,
-    )
+  return state
 }
 
 export function collectProjectSnapshot(
@@ -174,21 +317,8 @@ export function collectProjectSnapshot(
   now: Date = new Date(),
 ): ProjectSnapshot {
   migrateStoredProject(storage, project)
-  const state: Record<string, unknown> = {}
-  for (let i = 0; i < storage.length; i++) {
-    const full = storage.key(i)
-    if (!full?.startsWith(PREFIX)) continue
-    const key = full.slice(PREFIX.length)
-    if (!isProjectKey(key, project)) continue
-    const raw = storage.getItem(full)
-    if (raw === null) continue
-    try {
-      state[key] = JSON.parse(raw)
-    } catch {
-      // A corrupt entry cannot round-trip; skip it rather than exporting junk.
-    }
-  }
-  state[`schema-version-${project}`] = SCHEMA_VERSION
+  const state = collectStoredState(storage, project)
+  state[projectKey('schema-version', project)] = SCHEMA_VERSION
   return {
     app: SNAPSHOT_APP,
     schemaVersion: SCHEMA_VERSION,
@@ -214,26 +344,14 @@ export function composeProjectSnapshot(
   now: Date = new Date(),
 ): ProjectSnapshot {
   assertStoredSchemaVersion(storage, project)
-  const state: Record<string, unknown> = {}
-  for (let i = 0; i < storage.length; i++) {
-    const full = storage.key(i)
-    if (!full?.startsWith(PREFIX)) continue
-    const key = full.slice(PREFIX.length)
-    if (!isProjectKey(key, project)) continue
-    const raw = storage.getItem(full)
-    if (raw === null) continue
-    try {
-      state[key] = JSON.parse(raw)
-    } catch {
-      // Corrupt persisted entry: the active overlay below replaces it.
-    }
-  }
+  const state = collectStoredState(storage, project)
   for (const [key, value] of Object.entries(activeState)) {
-    if (!isProjectKey(key, project))
+    const canonical = canonicalStateKey(key, project)
+    if (canonical === null)
       throw new SnapshotError(`Active state key "${key}" is not exportable for project "${project}".`)
-    state[key] = value
+    state[canonical] = value
   }
-  state[`schema-version-${project}`] = SCHEMA_VERSION
+  state[projectKey('schema-version', project)] = SCHEMA_VERSION
   return {
     app: SNAPSHOT_APP,
     schemaVersion: SCHEMA_VERSION,
@@ -511,34 +629,52 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
     fail('Snapshot exportedAt must be an ISO 8601 date-time string.')
   if (!isRecord(data.state)) fail('Snapshot state must be an object.')
   const name = (data.project.name as string).trim()
+  // Normalize to canonical keys: snapshots exported before PR #7 carry
+  // legacy `<base>-<project>` keys and must still import; new exports
+  // carry canonical keys. Both spellings of one entry in a single file
+  // is ambiguous and rejected. Global keys win over suffix stripping: a
+  // project named "vars" must not turn the global "environment-vars"
+  // into its `environment` entry.
+  const state: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(data.state)) {
-    if (!isProjectKey(key, name))
+    const canonical = canonicalStateKey(key, name)
+    if (canonical === null)
       fail(`Snapshot contains an unexpected state key "${key}" for project "${name}".`)
-    // Global keys win over suffix stripping: a project named "vars" must
-    // not turn the global "environment-vars" into base "environment".
-    const base = (GLOBAL_KEYS as readonly string[]).includes(key)
-      ? key
-      : key.endsWith(`-${name}`)
-        ? key.slice(0, key.length - name.length - 1)
-        : key
+    if (Object.prototype.hasOwnProperty.call(state, canonical))
+      fail(`Snapshot contains duplicate state for "${canonical}" (key "${key}").`)
+    const base = (GLOBAL_KEYS as readonly string[]).includes(canonical)
+      ? canonical
+      : parseProjectKey(canonical)!.base
     checkEntry(base, key, value)
+    state[canonical] = value
   }
+  // Compat: a pre-PR#7 snapshot of a project named "vars" could not
+  // represent both the global `environment-vars` rows and its own
+  // `environment` entry — they were the same key, and the rows won.
+  // Default the lost environment instead of rejecting the old file.
+  if (
+    !Object.prototype.hasOwnProperty.call(state, projectKey('environment', name)) &&
+    legacyProjectKey('environment', name) === 'environment-vars' &&
+    Object.prototype.hasOwnProperty.call(state, 'environment-vars')
+  )
+    state[projectKey('environment', name)] = 'Production'
   // A v1 snapshot is a complete project, not a patch: every key the app
   // materializes on export must be present. Without this, state:{} would
   // "import" successfully and replace (delete) the existing project.
   const missing = REQUIRED_STATE_BASES.filter(
-    (base) => !Object.prototype.hasOwnProperty.call(data.state, `${base}-${name}`),
+    (base) =>
+      !Object.prototype.hasOwnProperty.call(state, projectKey(base, name)),
   )
   if (missing.length)
     fail(
-      `Snapshot is missing required project state: ${missing.map((b) => `${b}-${name}`).join(', ')}.`,
+      `Snapshot is missing required project state: ${missing.join(', ')} (for project "${name}").`,
     )
   return {
     app: SNAPSHOT_APP,
     schemaVersion: SCHEMA_VERSION,
     exportedAt: data.exportedAt,
     project: { name, template: data.project.template as ProjectTemplate },
-    state: data.state,
+    state,
   }
 }
 
@@ -552,6 +688,19 @@ export function applyProjectSnapshot(
   snapshot: ProjectSnapshot,
 ): void {
   const { name, template } = snapshot.project
+  // Normalize defensively (parseProjectSnapshot already does): legacy
+  // keys become canonical, canonical wins over a legacy duplicate, and
+  // foreign keys are refused rather than written to storage.
+  const state: Record<string, unknown> = {}
+  for (const pass of ['legacy', 'canonical'] as const)
+    for (const [key, value] of Object.entries(snapshot.state)) {
+      const canonical = canonicalStateKey(key, name)
+      if (canonical === null)
+        throw new SnapshotError(
+          `Snapshot contains an unexpected state key "${key}" for project "${name}".`,
+        )
+      if ((key === canonical) === (pass === 'canonical')) state[canonical] = value
+    }
   // Back up every entry we may touch so a mid-write failure (e.g.
   // QuotaExceededError) rolls back instead of leaving a half-replaced
   // project behind.
@@ -564,22 +713,33 @@ export function applyProjectSnapshot(
     const full = storage.key(i)
     if (!full?.startsWith(PREFIX)) continue
     const key = full.slice(PREFIX.length)
-    if (isProjectKey(key, name)) {
+    const canonical = canonicalStateKey(key, name)
+    if (canonical !== null) {
       remember(full)
       // Workspace-global keys are never pruned by an import; only this
-      // project's own stale entries are replaced wholesale.
+      // project's own stale entries are replaced wholesale. A legacy
+      // entry is pruned (stale or superseded by the imported canonical
+      // entry) only when no other colliding project still needs it as
+      // its sole copy — otherwise it stays until that project migrates.
       const isGlobal = (GLOBAL_KEYS as readonly string[]).includes(key)
-      if (!isGlobal && !Object.prototype.hasOwnProperty.call(snapshot.state, key)) stale.push(full)
+      if (isGlobal) continue
+      if (key === canonical) {
+        if (!Object.prototype.hasOwnProperty.call(state, key)) stale.push(full)
+      } else if (
+        legacyKeyReleasable(storage, key, parseProjectKey(canonical)!.base, name)
+      ) {
+        stale.push(full)
+      }
     }
   }
-  for (const key of Object.keys(snapshot.state)) remember(`${PREFIX}${key}`)
+  for (const key of Object.keys(state)) remember(`${PREFIX}${key}`)
   for (const key of ['projects', 'project-templates', 'active-project'])
     remember(`${PREFIX}${key}`)
   remember(schemaVersionKey(name))
 
   try {
     for (const full of stale) storage.removeItem(full)
-    for (const [key, value] of Object.entries(snapshot.state))
+    for (const [key, value] of Object.entries(state))
       storage.setItem(`${PREFIX}${key}`, JSON.stringify(value))
     storage.setItem(schemaVersionKey(name), JSON.stringify(SCHEMA_VERSION))
 

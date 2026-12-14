@@ -8,6 +8,7 @@ import {
   validateResult,
   type HandoffInput,
 } from '../src/handoff-contract'
+import { projectKey } from '../src/storage-keys'
 import { createStoredSetter, getStoredSessionState } from '../src/model'
 import { parseProjectSnapshot } from '../src/project-snapshot'
 import type { BoardTask } from '../src/planning'
@@ -209,7 +210,8 @@ test('snapshot board task id colliding with impl-* is rejected before export', (
     project: { name, template: 'clinic' },
     state,
   }))
-  const boardTasks = snapshot.state[`task-board-${name}`] as BoardTask[]
+  // Legacy-key snapshot input is normalized to canonical keys.
+  const boardTasks = snapshot.state[projectKey('task-board', name)] as BoardTask[]
   const handoff = buildHandoff({ ...input, boardTasks })
   expect(handoff.tasks[0].id).toBe('impl-01')
   expect(handoff.implementation[0].id).toBe('impl-01')

@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, type SetStateAction } from 'react'
+import { STORAGE_PREFIX, legacyFallbackKey } from './storage-keys'
 import {
   House,
   CalendarDays,
@@ -126,8 +127,30 @@ export function useStored<T>(key: string, initial: T) {
     if (sessionStore.has(key)) return sessionStore.get(key) as T
     let resolved = initial
     try {
-      const old = localStorage.getItem(`studio-v1:${key}`)
-      if (old) resolved = JSON.parse(old) as T
+      const old = localStorage.getItem(`${STORAGE_PREFIX}${key}`)
+      if (old) {
+        resolved = JSON.parse(old) as T
+      } else {
+        // Read-compat: state written before PR #7 used the ambiguous
+        // `<base>-<project>` spelling. Copy it to the canonical key so
+        // colliding projects diverge from now on, but do NOT delete the
+        // legacy entry here — it may be the only copy another colliding
+        // project (not yet opened since the upgrade) can still read.
+        // migrateStoredProject removes it once every project that could
+        // claim it has a canonical entry.
+        const legacy = legacyFallbackKey(key)
+        const legacyRaw = legacy
+          ? localStorage.getItem(`${STORAGE_PREFIX}${legacy}`)
+          : null
+        if (legacyRaw) {
+          resolved = JSON.parse(legacyRaw) as T
+          try {
+            localStorage.setItem(`${STORAGE_PREFIX}${key}`, legacyRaw)
+          } catch {
+            /* Best-effort migration; the legacy copy still loads. */
+          }
+        }
+      }
     } catch {
       resolved = initial
     }
@@ -163,7 +186,7 @@ export function createStoredSetter<T>(
     sessionStore.set(key, next)
     // Commit before navigating: a preview screen may unmount in the same event.
     try {
-      storage().setItem(`studio-v1:${key}`, JSON.stringify(next))
+      storage().setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
     } catch {
       /* Storage is optional in private browsing. */
     }

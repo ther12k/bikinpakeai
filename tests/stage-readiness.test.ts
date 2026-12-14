@@ -1,5 +1,6 @@
-import { expect, test } from 'bun:test'
+import { describe, expect, test } from 'bun:test'
 import { completedStages, deployReadiness } from '../src/stage-readiness'
+import { realTestsPassed, type ImportedResult } from '../src/result-import'
 
 test('deploy is not ready while development or testing is incomplete', () => {
   const seeded = [true, true, true, true, true]
@@ -81,4 +82,60 @@ test('malformed preflight checklist length is normalized, missing = not done', (
     checks: [],
   })
   expect(empty.effectiveChecks).toEqual([false, false, false, false, false])
+})
+
+// Astra Check B: contradictory results must not become release-ready.
+// testsDone is derived exactly as App.tsx derives it when a real result
+// is attached; buildDone/design/manual checks are all satisfied, so
+// readiness hinges solely on the result.
+describe('contradictory result readiness matrix', () => {
+  const ctx = 'ctx-aaaaaaaa'
+  const imported = (
+    status: ImportedResult['status'],
+    verification: ImportedResult['verification'],
+    ctxId = ctx,
+  ): ImportedResult =>
+    ({ status, verification, ctxId, importedAt: '2026-12-14T00:00:00.000Z' }) as ImportedResult
+  const passed = [{ command: 'bun test', status: 'passed' as const }]
+  const ready = (result: ImportedResult) =>
+    deployReadiness({
+      designApproved: true,
+      buildDone: true,
+      testsDone: realTestsPassed(result, ctx),
+      checks: [true, true, true, true, true],
+    }).ready
+
+  test('completed + all verification passed is release-ready', () => {
+    expect(realTestsPassed(imported('completed', passed), ctx)).toBe(true)
+    expect(ready(imported('completed', passed))).toBe(true)
+  })
+
+  test('partial/failed + verification passed is NOT release-ready', () => {
+    for (const status of ['partial', 'failed'] as const) {
+      expect(realTestsPassed(imported(status, passed), ctx)).toBe(false)
+      expect(ready(imported(status, passed))).toBe(false)
+    }
+  })
+
+  test('completed with no/failed/skipped verification is blocked', () => {
+    expect(ready(imported('completed', []))).toBe(false)
+    expect(
+      ready(imported('completed', [{ command: 'bun test', status: 'failed' }])),
+    ).toBe(false)
+    expect(
+      ready(imported('completed', [{ command: 'bun test', status: 'skipped' }])),
+    ).toBe(false)
+    expect(
+      ready(
+        imported('completed', [
+          ...passed,
+          { command: 'bun run build', status: 'failed' },
+        ]),
+      ),
+    ).toBe(false)
+  })
+
+  test('completed + passed but stale ctx is blocked', () => {
+    expect(ready(imported('completed', passed, 'ctx-bbbbbbbb'))).toBe(false)
+  })
 })
