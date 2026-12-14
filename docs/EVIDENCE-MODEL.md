@@ -44,6 +44,36 @@ Rules:
 - Partial/failed overall status never becomes release-ready regardless
   of verification rows (closed in PR #7; keep as regression).
 
+### Label downgrade and connection pinning
+
+**Repo matched** is an observation at a moment, not a permanent
+property of a run. A match record pins: project UUID, `runId`,
+repository identity (canonical root + remote fingerprint when
+available), branch, observed HEAD, working-tree state (clean, or the
+exact changed-file set), and observation time. The label is current
+only while that pin still describes the connected repository.
+
+- Bridge disconnect, repository switch, branch switch, HEAD movement,
+  or a working-tree change that alters the matched file set
+  **downgrades the displayed label to Agent reported** (with "repo
+  match stale — reconnect to re-check" shown). The historical match
+  record is kept in run history; it just stops being current evidence.
+- Release readiness re-evaluates the pin at gate time: a run matched
+  against an old HEAD does not satisfy a Repo-matched gate for a newer
+  HEAD, and vice versa. Reconnecting and re-observing the same
+  HEAD/tree restores Repo matched without re-importing the result.
+- Manual mode is never independent evidence: without a bridge
+  observation, the ceiling is **Agent reported**, however the result
+  arrived. Typing a commit SHA or URL into the workspace does not
+  raise the label.
+- **Locally verified** similarly pins the revision checks ran against;
+  if HEAD moves, verification is stale for the new revision.
+
+Acceptance tests (G4): connect → report result → match → disconnect
+(label downgrades, readiness blocks) → reconnect same HEAD (label
+restores) → move HEAD (gate blocks for both old-run/new-HEAD and
+new-run/old-HEAD pairings) → dirty the matched file set (downgrade).
+
 ## Execution identity
 
 `ctxId` identifies the approved specification. It does not identify an

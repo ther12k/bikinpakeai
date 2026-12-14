@@ -50,6 +50,21 @@ artifact**, not only Vite dev mode, and must answer:
    the origin never changes.)
 3. What origin value does pairing validate for each supported model?
 
+**Fail-closed default for `file://`:** a standalone artifact opened
+from disk typically has an opaque origin (`Origin: null`) that cannot
+be distinguished from any other local file or sandboxed frame. Origin
+validation therefore cannot establish workspace identity for `file://`,
+so **pairing from an opaque origin is refused by default**. The demo/
+manual mode remains fully usable; bridge pairing requires a workspace
+served from a known loopback origin (e.g. the bridge itself serving
+the workspace on `http://127.0.0.1:<port>`), unless PR #9 proves a
+pairing ceremony that binds the token to the specific artifact without
+relying on `Origin` — in which case that proof, not convenience,
+changes this default. Restoring existing projects into the
+localhost-served workspace (snapshot export/import, schema v2
+migration) is a prerequisite gate for that distribution model, tested
+before pairing ships (see PROJECT-SCHEMA-V2.md cross-origin restore).
+
 The RFC assumes the bridge is started as e.g. `bunx bikinpakeai-bridge`
 (or an equivalent single binary) from the repository directory or with
 an explicit `--repo <path>`. Packaging is an implementation detail of
@@ -61,7 +76,7 @@ PR #9; the security contract below is not.
 | --- | --- |
 | Network | Loopback only (`127.0.0.1` / `::1`). Never bind `0.0.0.0`. |
 | Pairing | Explicit user pairing: bridge prints/shows a one-time pairing code (or the user confirms in the bridge terminal); workspace exchanges it for a session token. Token is per-bridge-process, stored only in memory/session storage, never in project snapshots or exports. |
-| Origin | Validate the browser `Origin` header against the supported distribution model(s); reject unknown origins even with a token. |
+| Origin | Validate the browser `Origin` header against the supported distribution model(s); reject unknown **and opaque (`null`) origins** even with a token — `file://` pairing is fail-closed by default (above). |
 | Repository scope | Exactly one bound repository per bridge process, chosen by the user at startup or pairing. All file access is confined to that repository root (canonicalized, symlink escapes rejected). |
 | Filesystem | No unrestricted filesystem API. Reads are limited to: git metadata, working-tree status/diff summaries, the result file, and explicitly allowlisted paths. |
 | Execution | No arbitrary command execution endpoint. No automatic trust of commands found in task/result files. No automatic dependency installation. |

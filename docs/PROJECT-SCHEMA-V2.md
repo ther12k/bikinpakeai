@@ -93,6 +93,34 @@ Origin caveat: if the bridge changes how the workspace is served
 are both origin-partitioned. Snapshot export/import is the guaranteed
 cross-origin path and must be tested as such.
 
+### Cross-origin restore gate
+
+"Guaranteed" is a tested gate, not an assumption. Before the
+localhost-served distribution ships, restore must pass, end to end,
+from the old origin's export into a fresh origin:
+
+1. **Backup first**: export a private backup from the old origin and
+   verify it re-imports there before touching the new origin. The old
+   origin's data is not deleted by migration; cleanup is a separate,
+   explicit user action after verified restore.
+2. **Quota and caps**: a snapshot near the 5 MiB cap, and one whose
+   restore would exceed the destination origin quota, must fail
+   atomically — stop, report, leave destination unchanged, allow
+   retry after freeing space. Partial restore is never presented as
+   success.
+3. **Overlap reconciliation**: restoring projects whose UUIDs or names
+   already exist at the destination prompts per project (keep both
+   with new UUID / replace / skip); silent overwrite and silent
+   duplication are both forbidden. Retry after a failed restore must
+   reconcile against what actually landed, not duplicate it.
+4. **Cleanup**: a failed/aborted restore removes its own partial
+   records; a successful restore leaves no tombstones or orphan keys
+   that later exports would resurrect.
+5. **Secrets**: private backup vs shareable export distinction holds
+   across origins — shareable exports exclude credentials, BYOK keys,
+   and bridge tokens even when restored from a private backup, and
+   restored environment values are flagged for review before use.
+
 ## Snapshot compatibility
 
 - Snapshot schema v2 carries `projectId`, schema version, and the
