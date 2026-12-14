@@ -29,7 +29,11 @@ export type {
   ResultRunBinding,
   RunProvenance,
 } from './run-contract'
-export { runProvenanceOf } from './run-contract'
+export {
+  activeExportedRun,
+  exportedRunRecordOf,
+  runProvenanceOf,
+} from './run-contract'
 
 export const HANDOFF_KIND = 'bikinpakeai-handoff'
 export const RESULT_KIND = 'bikinpakeai-result'
@@ -200,7 +204,17 @@ export function handoffContentDigest(handoff: HandoffV3): string {
 
 const STACK_LABELS = ['Frontend', 'Services', 'Database', 'Styling']
 
-export function buildHandoff(input: HandoffInput): HandoffV3 {
+/** Spec-only input: everything ctxId/specDigest bind, nothing volatile
+ * (export time, runId, observed repository/base). */
+export type SpecIdentityInput = Omit<
+  HandoffInput,
+  'exportedAt' | 'runId' | 'repositoryId' | 'baseCommit'
+>
+
+/** The handoff body fields the spec is derived from. Shared by
+ * specIdentityOf (render/import checks) and buildHandoff (export) so
+ * both hash byte-identical spec content. */
+function handoffBody(input: SpecIdentityInput) {
   const tasks: HandoffTask[] = input.boardTasks.map((t) => ({
     id: t.id,
     title: t.title,
@@ -245,20 +259,43 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
       screens: input.screens.map((s) => ({ id: s.id, name: s.name, kind: s.kind })),
     },
   }
-  // ctxId is a content hash of the spec: identical project state exports
-  // the same id, so a result file can be matched to the exact handoff it
-  // answers. Agent preference is excluded — switching Pi/Claude Code does
-  // not change the spec. Volatile progress (board status, impl done) is
-  // NOT spec: importing a result flips those, and re-import must stay
-  // idempotent. Everything else — plan, task content/ids, design, stack,
-  // branch — binds the ctx, so a result for plan A cannot pass a changed
-  // plan B with the same ids. run.specDigest binds the same spec object
-  // with SHA-256; runId is unique per export even for an unchanged spec.
+  return body
+}
+
+/**
+ * Deterministic identity of the current spec: ctxId + specDigest only.
+ * Render/import paths use this instead of building a full handoff —
+ * no runId is minted and no handoff digest is computed just to throw
+ * them away (Dot PR #16 P3). Only an actual export builds a handoff.
+ *
+ * ctxId is a content hash of the spec: identical project state exports
+ * the same id, so a result file can be matched to the exact handoff it
+ * answers. Agent preference is excluded — switching Pi/Claude Code does
+ * not change the spec. Volatile progress (board status, impl done) is
+ * NOT spec: importing a result flips those, and re-import must stay
+ * idempotent. Everything else — plan, task content/ids, design, stack,
+ * branch — binds the ctx, so a result for plan A cannot pass a changed
+ * plan B with the same ids. specDigest binds the same spec object with
+ * SHA-256; runId is unique per export even for an unchanged spec.
+ */
+export function specIdentityOf(input: SpecIdentityInput): {
+  ctxId: string
+  specDigest: string
+} {
+  const spec = specFromBody(handoffBody(input))
+  return {
+    ctxId: `ctx-${fnv1a(JSON.stringify(spec))}`,
+    specDigest: digestOf(spec),
+  }
+}
+
+export function buildHandoff(input: HandoffInput): HandoffV3 {
+  const body = handoffBody(input)
   const spec = specFromBody(body)
   const ctxId = `ctx-${fnv1a(JSON.stringify(spec))}`
+  const specDigest = digestOf(spec)
   const exportedAt = (input.exportedAt ?? new Date()).toISOString()
   const runId = input.runId ?? generateRunId()
-  const specDigest = digestOf(spec)
   const baseCommit = input.baseCommit ?? null
   const instructions = [
     `You are implementing "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId}).`,

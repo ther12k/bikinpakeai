@@ -154,6 +154,29 @@ describe('release record flow decision', () => {
       expect(decideRecordRelease({ request: request(), current: { ...current, ...drift }, freshRepo: repo() }).ok).toBe(false)
     expect(decideRecordRelease({ request: request({ deployReady: false }), current, freshRepo: repo() }).ok).toBe(false)
   })
+  test('fresh observation must match recorded repository; newer run aborts', () => {
+    const bound = request({
+      activeRunId: 'run-a',
+      expectedBinding: { repositoryId: 'repo-1', baseCommit: null },
+    })
+    expect(decideRecordRelease({
+      request: bound,
+      current: { ...current, activeRunId: 'run-a' },
+      freshRepo: repo(),
+    }).ok).toBe(true)
+    // Same HEAD in a different repository is not the exported repo.
+    expect(decideRecordRelease({
+      request: bound,
+      current: { ...current, activeRunId: 'run-a' },
+      freshRepo: repo({ repoId: 'repo-2' }),
+    }).ok).toBe(false)
+    // Exporting run B during the publish await supersedes the capture.
+    expect(decideRecordRelease({
+      request: bound,
+      current: { ...current, activeRunId: 'run-b' },
+      freshRepo: repo(),
+    }).ok).toBe(false)
+  })
   test('manual request records without bridge', () => {
     const manual = capturePublishRequest({
       project: 'Demo', env: 'Staging', branch: 'main', ctxId: 'ctx-12345678',

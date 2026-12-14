@@ -61,8 +61,18 @@ Rules:
   7–40 hex chars or explicit `null` — omitting them is invalid.
 - Import binding: a v3 result's `specDigest` must match the current
   spec; when the last exported run is known (persisted per project as
-  `handoff-run` at export/copy), `runId` + `handoffDigest` must match
-  that exact export.
+  `handoff-run` at export/copy, including the observed `repositoryId`
+  and `baseCommit`), `runId` + `handoffDigest` + echoed `baseCommit`
+  must match that exact export — including an explicit null base (a
+  reported sha never satisfies an exported null, or vice versa).
+- Active-run currency (use time, not only import): exporting run B of
+  the same spec supersedes an accepted result A immediately. A stays
+  as labeled history but cannot pass Development/Testing, readiness,
+  or a Repo-matched pin until B's result is accepted. A legacy v1
+  result likewise cannot satisfy an active v3 run.
+- Manual import rechecks project/spec/run after the async file read,
+  before mutating state; a change during a delayed read cancels the
+  import with zero state change.
 - The bridge watches/reads both result filenames (v3 preferred, v1
   only when no v3 file exists) and excludes both from dirty/diff.
 - Evidence pins bind `runId`/`baseCommit`/`headCommit`/digests for v3
@@ -72,8 +82,9 @@ Rules:
 
 - **Legacy v1** handoff/result files remain readable and importable.
   A v1 result is labeled **Legacy v1 — no run binding**; missing run
-  identity is shown as missing and is never fabricated or upgraded.
-  A `run` field inside a v1 file is rejected.
+  identity is shown as missing and is never fabricated or upgraded,
+  and it cannot satisfy readiness for an active v3 run. A `run` field
+  inside a v1 file is rejected.
 - **There is no contract v2.** `schemaVersion: 2` is the project
   snapshot/store schema (PROJECT-SCHEMA-V2.md), never a handoff/result
   version; validators reject it with that explanation. Snapshot v2 is

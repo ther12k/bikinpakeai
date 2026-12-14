@@ -10,6 +10,7 @@ import {
   matchResultToRepo,
   resultId,
   type EvidenceLabel,
+  type ExpectedRunBinding,
   type RepoState,
 } from './bridge-evidence'
 import { previewEvidence, type PreviewProbe } from './preview-probe'
@@ -182,6 +183,13 @@ export type PublishRequest = {
   repoMatchRequired: boolean
   previewProbe: PreviewProbe | null
   deployReady: boolean
+  /** Active exported run at click time (null = none). Exporting a newer
+   * run during the publish await supersedes the captured result and
+   * must abort the record, even for the same spec ctx. */
+  activeRunId?: string | null
+  /** Binding recorded at export/pin time; the fresh repo observation
+   * must match it (base + repository), not just the result's claims. */
+  expectedBinding?: ExpectedRunBinding
 }
 
 export const capturePublishRequest = (input: {
@@ -195,6 +203,8 @@ export const capturePublishRequest = (input: {
   repoMatchRequired: boolean
   previewProbe: PreviewProbe | null
   deployReady: boolean
+  activeRunId?: string | null
+  expectedBinding?: ExpectedRunBinding
 }): PublishRequest => ({
   ...input,
   evidenceLabel: !input.result
@@ -213,7 +223,7 @@ export const capturePublishRequest = (input: {
  *   captured run — a cached label is never enough. */
 export function decideRecordRelease(input: {
   request: PublishRequest
-  current: { project: string; env: string; branch: string; ctxId: string; resultId: string | null; deployReady: boolean; repoMatchRequired: boolean }
+  current: { project: string; env: string; branch: string; ctxId: string; resultId: string | null; deployReady: boolean; repoMatchRequired: boolean; activeRunId?: string | null }
   freshRepo: RepoState | null
 }): { ok: true; evidenceLabel: EvidenceLabel } | { ok: false; reason: string } {
   const { request, current } = input
@@ -232,7 +242,9 @@ export function decideRecordRelease(input: {
     current.env !== request.env ||
     current.branch !== request.branch ||
     current.ctxId !== request.ctxId ||
-    current.resultId !== request.resultId
+    current.resultId !== request.resultId ||
+    (request.activeRunId !== undefined &&
+      current.activeRunId !== request.activeRunId)
   )
     return {
       ok: false,
@@ -244,7 +256,10 @@ export function decideRecordRelease(input: {
         ok: false,
         reason: 'strict release needs a fresh bridge observation of the captured run',
       }
-    if (!matchResultToRepo(request.result, input.freshRepo).matched)
+    if (
+      !matchResultToRepo(request.result, input.freshRepo, request.expectedBinding)
+        .matched
+    )
       return {
         ok: false,
         reason: 'fresh repo observation no longer matches the captured run',

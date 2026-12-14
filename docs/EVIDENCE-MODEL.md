@@ -84,13 +84,22 @@ mints a unique `runId` with `specDigest`/`handoffDigest` (SHA-256 over
 canonical JSON) and an explicit `baseCommit` (bridge-observed HEAD or
 null); the result echoes them plus `headCommit`. Import checks the
 spec digest always and the exact exported run when known, so a stale
-or replayed result cannot satisfy the current run. Repo matching for
-v3 requires `headCommit` to match observed HEAD, explicit
-present-or-null base/head, and rejects `baseCommit == headCommit`
-with claimed changes on a clean tree as contradictory. Evidence pins
-record the run binding + provenance (`run-v3` vs `legacy-v1`); legacy
-v1 results keep matching under the old rules with legacy provenance —
-missing identity is never fabricated. The earlier v1.1 sketch below
+or replayed result cannot satisfy the current run. Currency is also
+checked at use time: exporting a newer run of the same spec
+supersedes the accepted result and its pin immediately (history, not
+evidence), and a legacy v1 result cannot satisfy an active v3 run.
+Repo matching for v3 requires `headCommit` to match observed HEAD,
+explicit present-or-null base/head, and rejects
+`baseCommit == headCommit` with claimed changes on a clean tree as
+contradictory. When the export record is known, the recorded
+`baseCommit` (including explicit null) and observed `repositoryId`
+must also match before Repo matched is earned; when repository
+identity was not recorded at export, the match is labeled **partial
+run binding** (observed HEAD/tree only), never full. Evidence pins
+record the run binding, repository identity, binding completeness,
+and provenance (`run-v3` vs `legacy-v1`); legacy v1 results keep
+matching under the old rules with legacy provenance when no v3 run is
+active — missing identity is never fabricated. The earlier v1.1 sketch below
 is superseded by v3 (there is no contract v2; 2 is the snapshot
 schema):
 

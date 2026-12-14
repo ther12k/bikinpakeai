@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -46,15 +46,17 @@ import {
 } from '../model'
 import { BrowserChrome, IconButton, Modal, SelectField } from './UI'
 import {
+  activeExportedRun,
   buildHandoff,
+  exportedRunRecordOf,
   renderHandoffMarkdown,
+  specIdentityOf,
   validateHandoff,
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
   RESULT_FILENAME,
   RESULT_FILENAME_V1,
   type ExportedRunRecord,
-  type HandoffV3,
 } from '../handoff-contract'
 import { shortRunId } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
@@ -62,11 +64,15 @@ import { copyAgentPrompt } from '../clipboard'
 import { projectKey } from '../storage-keys'
 import {
   applyResultImport,
+  applyResultImportAfterRead,
   implTaskId,
+  isResultExpired,
+  resultExpiryMessage,
   runBadge,
   runBindingLabel,
   type AppliedResult,
   type ImportedResult,
+  type ResultImportContext,
 } from '../result-import'
 import { ScreenPreview } from './ClinicPreview'
 import { BridgePanel, type BridgeConnection } from './BridgePanel'
@@ -168,15 +174,40 @@ export function DevelopmentWorkspace({
   const [stackOpen, setStackOpen] = useState(false)
   const [importError, setImportError] = useState('')
   const resultInput = useRef<HTMLInputElement>(null)
+  const count = tasks.filter(Boolean).length
+  const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
+  // Spec identity only (ctx + digest): rendering never builds a full
+  // handoff or mints a runId that would be discarded (Dot PR #16 P3).
+  const specInput = {
+    project, template, agent, branch, stack, plan, boardTasks,
+    implementationTasks: implementationTasks.map((name, i) => ({
+      name, done: Boolean(tasks[i]),
+    })),
+    screens, settings,
+  }
+  const currentSpec = specIdentityOf(specInput)
+  // A newer export of the same spec supersedes the accepted result at
+  // use time: it becomes history, not evidence for the new run (P1).
+  const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId)
+  const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun)
+  const expiryMessage = resultExpiryMessage(
+    importedResult, currentSpec.ctxId, activeRun,
+  )
   const badge =
-    bridge.label.label === 'Repo matched'
-      ? { label: `Repo matched · ${importedResult?.agent.name}`, simulated: false }
-      : runBadge(importedResult)
+    bridge.label.label === 'Repo matched' && !resultExpired
+      ? {
+          label: `Repo matched${bridge.label.binding === 'partial' ? ' · partial binding' : ''} · ${importedResult?.agent.name}`,
+          simulated: false,
+        }
+      : resultExpired && importedResult
+        ? {
+            label: `Expired history · ${importedResult.agent.name}`,
+            simulated: false,
+          }
+        : runBadge(importedResult)
   const taskStatuses = Object.fromEntries(
     (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
   )
-  const count = tasks.filter(Boolean).length
-  const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
   const artifactContent = template === 'clinic' ? clinicArtifactContent : {
     'frontend/': 'Application screens\n\nSee the Design workspace for the current screen list.',
     'services/': 'Service layer\n\nSimulated local app logic. No live service is connected.',
@@ -213,13 +244,8 @@ export function DevelopmentWorkspace({
     }
     return handoff
   }
-  const exportedRunRecord = (handoff: HandoffV3): ExportedRunRecord => ({
-    ctxId: handoff.ctxId,
-    runId: handoff.run.runId,
-    specDigest: handoff.run.specDigest,
-    handoffDigest: handoff.run.handoffDigest,
-    baseCommit: handoff.run.baseCommit,
-  })
+  // The persisted record includes repositoryId + baseCommit observed
+  // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
     const handoff = validatedHandoff()
     if (!handoff) return
@@ -227,7 +253,7 @@ export function DevelopmentWorkspace({
     const copied = await copyAgentPrompt({
       text: renderHandoffMarkdown(handoff),
       ctxId: handoff.ctxId,
-      run: exportedRunRecord(handoff),
+      run: exportedRunRecordOf(handoff),
       onExportHandoff: (ctxId, run) => {
         if (run) onExportHandoff(ctxId, run)
       },
@@ -254,47 +280,72 @@ export function DevelopmentWorkspace({
     link.click()
     // Deferred revoke: Safari/Firefox may cancel the download otherwise.
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    onExportHandoff(handoff.ctxId, exportedRunRecord(handoff))
+    onExportHandoff(handoff.ctxId, exportedRunRecordOf(handoff))
     notify(
       `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
     )
   }
-  // ctxId/specDigest are deterministic for the current spec (the fresh
-  // runId each build mints is discarded here — only exports persist it).
-  const currentHandoff = () =>
-    buildHandoff({
-      project, template, agent, branch, stack, plan, boardTasks,
-      implementationTasks: implementationTasks.map((name, i) => ({
-        name, done: Boolean(tasks[i]),
-      })),
-      screens, settings,
-    })
-  const currentCtxId = () => currentHandoff().ctxId
+  // Latest import-relevant state, refreshed every render, so an async
+  // file read can recheck project/spec/run AFTER the await against
+  // current values instead of the closure snapshot (Dot PR #16 P2).
+  // Unmount (project/stage switch) invalidates the import entirely.
+  const latestImport = useRef({ project, specInput, handoffRun, boardTasks, tasks })
+  latestImport.current = { project, specInput, handoffRun, boardTasks, tasks }
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const importContextOf = (
+    state: typeof latestImport.current,
+  ): ResultImportContext => {
+    const spec = specIdentityOf(state.specInput)
+    // The stored exported run binds only while it answers the current
+    // spec; after a spec change the ctx/specDigest checks reject stale
+    // results and a fresh export mints the next run.
+    const storedRun = activeExportedRun(state.handoffRun, spec.ctxId)
+    return {
+      projectName: state.project,
+      ctxId: spec.ctxId,
+      specDigest: spec.specDigest,
+      runId: storedRun?.runId ?? null,
+      handoffDigest: storedRun?.handoffDigest ?? null,
+      ...(storedRun ? { baseCommit: storedRun.baseCommit } : {}),
+    }
+  }
   const importResult = async (file: File) => {
     if (file.size > 2 * 1024 * 1024) {
       setImportError('Result file is larger than 2 MB — trim verification output and re-import.')
       notify('Result import rejected — nothing changed')
       return
     }
-    const current = currentHandoff()
-    // The stored exported run binds only while it answers the current
-    // spec; after a spec change the ctx/specDigest checks reject stale
-    // results and a fresh export mints the next run.
-    const storedRun =
-      handoffRun && handoffRun.ctxId === current.ctxId ? handoffRun : null
-    const applied = applyResultImport({
-      text: await file.text(),
-      // Bind to the CURRENT spec hash only. The stored exported ctx may
-      // predate a plan change (same task ids, new content) — accepting
-      // it would let a stale result pass the new plan (Dot P1).
-      expectedCtxId: current.ctxId,
-      expectedSpecDigest: current.run.specDigest,
-      expectedRunId: storedRun?.runId,
-      expectedHandoffDigest: storedRun?.handoffDigest,
-      projectName: project,
-      boardTaskIds: boardTasks.map((t) => t.id),
-      implementation: tasks,
+    // Snapshot BEFORE the await; applyResultImportAfterRead rechecks
+    // project/spec/run after it, before any mutation.
+    const snapshot = importContextOf(latestImport.current)
+    const applied = await applyResultImportAfterRead({
+      readText: () => file.text(),
+      snapshot,
+      currentContext: () =>
+        mounted.current ? importContextOf(latestImport.current) : null,
+      apply: (text, context) =>
+        applyResultImport({
+          text,
+          // Bind to the CURRENT spec hash only. The stored exported ctx
+          // may predate a plan change (same task ids, new content) —
+          // accepting it would let a stale result pass the new plan.
+          expectedCtxId: context.ctxId,
+          expectedSpecDigest: context.specDigest,
+          expectedRunId: context.runId ?? undefined,
+          expectedHandoffDigest: context.handoffDigest ?? undefined,
+          expectedBaseCommit: context.baseCommit,
+          projectName: context.projectName,
+          boardTaskIds: latestImport.current.boardTasks.map((t) => t.id),
+          implementation: latestImport.current.tasks,
+        }),
     })
+    if (!mounted.current) return
     if (!applied.ok) {
       setImportError(applied.errors.join(' '))
       notify('Result import rejected — nothing changed')
@@ -397,9 +448,9 @@ export function DevelopmentWorkspace({
           />
           {importedResult ? (
             <p className="handoff-note" role="status">
-              Agent-reported result attached: {importedResult.agent.name} ·{' '}
+              {resultExpired ? 'Expired result (history)' : 'Agent-reported result attached'}: {importedResult.agent.name} ·{' '}
               {importedResult.status} · {importedResult.ctxId} ·{' '}
-              {runBindingLabel(importedResult)}
+              {runBindingLabel(importedResult, activeRun)}
               {importedResult.commit
                 ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
                 : ' · no commit'}
@@ -410,14 +461,12 @@ export function DevelopmentWorkspace({
               below are simulated.
             </p>
           )}
-          {importedResult && importedResult.ctxId !== currentCtxId() && (
+          {expiryMessage && (
             <p className="handoff-note import-error" role="alert">
-              Imported result {importedResult.ctxId} is expired for the
-              current spec ({currentCtxId()}) — it cannot pass Development
-              or Testing. Export a fresh handoff and import its result.
+              {expiryMessage}
             </p>
           )}
-          {handoffCtx && handoffCtx !== currentCtxId() && (
+          {handoffCtx && handoffCtx !== currentSpec.ctxId && (
             <p className="handoff-note import-error" role="status">
               Spec changed since the last handoff export ({handoffCtx}) —
               export a fresh handoff; results for the old spec are rejected.
@@ -812,10 +861,13 @@ export function TestingWorkspace({
   fix,
   onImportNewest,
   resultExpired = false,
+  expiryMessage = null,
   bridge,
 }: Common & {
   bridge?: BridgeConnection
   resultExpired?: boolean
+  /** Why the accepted result is expired/superseded history, if it is. */
+  expiryMessage?: string | null
   screens?: Screen[]
   settings: DesignSettings
   results: (boolean | null)[]
@@ -857,7 +909,10 @@ export function TestingWorkspace({
       probe.status >= 200 &&
       probe.status < 300,
   )
-  const badge = runBadge(importedResult)
+  const badge =
+    resultExpired && importedResult
+      ? { label: `Expired history · ${importedResult.agent.name}`, simulated: false }
+      : runBadge(importedResult)
   const realRows = importedResult?.verification ?? []
   const selectedRow = Math.min(selected, Math.max(0, realRows.length - 1))
   const failed = importedResult
@@ -986,13 +1041,19 @@ export function TestingWorkspace({
                   {badge.label}
                 </span>{' '}
                 {importedResult
-                  ? `Verification from the imported ${importedResult.agent.name} run (${importedResult.ctxId}).`
+                  ? resultExpired
+                    ? `Verification from the superseded ${importedResult.agent.name} run (${importedResult.ctxId}) — history only, held until the active run result is accepted.`
+                    : `Verification from the imported ${importedResult.agent.name} run (${importedResult.ctxId}).`
                   : 'No agent-reported result imported yet — these checks are simulated. Import a result in Development for agent-reported verification.'}
               </p>
               {bridge?.repo && (
                 <p className="handoff-note" role="status">
                   Evidence: <strong>{bridge.label.label}</strong>
-                  {bridge.label.stale ? ' — repo match stale' : ''}
+                  {bridge.label.label === 'Repo matched' && bridge.label.bindingNote
+                    ? ` — ${bridge.label.bindingNote}`
+                    : bridge.label.stale
+                      ? ' — repo match stale or result superseded'
+                      : ''}
                   {bridge.commitDiff && bridge.commitDiff.forSha === importedResult?.commit?.sha
                     ? ` · observed commit diff ${bridge.commitDiff.commit.slice(0, 7)}: ${bridge.commitDiff.diff.totalFiles} file(s), +${bridge.commitDiff.diff.additions} −${bridge.commitDiff.diff.deletions}`
                     : bridge.repo.diff && bridge.repo.diff.totalFiles > 0
@@ -1194,9 +1255,8 @@ export function TestingWorkspace({
           )}
           {importedResult && resultExpired && (
             <p className="handoff-note import-error" role="alert">
-              This result answered a different spec ({importedResult.ctxId})
-              and is expired — it cannot pass Testing. Export a fresh
-              handoff in Development and import the newest result.
+              {expiryMessage ??
+                `This result (${importedResult.ctxId}) is expired — it cannot pass Testing. Export a fresh handoff in Development and import the newest result.`}
             </p>
           )}
           {importedResult && (failed > 0 || resultExpired) && (
@@ -1253,7 +1313,7 @@ export function DeployWorkspace({
   evidence,
   notify,
 }: Common & {
-  evidence?: { repoMatchRequired: boolean; label: string }
+  evidence?: { repoMatchRequired: boolean; label: string; bindingNote?: string | null }
   screens?: Screen[]
   settings: DesignSettings
   branch: string
@@ -1395,6 +1455,11 @@ export function DeployWorkspace({
                 not Repo matched. Reconnect the bridge on a clean tree at
                 the reported commit, or explicitly return to manual mode
                 in Development.
+              </p>
+            )}
+            {evidence?.label === 'Repo matched' && evidence.bindingNote && (
+              <p className="handoff-note" role="status">
+                Evidence: Repo matched — {evidence.bindingNote}.
               </p>
             )}
             {evidence && !evidence.repoMatchRequired && (

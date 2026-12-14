@@ -49,14 +49,45 @@ export type ResultRunBinding = {
 
 /** The last exported run, persisted per project (`handoff-run`) so an
  * imported v3 result can be checked against the exact export it claims
- * to answer, not just against the current spec. */
+ * to answer, not just against the current spec. `repositoryId` is the
+ * bridge-observed repository identity at export (explicit null when
+ * the bridge was not connected); it is optional only so records written
+ * before it was persisted stay readable — new records always set it. */
 export type ExportedRunRecord = {
   ctxId: string
   runId: string
   specDigest: string
   handoffDigest: string
   baseCommit: string | null
+  repositoryId?: string | null
 }
+
+/** Persisted record for one exact export. The repository identity the
+ * handoff was exported against is part of the record: without it, a
+ * later repo observation could not be checked against the export. */
+export const exportedRunRecordOf = (handoff: {
+  ctxId: string
+  run: HandoffRunBinding
+}): ExportedRunRecord => ({
+  ctxId: handoff.ctxId,
+  runId: handoff.run.runId,
+  specDigest: handoff.run.specDigest,
+  handoffDigest: handoff.run.handoffDigest,
+  baseCommit: handoff.run.baseCommit,
+  repositoryId: handoff.run.repositoryId,
+})
+
+/** The exported run that is still active for the current spec. A record
+ * for a different ctx is history from an older spec: it neither binds
+ * imports nor expires results for the current spec (the ctx check does
+ * that). While a run is active, only a result answering that exact
+ * runId is current evidence — an older accepted result for the same
+ * spec, or a legacy v1 result, is history (Dot PR #16 P1). */
+export const activeExportedRun = (
+  record: ExportedRunRecord | null | undefined,
+  currentCtxId: string,
+): ExportedRunRecord | null =>
+  record && record.ctxId === currentCtxId ? record : null
 
 export const RUN_ID_RE =
   /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -73,6 +104,24 @@ export const isCommitSha = (v: unknown): v is string =>
  * `undefined` (field absent) is NOT valid: v3 states it explicitly. */
 export const isNullableCommit = (v: unknown): v is string | null =>
   v === null || isCommitSha(v)
+
+/** Short SHAs from agents match a full commit only as a >=7-char prefix. */
+export const commitMatchesHead = (sha: string, head: string) =>
+  sha.length >= 7 &&
+  /^[0-9a-f]+$/i.test(sha) &&
+  head.toLowerCase().startsWith(sha.toLowerCase())
+
+/** Same commit, allowing one side to be a >=7-char prefix of the other. */
+export const sameCommit = (a: string, b: string) =>
+  commitMatchesHead(a, b) || commitMatchesHead(b, a)
+
+/** Explicit-null-aware commit equality: null (unknown / new repo /
+ * uncommitted) only equals null — a reported sha never satisfies an
+ * exported null base, and vice versa. */
+export const sameNullableCommit = (
+  a: string | null,
+  b: string | null,
+): boolean => (a === null || b === null ? a === b : sameCommit(a, b))
 
 export const runProvenanceOf = (result: {
   schemaVersion: number
@@ -197,6 +246,12 @@ export function isExportedRunRecord(
     isRunId(record.runId) &&
     isDigest(record.specDigest) &&
     isDigest(record.handoffDigest) &&
-    isNullableCommit(record.baseCommit)
+    isNullableCommit(record.baseCommit) &&
+    // Optional for records written before repositoryId was persisted;
+    // when present it must be explicit null or a non-empty identity.
+    (record.repositoryId === undefined ||
+      record.repositoryId === null ||
+      (typeof record.repositoryId === 'string' &&
+        record.repositoryId.trim().length > 0))
   )
 }

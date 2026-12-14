@@ -82,8 +82,9 @@ export const PROJECT_KEY_BASES = [
   'imported-result',
   'handoff-ctx',
   // Last exported run binding (PR #16): { ctxId, runId, specDigest,
-  // handoffDigest, baseCommit } or null. Optional — old snapshots
-  // without it stay readable; a v3 result then binds by specDigest only.
+  // handoffDigest, baseCommit, repositoryId } or null. Optional — old
+  // snapshots without it (or without repositoryId) stay readable; the
+  // binding that cannot be checked is then labeled partial, not full.
   'handoff-run',
   // Bridge evidence strict mode + pin (PR #10): persisted per project
   // so the release gate survives reload/migration. Never a token.
@@ -735,7 +736,14 @@ function checkEntry(base: string, key: string, value: unknown): void {
           (value.baseCommit === undefined || isNullableCommit(value.baseCommit)) &&
           (value.headCommit === undefined || isNullableCommit(value.headCommit)) &&
           (value.specDigest === undefined || isDigest(value.specDigest)) &&
-          (value.handoffDigest === undefined || isDigest(value.handoffDigest)))
+          (value.handoffDigest === undefined || isDigest(value.handoffDigest)) &&
+          (value.repositoryId === undefined ||
+            value.repositoryId === null ||
+            (typeof value.repositoryId === 'string' &&
+              value.repositoryId.trim().length > 0)) &&
+          (value.binding === undefined ||
+            value.binding === 'full' ||
+            value.binding === 'partial'))
       if (value !== null &&
         (!isRecord(value) ||
           !['project', 'ctxId', 'resultId', 'repoId', 'branch', 'head', 'observedAt']
@@ -748,7 +756,7 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'handoff-run':
       if (value !== null && !isExportedRunRecord(value))
         fail(
-          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit } with valid run binding fields.`,
+          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId? } with valid run binding fields.`,
         )
       break
     case 'handoff-ctx':

@@ -1,7 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 import { readFileSync } from 'node:fs'
 import {
+  activeExportedRun,
   buildHandoff,
+  exportedRunRecordOf,
+  specIdentityOf,
   validateHandoff,
   validateResult,
   type HandoffInput,
@@ -16,15 +19,26 @@ import {
 } from '../src/run-contract'
 import {
   applyResultImport,
+  applyResultImportAfterRead,
+  currentResult,
+  isResultExpired,
+  realTestsPassed,
+  resultExpiry,
   runBindingLabel,
   type ImportedResult,
+  type ResultImportContext,
 } from '../src/result-import'
 import {
   createPin,
+  evidenceLabel,
+  expectedBindingFromPin,
+  expectedBindingFromRecord,
   matchResultToRepo,
+  pinIsCurrent,
   resultId,
   type RepoState,
 } from '../src/bridge-evidence'
+import { deployReadiness } from '../src/stage-readiness'
 import { copyAgentPrompt } from '../src/clipboard'
 import {
   isValidStoredEntry,
@@ -567,6 +581,384 @@ describe('snapshot handoff-run + pin binding', () => {
     ).toBe(false)
     expect(
       isValidStoredEntry('evidence-pin', { ...pin, specDigest: 'nope' }),
+    ).toBe(false)
+  })
+})
+
+describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
+  const handoffA = buildHandoff({ ...input, repositoryId: 'repo-1' })
+  const handoffB = buildHandoff({
+    ...input,
+    runId: OTHER_RUN_ID,
+    repositoryId: 'repo-1',
+  })
+  const recordA = exportedRunRecordOf(handoffA)
+  const recordB = exportedRunRecordOf(handoffB)
+  const repo: RepoState = {
+    repoName: 'demo',
+    repoId: 'repo-1',
+    branch: 'main',
+    head: HEAD,
+    dirty: false,
+    changedFiles: [],
+    observedAt: '2026-12-15T01:00:00.000Z',
+  }
+  const importFor = (handoff: HandoffV3) =>
+    applyResultImport({
+      text: JSON.stringify(resultFor(handoff)),
+      expectedCtxId: handoff.ctxId,
+      expectedSpecDigest: handoff.run.specDigest,
+      expectedRunId: handoff.run.runId,
+      expectedHandoffDigest: handoff.run.handoffDigest,
+      expectedBaseCommit: handoff.run.baseCommit,
+      projectName: 'Klinik Gigi',
+      boardTaskIds: ['task-1'],
+      implementation: [true, true],
+    })
+  // Mirrors the App derivation: build/tests/deploy all consume the
+  // result through the active-run expiry check, never the raw result.
+  const readiness = (
+    result: ImportedResult,
+    activeRun: typeof recordA | null,
+    pin: ReturnType<typeof createPin> | null,
+  ) => {
+    const expired = isResultExpired(result, handoffA.ctxId, activeRun)
+    const buildDone = !expired
+    const testsDone = realTestsPassed(result, handoffA.ctxId, activeRun)
+    const label = evidenceLabel({
+      result,
+      repo,
+      pin,
+      currentCtxId: handoffA.ctxId,
+      activeRun,
+    })
+    return {
+      expired,
+      buildDone,
+      testsDone,
+      label,
+      deploy: deployReadiness({
+        designApproved: true,
+        buildDone,
+        testsDone,
+        checks: [true, true, true, true, true],
+        evidence: { repoMatchRequired: true, label: label.label },
+      }),
+    }
+  }
+
+  test('A passed -> export B same spec -> readiness held until B accepted', () => {
+    expect(handoffB.ctxId).toBe(handoffA.ctxId) // same spec, new run
+    expect(recordA.repositoryId).toBe('repo-1')
+    const appliedA = importFor(handoffA)
+    expect(appliedA.ok).toBe(true)
+    if (!appliedA.ok) return
+    const resultA = appliedA.value.result
+    const pinA = createPin(
+      'Klinik Gigi', resultA, repo, expectedBindingFromRecord(recordA),
+    )
+    expect(pinA.binding).toBe('full')
+    expect(pinA.repositoryId).toBe('repo-1')
+
+    const before = readiness(resultA, recordA, pinA)
+    expect(before).toMatchObject({ expired: false, buildDone: true, testsDone: true })
+    expect(before.label).toMatchObject({ label: 'Repo matched', binding: 'full' })
+    expect(before.deploy.ready).toBe(true)
+    expect(currentResult(resultA, handoffA.ctxId, recordA)).toBe(resultA)
+
+    // Exporting B updates the active run; A becomes history at use time.
+    const activeB = activeExportedRun(recordB, handoffA.ctxId)
+    expect(activeB).toBe(recordB)
+    expect(resultExpiry(resultA, handoffA.ctxId, activeB)).toBe('superseded-run')
+    expect(currentResult(resultA, handoffA.ctxId, activeB)).toBeNull()
+    expect(runBindingLabel(resultA, activeB)).toContain('superseded')
+    const held = readiness(resultA, activeB, pinA)
+    expect(held).toMatchObject({ expired: true, buildDone: false, testsDone: false })
+    expect(held.label).toMatchObject({ label: 'Agent reported', stale: true })
+    expect(held.deploy.ready).toBe(false)
+    expect(pinIsCurrent(pinA, repo, recordB)).toBe(false)
+    const rematch = matchResultToRepo(
+      resultA, repo, expectedBindingFromRecord(recordB),
+    )
+    expect(rematch.matched).toBe(false)
+    expect(rematch.reasons.join(' ')).toContain('different run')
+
+    // Accepting B's result restores readiness under the new run/pin.
+    const appliedB = importFor(handoffB)
+    expect(appliedB.ok).toBe(true)
+    if (!appliedB.ok) return
+    const pinB = createPin(
+      'Klinik Gigi', appliedB.value.result, repo,
+      expectedBindingFromRecord(recordB),
+    )
+    const after = readiness(appliedB.value.result, activeB, pinB)
+    expect(after).toMatchObject({ expired: false, buildDone: true, testsDone: true })
+    expect(after.label.label).toBe('Repo matched')
+    expect(after.deploy.ready).toBe(true)
+  })
+
+  test('legacy v1 readable, but cannot satisfy an active v3 run', () => {
+    const legacy = {
+      kind: 'bikinpakeai-result', schemaVersion: 1, ctxId: handoffA.ctxId,
+      project: { name: 'Klinik Gigi' }, agent: { name: 'Pi' },
+      status: 'completed', summary: 'done', tasks: [],
+      changedFiles: [{ path: 'src/a.ts', change: 'modified' }],
+      commit: { sha: HEAD, branch: 'main' },
+      verification: [{ command: 'bun test', status: 'passed' }],
+      artifacts: [], notes: [],
+      importedAt: '2026-12-15T01:00:00.000Z',
+    } as ImportedResult
+    // No active run: legacy remains current under the old rules.
+    expect(realTestsPassed(legacy, handoffA.ctxId, null)).toBe(true)
+    expect(matchResultToRepo(legacy, repo).matched).toBe(true)
+    expect(matchResultToRepo(legacy, repo).binding).toBe('partial')
+    // Active v3 run: held everywhere, pin included.
+    expect(resultExpiry(legacy, handoffA.ctxId, recordB)).toBe(
+      'legacy-no-run-binding',
+    )
+    expect(realTestsPassed(legacy, handoffA.ctxId, recordB)).toBe(false)
+    expect(currentResult(legacy, handoffA.ctxId, recordB)).toBeNull()
+    const legacyPin = createPin('Klinik Gigi', legacy, repo)
+    expect(
+      evidenceLabel({
+        result: legacy, repo, pin: legacyPin,
+        currentCtxId: handoffA.ctxId, activeRun: recordB,
+      }).label,
+    ).toBe('Agent reported')
+    expect(
+      matchResultToRepo(legacy, repo, expectedBindingFromRecord(recordB))
+        .matched,
+    ).toBe(false)
+  })
+
+  test('record for another spec is not the active run', () => {
+    const otherSpec = buildHandoff({
+      ...input,
+      plan: { overview: 'Other scope.', criteria: [] },
+    })
+    expect(activeExportedRun(recordA, otherSpec.ctxId)).toBeNull()
+    const applied = importFor(handoffA)
+    if (!applied.ok) throw new Error('import A failed')
+    // Spec expiry still applies via ctx, not via the stale record.
+    expect(resultExpiry(applied.value.result, otherSpec.ctxId, recordA)).toBe(
+      'spec-changed',
+    )
+  })
+
+  test('import enforces recorded baseCommit, including explicit null', () => {
+    const base = {
+      text: JSON.stringify(resultFor(handoffA)),
+      expectedCtxId: handoffA.ctxId,
+      expectedSpecDigest: handoffA.run.specDigest,
+      expectedRunId: handoffA.run.runId,
+      expectedHandoffDigest: handoffA.run.handoffDigest,
+      projectName: 'Klinik Gigi',
+      boardTaskIds: ['task-1'],
+      implementation: [true, false],
+    }
+    expect(applyResultImport({ ...base, expectedBaseCommit: BASE }).ok).toBe(true)
+    const wrongSha = applyResultImport({
+      ...base, expectedBaseCommit: 'c'.repeat(40),
+    })
+    expect(wrongSha.ok).toBe(false)
+    if (!wrongSha.ok)
+      expect(wrongSha.errors.join(' ')).toContain('baseCommit mismatch')
+    // Exported null is a known value: a reported sha does not satisfy it.
+    const nullBase = applyResultImport({ ...base, expectedBaseCommit: null })
+    expect(nullBase.ok).toBe(false)
+    if (!nullBase.ok)
+      expect(nullBase.errors.join(' ')).toContain('baseCommit mismatch')
+    // Unknown record (undefined): no base check is enforceable.
+    expect(applyResultImport(base).ok).toBe(true)
+    // Result echoing null satisfies an exported null, not an exported sha.
+    const nullHandoff = buildHandoff({ ...input, baseCommit: null })
+    const nullResult = {
+      ...base,
+      text: JSON.stringify(resultFor(nullHandoff)),
+      expectedRunId: nullHandoff.run.runId,
+      expectedHandoffDigest: nullHandoff.run.handoffDigest,
+    }
+    expect(
+      applyResultImport({ ...nullResult, expectedBaseCommit: null }).ok,
+    ).toBe(true)
+    expect(
+      applyResultImport({ ...nullResult, expectedBaseCommit: BASE }).ok,
+    ).toBe(false)
+  })
+
+  test('repo match enforces recorded repository; unknown is partial, not full', () => {
+    const applied = importFor(handoffA)
+    if (!applied.ok) throw new Error('import A failed')
+    const result = applied.value.result
+    const full = matchResultToRepo(
+      result, repo, expectedBindingFromRecord(recordA),
+    )
+    expect(full).toMatchObject({ matched: true, binding: 'full', bindingNotes: [] })
+    const wrongRepo = matchResultToRepo(result, repo, {
+      ...expectedBindingFromRecord(recordA),
+      repositoryId: 'repo-2',
+    })
+    expect(wrongRepo.matched).toBe(false)
+    expect(wrongRepo.reasons.join(' ')).toContain('not the repository recorded')
+    const wrongBase = matchResultToRepo(result, repo, {
+      ...expectedBindingFromRecord(recordA),
+      baseCommit: null,
+    })
+    expect(wrongBase.matched).toBe(false)
+    expect(wrongBase.reasons.join(' ')).toContain('base recorded at export')
+    // Repository not observed at export: match earned on HEAD/tree,
+    // labeled partial with the unenforceable part named.
+    const unknownRepo = matchResultToRepo(result, repo, {
+      ...expectedBindingFromRecord(recordA),
+      repositoryId: null,
+    })
+    expect(unknownRepo).toMatchObject({ matched: true, binding: 'partial' })
+    expect(unknownRepo.bindingNotes.join(' ')).toContain(
+      'repository identity was not recorded',
+    )
+    // No export record at all: also partial, never full.
+    const noRecord = matchResultToRepo(result, repo)
+    expect(noRecord).toMatchObject({ matched: true, binding: 'partial' })
+    expect(noRecord.bindingNotes.length).toBeGreaterThan(0)
+    // A pin earned partially keeps the honest label after restore.
+    const partialPin = createPin('Klinik Gigi', result, repo, {
+      ...expectedBindingFromRecord(recordA),
+      repositoryId: null,
+    })
+    expect(partialPin.binding).toBe('partial')
+    expect(
+      evidenceLabel({
+        result, repo, pin: partialPin,
+        currentCtxId: handoffA.ctxId, activeRun: null,
+      }),
+    ).toMatchObject({ label: 'Repo matched', binding: 'partial' })
+    // Re-observing the pinned repo does not upgrade partial to full:
+    // the pin's observed repo is continuity, not the export record.
+    const reobserved = matchResultToRepo(
+      result, repo, expectedBindingFromPin(partialPin),
+    )
+    expect(reobserved).toMatchObject({ matched: true, binding: 'partial' })
+    // Switching repository does not restore the match either.
+    expect(
+      matchResultToRepo(
+        result, { ...repo, repoId: 'repo-2' },
+        expectedBindingFromPin(partialPin),
+      ).matched,
+    ).toBe(false)
+    // A stored 'full' pin claim never overrides a record that says the
+    // repository was unknown at export.
+    const fullPin = createPin(
+      'Klinik Gigi', result, repo, expectedBindingFromRecord(recordA),
+    )
+    expect(fullPin.binding).toBe('full')
+    expect(
+      evidenceLabel({
+        result, repo, pin: fullPin, currentCtxId: handoffA.ctxId,
+        activeRun: { ...recordA, repositoryId: null },
+      }),
+    ).toMatchObject({ label: 'Repo matched', binding: 'partial' })
+  })
+
+  test('specIdentityOf matches buildHandoff without minting a run', () => {
+    const identity = specIdentityOf(input)
+    expect(identity.ctxId).toBe(handoffA.ctxId)
+    expect(identity.specDigest).toBe(handoffA.run.specDigest)
+    expect(specIdentityOf({ ...input, agent: 'Codex' })).toEqual(identity)
+    expect(
+      specIdentityOf({
+        ...input,
+        plan: { overview: 'Different.', criteria: [] },
+      }).ctxId,
+    ).not.toBe(identity.ctxId)
+    // Bare export records explicit null repository, not a missing field.
+    expect(exportedRunRecordOf(buildHandoff(input)).repositoryId).toBeNull()
+  })
+
+  test('delayed file read: run/spec/project change cancels before mutation', async () => {
+    const context = (over: Partial<ResultImportContext> = {}): ResultImportContext => ({
+      projectName: 'Klinik Gigi',
+      ctxId: handoffA.ctxId,
+      specDigest: handoffA.run.specDigest,
+      runId: recordA.runId,
+      handoffDigest: recordA.handoffDigest,
+      baseCommit: recordA.baseCommit,
+      ...over,
+    })
+    const runDelayed = async (current: ResultImportContext | null) => {
+      let release!: (text: string) => void
+      const reading = new Promise<string>((resolve) => { release = resolve })
+      let applied = false
+      const pending = applyResultImportAfterRead({
+        readText: () => reading,
+        snapshot: context(),
+        currentContext: () => current,
+        apply: (text) => {
+          applied = true
+          return applyResultImport({
+            text,
+            expectedCtxId: handoffA.ctxId,
+            projectName: 'Klinik Gigi',
+            boardTaskIds: ['task-1'],
+            implementation: [true, false],
+          })
+        },
+      })
+      release(JSON.stringify(resultFor(handoffA)))
+      return { outcome: await pending, applied }
+    }
+    // Unchanged context applies.
+    const ok = await runDelayed(context())
+    expect(ok.outcome.ok).toBe(true)
+    expect(ok.applied).toBe(true)
+    // Run B exported during the read: cancelled, apply never runs.
+    const runChanged = await runDelayed(context({ runId: recordB.runId }))
+    expect(runChanged.outcome.ok).toBe(false)
+    expect(runChanged.applied).toBe(false)
+    if (!runChanged.outcome.ok)
+      expect(runChanged.outcome.errors.join(' ')).toContain(
+        'changed while the result file was being read',
+      )
+    // Spec change and project switch (unmounted -> null) also cancel.
+    for (const current of [
+      context({ ctxId: 'ctx-00000000', specDigest: digestOf({ x: 1 }) }),
+      context({ projectName: 'Other' }),
+      null,
+    ]) {
+      const cancelled = await runDelayed(current)
+      expect(cancelled.outcome.ok).toBe(false)
+      expect(cancelled.applied).toBe(false)
+    }
+  })
+
+  test('stored record/pin repository + binding fields validated', () => {
+    expect(isValidStoredEntry('handoff-run', recordA)).toBe(true)
+    expect(
+      isValidStoredEntry('handoff-run', { ...recordA, repositoryId: null }),
+    ).toBe(true)
+    // Pre-repositoryId record stays readable.
+    const { repositoryId: _repo, ...legacyRecord } = recordA
+    expect(isValidStoredEntry('handoff-run', legacyRecord)).toBe(true)
+    expect(
+      isValidStoredEntry('handoff-run', { ...recordA, repositoryId: 42 }),
+    ).toBe(false)
+    expect(
+      isValidStoredEntry('handoff-run', { ...recordA, repositoryId: ' ' }),
+    ).toBe(false)
+    const pin = {
+      project: 'X', ctxId: handoffA.ctxId, resultId: 'run-0123abcd',
+      repoId: 'repo-1', branch: 'main', head: HEAD,
+      changedPaths: [], observedAt: '2026-12-15T01:00:00.000Z',
+      provenance: 'run-v3', runId: RUN_ID, baseCommit: BASE,
+      headCommit: HEAD, specDigest: handoffA.run.specDigest,
+      handoffDigest: handoffA.run.handoffDigest,
+      repositoryId: 'repo-1', binding: 'full',
+    }
+    expect(isValidStoredEntry('evidence-pin', pin)).toBe(true)
+    expect(
+      isValidStoredEntry('evidence-pin', { ...pin, binding: 'complete' }),
+    ).toBe(false)
+    expect(
+      isValidStoredEntry('evidence-pin', { ...pin, repositoryId: 42 }),
     ).toBe(false)
   })
 })
