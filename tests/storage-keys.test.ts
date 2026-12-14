@@ -467,3 +467,192 @@ describe('import omission tombstones (Dot P2-02)', () => {
     expect(storage.dump()).toEqual(before)
   })
 })
+
+describe('corrupt canonical claimant resolution (Dot P2)', () => {
+  const snap = { main: { settings: { accent: '#000', typography: 'Modern', headline: '' }, screens: [] } }
+  const putRaw = (s: MemoryStorage, key: string, raw: string) =>
+    s.setItem(`studio-v1:${key}`, raw)
+  /** Complete canonical required state, minus the bases under test. */
+  const seedComplete = (s: MemoryStorage, name: string, omit: string[] = []) => {
+    const required: Record<string, unknown> = {
+      'schema-version': 1, 'stage-v2': 0, 'approved-v2': [],
+      'product-plan': { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+      'task-board': [], 'task-plan-version': '', 'plan-stage-review': [],
+      screens: [], screen: '',
+      design: { accent: '#7250d5', typography: 'Modern', headline: '' },
+      branches: ['main'], branch: 'main', 'branch-snapshots': {},
+      notes: [], tasks: [], tests: [], 'test-fix': false,
+      environment: 'Production', releases: [],
+      preflight: [false, false, false, false, false], published: false,
+    }
+    for (const [base, value] of Object.entries(required))
+      if (!omit.includes(base)) put(s, projectKey(base, name), value)
+  }
+  const completeLegacyState = (name: string): Record<string, unknown> => ({
+    [`schema-version-${name}`]: 1, [`stage-v2-${name}`]: 0,
+    [`approved-v2-${name}`]: [],
+    [`product-plan-${name}`]: { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+    [`task-board-${name}`]: [], [`task-plan-version-${name}`]: '',
+    [`plan-stage-review-${name}`]: [], [`screens-${name}`]: [],
+    [`screen-${name}`]: '',
+    [`design-${name}`]: { accent: '#7250d5', typography: 'Modern', headline: '' },
+    [`branches-${name}`]: ['main'], [`branch-${name}`]: 'main',
+    [`branch-snapshots-${name}`]: {}, [`notes-${name}`]: [],
+    [`tasks-${name}`]: [], [`tests-${name}`]: [], [`test-fix-${name}`]: false,
+    [`environment-${name}`]: 'Production', [`releases-${name}`]: [],
+    [`preflight-${name}`]: [false, false, false, false, false],
+    [`published-${name}`]: false,
+  })
+  const importProject = (storage: MemoryStorage, name: string) =>
+    applyProjectSnapshot(storage, parseProjectSnapshot(JSON.stringify({
+      app: 'bikinpakeai', schemaVersion: 1,
+      exportedAt: '2026-12-14T00:00:00.000Z',
+      project: { name, template: 'blank' },
+      state: completeLegacyState(name),
+    })))
+  class RepairFailingStorage extends MemoryStorage {
+    failKey: string | null = null
+    override setItem(key: string, value: string) {
+      if (key === this.failKey) throw new Error('QuotaExceededError')
+      super.setItem(key, value)
+    }
+  }
+
+  test('corrupt canonical + valid legacy survives both migrate orders, incl. failed repair', () => {
+    // Unparseable and parseable-but-shape-invalid canonical entries:
+    // neither counts the owner as resolved, in either open order, even
+    // when migration's repair write fails (quota).
+    for (const order of [['demo', 'snapshots-demo'], ['snapshots-demo', 'demo']])
+      for (const corruptRaw of ['{not json', '"oops"']) {
+        const storage = new RepairFailingStorage()
+        seedComplete(storage, 'demo', ['branch-snapshots'])
+        seedComplete(storage, 'snapshots-demo', ['branch'])
+        putRaw(storage, projectKey('branch-snapshots', 'demo'), corruptRaw)
+        put(storage, 'branch-snapshots-demo', snap)
+        storage.failKey = `studio-v1:${projectKey('branch-snapshots', 'demo')}`
+
+        for (const name of order) migrateStoredProject(storage, name)
+        // Other claimant defaulted; owner's repair failed, so the valid
+        // legacy raw must still be there to recover from.
+        expect(get(storage, projectKey('branch', 'snapshots-demo'))).toBe('main')
+        expect(storage.getItem(`studio-v1:${projectKey('branch-snapshots', 'demo')}`))
+          .toBe(corruptRaw)
+        expect(get(storage, 'branch-snapshots-demo')).toEqual(snap)
+
+        // Quota freed: the owner recovers the exact valid raw, and only
+        // then is the shared legacy entry released.
+        storage.failKey = null
+        migrateStoredProject(storage, 'demo')
+        expect(get(storage, projectKey('branch-snapshots', 'demo'))).toEqual(snap)
+        expect(storage.getItem('studio-v1:branch-snapshots-demo')).toBeNull()
+        const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+        expect(snapshot.state[projectKey('branch-snapshots', 'demo')]).toEqual(snap)
+        expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+          .toEqual(snapshot.state)
+      }
+  })
+
+  test('other claimant importing first does not discard corrupt owner\u2019s valid legacy copy', () => {
+    const rows = [{ key: 'APP_NAME', value: 'keep-me' }]
+    const storage = new MemoryStorage()
+    seedComplete(storage, 'demo')
+    putRaw(storage, projectKey('environment-vars', 'demo'), '{corrupt')
+    put(storage, 'environment-vars-demo', rows)
+
+    // vars-demo imports first: demo's corrupt canonical entry is not a
+    // backup, so the shared legacy rows are retained, not pruned.
+    importProject(storage, 'vars-demo')
+    expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Production')
+    expect(get(storage, 'environment-vars-demo')).toEqual(rows)
+
+    migrateStoredProject(storage, 'demo')
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toEqual(rows)
+    expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+    const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+    expect(snapshot.state[projectKey('environment-vars', 'demo')]).toEqual(rows)
+    expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+      .toEqual(snapshot.state)
+  })
+
+  test('import omitting an entry tombstones instead of pruning other claimant\u2019s copy when its canonical is corrupt', () => {
+    const storage = new MemoryStorage()
+    seedComplete(storage, 'vars-demo', ['environment'])
+    // Shape-invalid canonical (number, not string); the valid raw for
+    // vars-demo's environment is the shared legacy string.
+    putRaw(storage, projectKey('environment', 'vars-demo'), '123')
+    put(storage, 'environment-vars-demo', 'Staging')
+
+    // Demo imports a complete snapshot omitting environment-vars. The
+    // corrupt canonical entry does not resolve vars-demo, so import
+    // must tombstone demo's deletion and retain the legacy string.
+    importProject(storage, 'demo')
+    expect(get(storage, 'environment-vars-demo')).toBe('Staging')
+    expect(get(storage, tombstoneKey('environment-vars', 'demo'))).toBe(true)
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toBeNull()
+
+    // vars-demo recovers its environment; demo's valid tombstone then
+    // resolves its claim, so the legacy entry is finally released and
+    // demo's deleted rows never resurrect.
+    migrateStoredProject(storage, 'vars-demo')
+    expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Staging')
+    expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+    migrateStoredProject(storage, 'demo')
+    const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+    expect(snapshot.state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+    expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+      .toEqual(snapshot.state)
+  })
+
+  test('invalid tombstone neither resolves a claimant nor blocks legacy recovery', () => {
+    const rows = [{ key: 'APP_NAME', value: 'keep-me' }]
+    for (const markerRaw of ['false', '{corrupt', '1', '"true"']) {
+      const storage = new MemoryStorage()
+      seedComplete(storage, 'demo')
+      seedComplete(storage, 'vars-demo', ['environment'])
+      putRaw(storage, projectKey('environment-vars', 'demo'), '{corrupt')
+      putRaw(storage, tombstoneKey('environment-vars', 'demo'), markerRaw)
+      put(storage, 'environment-vars-demo', rows)
+
+      // Other claimant migrates first: demo is unresolved (corrupt
+      // canonical, invalid marker), so the legacy rows survive.
+      migrateStoredProject(storage, 'vars-demo')
+      expect(get(storage, projectKey('environment', 'vars-demo'))).toBe('Production')
+      expect(get(storage, 'environment-vars-demo')).toEqual(rows)
+
+      // The invalid marker is not a deletion record: demo recovers.
+      migrateStoredProject(storage, 'demo')
+      expect(get(storage, projectKey('environment-vars', 'demo'))).toEqual(rows)
+      expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+      expect(collectProjectSnapshot(storage, 'demo', 'blank')
+        .state[projectKey('environment-vars', 'demo')]).toEqual(rows)
+    }
+
+    // Same for the useStored fallback.
+    const storage = new MemoryStorage()
+    put(storage, 'environment-vars-demo', rows)
+    putRaw(storage, tombstoneKey('environment-vars', 'demo'), 'false')
+    expect(resolveStoredValue(projectKey('environment-vars', 'demo'), [], storage))
+      .toEqual(rows)
+  })
+
+  test('valid tombstone resolves a claimant even with a corrupt canonical entry', () => {
+    const rows = [{ key: 'SECRET', value: 'old' }]
+    const storage = new MemoryStorage()
+    seedComplete(storage, 'demo')
+    seedComplete(storage, 'vars-demo')
+    putRaw(storage, projectKey('environment-vars', 'demo'), '{corrupt')
+    put(storage, tombstoneKey('environment-vars', 'demo'), true)
+    put(storage, 'environment-vars-demo', rows)
+
+    migrateStoredProject(storage, 'demo')
+    // Deleted by import: poisoned canonical dropped, legacy released
+    // (other claimant valid), and the rows do not resurrect on export.
+    expect(get(storage, projectKey('environment-vars', 'demo'))).toBeNull()
+    expect(storage.getItem('studio-v1:environment-vars-demo')).toBeNull()
+    const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+    expect(snapshot.state[projectKey('environment-vars', 'demo')]).toBeUndefined()
+    expect(JSON.stringify(snapshot.state)).not.toContain('SECRET')
+    expect(parseProjectSnapshot(serializeProjectSnapshot(snapshot)).state)
+      .toEqual(snapshot.state)
+  })
+})

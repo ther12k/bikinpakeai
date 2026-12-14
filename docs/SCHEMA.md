@@ -47,17 +47,23 @@ claimant keeps the raw value and an incompatible destination gets its
 default instead of state the export parser would reject; an
 already-poisoned canonical entry is repaired the same way. A legacy
 entry is deleted only once every project that could claim it is
-resolved (canonical entry or tombstone, below), so colliding projects
-diverge with no data loss. The global `environment-vars` entry is
-never adopted as project "vars"'s `environment`.
+resolved: its canonical entry parses and is shape-valid for its base,
+or it has a valid tombstone (below). A corrupt canonical entry — e.g.
+migration's repair write failed on quota — is not resolved, so the
+valid legacy copy is retained until the owner can repair from it,
+whether the owner or another claimant migrates/imports first. The
+global `environment-vars` entry is never adopted as project "vars"'s
+`environment`.
 
 When a complete import omits optional state whose legacy copy must be
 retained for another colliding claimant, import stores a tombstone
 marker (`p:<len>:<project>:tombstone-<base>` = `true`) instead of
 deleting the shared legacy entry. Migration, the `useStored` fallback,
-and export collection all honor the marker, so the deleted state
-cannot resurrect on reload or re-export; a later import (or edit)
-that re-creates the entry clears it. Markers are never exported.
+and export collection all honor a well-formed (`true`) marker, so the
+deleted state cannot resurrect on reload or re-export; a corrupt or
+non-`true` marker is not a deletion record and blocks neither
+recovery nor cleanup. A later import (or edit) that re-creates the
+entry clears it. Markers are never exported.
 
 | Base | Stage | Shape |
 | --- | --- | --- |

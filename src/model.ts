@@ -7,7 +7,11 @@ import {
 } from './storage-keys'
 // project-snapshot imports only the ProjectTemplate *type* from this
 // module, so this runtime import creates no cycle.
-import { GLOBAL_KEYS, isValidStoredEntry } from './project-snapshot'
+import {
+  GLOBAL_KEYS,
+  isValidStoredEntry,
+  isValidTombstoneRaw,
+} from './project-snapshot'
 import {
   House,
   CalendarDays,
@@ -186,7 +190,9 @@ export function resolveStoredValue<T>(
     const tombstone = tombstoneKeyFor(key)
     if (
       tombstone &&
-      storage.getItem(`${STORAGE_PREFIX}${tombstone}`) !== null
+      // Only a well-formed (`true`) marker is a deletion record; a
+      // corrupt marker must not block recovery from the legacy copy.
+      isValidTombstoneRaw(storage.getItem(`${STORAGE_PREFIX}${tombstone}`))
     ) {
       if (canonicalRaw !== null)
         tryWrite(() => storage.removeItem(`${STORAGE_PREFIX}${key}`))

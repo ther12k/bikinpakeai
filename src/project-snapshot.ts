@@ -163,11 +163,73 @@ function legacyInterpretations(
   return found
 }
 
+/** Parse a stored JSON entry; undefined when absent or corrupt. */
+function parseStoredRaw(raw: string | null): unknown {
+  if (raw === null) return undefined
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return undefined
+  }
+}
+
+/** True when `raw` exists, parses as JSON, and is shape-valid for `base`. */
+function isValidStoredRaw(base: string, raw: string | null): boolean {
+  if (raw === null) return false
+  let value: unknown
+  try {
+    value = JSON.parse(raw)
+  } catch {
+    return false
+  }
+  return isValidStoredEntry(base, value)
+}
+
+/**
+ * True only for a well-formed tombstone marker (exactly JSON `true`, as
+ * written by applyProjectSnapshot). A corrupt or non-`true` marker is
+ * not a deletion record and must not block recovery from the legacy
+ * copy or count a claimant as resolved.
+ */
+export function isValidTombstoneRaw(raw: string | null): boolean {
+  return parseStoredRaw(raw) === true
+}
+
+function hasValidTombstone(
+  storage: StorageLike,
+  base: string,
+  project: string,
+): boolean {
+  return isValidTombstoneRaw(
+    storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`),
+  )
+}
+
+/**
+ * True when a claimant no longer needs the shared legacy entry: its
+ * canonical entry parses and is shape-valid for its base, or a valid
+ * tombstone records that an import deleted it (P2-02). Mere existence
+ * is not enough — a corrupt canonical entry (e.g. migration's repair
+ * write failed on quota) still needs the valid legacy copy to recover
+ * from, so counting it as resolved would discard the only good raw.
+ */
+function claimantResolved(
+  storage: StorageLike,
+  base: string,
+  project: string,
+): boolean {
+  return (
+    isValidStoredRaw(
+      base,
+      storage.getItem(`${PREFIX}${projectKey(base, project)}`),
+    ) || hasValidTombstone(storage, base, project)
+  )
+}
+
 /**
  * True when deleting legacy `key` cannot lose data: every claimant other
  * than (`exceptBase`, `exceptProject`) — whose claim the caller is
- * superseding — is already resolved in storage, either with its canonical
- * entry or with a tombstone recording that an import deleted it (P2-02).
+ * superseding — is already resolved in storage (see claimantResolved).
  */
 function legacyKeyReleasable(
   storage: StorageLike,
@@ -177,21 +239,7 @@ function legacyKeyReleasable(
 ): boolean {
   return legacyInterpretations(key)
     .filter((i) => !(i.base === exceptBase && i.project === exceptProject))
-    .every(
-      (i) =>
-        storage.getItem(`${PREFIX}${projectKey(i.base, i.project)}`) !== null ||
-        storage.getItem(`${PREFIX}${tombstoneKey(i.base, i.project)}`) !== null,
-    )
-}
-
-/** Parse a stored JSON entry; undefined when absent or corrupt. */
-function parseStoredRaw(raw: string | null): unknown {
-  if (raw === null) return undefined
-  try {
-    return JSON.parse(raw)
-  } catch {
-    return undefined
-  }
+    .every((i) => claimantResolved(storage, i.base, i.project))
 }
 
 export const schemaVersionKey = (project: string) =>
@@ -239,8 +287,10 @@ function unsupportedVersion(project: string, version: unknown): SnapshotError {
  *     (valid legacy copy wins, otherwise the default). A tombstoned
  *     entry (deleted by an import, P2-02) is never resurrected or
  *     materialized. A legacy entry is deleted only once every project
- *     that could claim it is resolved (canonical entry or tombstone),
- *     so colliding projects diverge independently — no data loss.
+ *     that could claim it is resolved — its canonical entry parses and
+ *     is shape-valid, or it has a valid tombstone — so colliding
+ *     projects diverge independently and a repair write that failed
+ *     (quota) never discards the valid legacy copy it still needs.
  * Throws only for an unsupported stored schema version.
  */
 export function migrateStoredProject(
@@ -262,13 +312,8 @@ export function migrateStoredProject(
     const legacy = legacyProjectKey(base, project)
     if (isGlobalStorageKey(legacy)) continue
     const canonicalRaw = storage.getItem(`${PREFIX}${canonical}`)
-    if (
-      canonicalRaw !== null &&
-      isValidStoredEntry(base, parseStoredRaw(canonicalRaw))
-    )
-      continue
-    const tombstoned =
-      storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null
+    if (isValidStoredRaw(base, canonicalRaw)) continue
+    const tombstoned = hasValidTombstone(storage, base, project)
     if (tombstoned) {
       // Deleted by an import: drop a poisoned canonical copy, but never
       // resurrect or materialize the entry from the shared legacy key.
@@ -277,7 +322,7 @@ export function migrateStoredProject(
       continue
     }
     const legacyRaw = storage.getItem(`${PREFIX}${legacy}`)
-    if (legacyRaw !== null && isValidStoredEntry(base, parseStoredRaw(legacyRaw)))
+    if (legacyRaw !== null && isValidStoredRaw(base, legacyRaw))
       tryWrite(() => storage.setItem(`${PREFIX}${canonical}`, legacyRaw))
     else if (canonicalRaw !== null || legacyRaw !== null)
       // Present but shape-incompatible with this base (the raw value
@@ -296,10 +341,12 @@ export function migrateStoredProject(
   for (const base of [...PROJECT_KEY_BASES, ...CHAT_BASES]) {
     const legacy = legacyProjectKey(base, project)
     if (isGlobalStorageKey(legacy)) continue
+    // Own claim must be resolved too, by validity — not mere existence:
+    // if the repair/default write above failed, the canonical entry is
+    // still corrupt and this legacy copy is the only recoverable raw.
     if (
       storage.getItem(`${PREFIX}${legacy}`) !== null &&
-      (storage.getItem(`${PREFIX}${projectKey(base, project)}`) !== null ||
-        storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null) &&
+      claimantResolved(storage, base, project) &&
       legacyKeyReleasable(storage, legacy, base, project)
     )
       tryWrite(() => storage.removeItem(`${PREFIX}${legacy}`))
@@ -362,10 +409,7 @@ function collectStoredState(
         invalidPresent.add(canonical)
         continue
       }
-      if (
-        pass === 'legacy' &&
-        storage.getItem(`${PREFIX}${tombstoneKey(base, project)}`) !== null
-      )
+      if (pass === 'legacy' && hasValidTombstone(storage, base, project))
         continue // Deleted by an import; legacy belongs to another claimant.
       state[canonical] = value
     }
@@ -373,8 +417,7 @@ function collectStoredState(
     if (Object.prototype.hasOwnProperty.call(state, canonical)) continue
     const parsed = parseProjectKey(canonical)
     if (!parsed) continue // Invalid global: omit rather than export junk.
-    if (storage.getItem(`${PREFIX}${tombstoneKey(parsed.base, project)}`) !== null)
-      continue
+    if (hasValidTombstone(storage, parsed.base, project)) continue
     if ((REQUIRED_STATE_BASES as readonly string[]).includes(parsed.base))
       state[canonical] = defaultStoredEntry(parsed.base)
   }
@@ -880,8 +923,10 @@ export function applyProjectSnapshot(
       // Workspace-global keys are never pruned by an import; only this
       // project's own stale entries are replaced wholesale. A legacy
       // entry is pruned (stale or superseded by the imported canonical
-      // entry) only when no other colliding project still needs it as
-      // its sole copy — otherwise it stays until that project migrates.
+      // entry) only when every other colliding claimant is resolved by
+      // validity (parseable shape-valid canonical entry or valid
+      // tombstone) — a corrupt canonical entry still needs this legacy
+      // copy, so it stays until that project can repair from it.
       const isGlobal = (GLOBAL_KEYS as readonly string[]).includes(key)
       if (isGlobal) continue
       if (key === canonical) {
