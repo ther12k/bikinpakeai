@@ -1,0 +1,35 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 1,
+  "ctxId": "ctx-807ca94f",
+  "project": {
+    "name": "Other Repo Sample"
+  },
+  "agent": {
+    "name": "Muse"
+  },
+  "status": "completed",
+  "summary": "Added v2 feature line",
+  "tasks": [],
+  "changedFiles": [
+    {
+      "path": "app.txt",
+      "change": "modified"
+    }
+  ],
+  "commit": {
+    "sha": "818c37c1dfdb4cb6801b2cb1d0203665cd8e6981",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "cat app.txt",
+      "status": "passed",
+      "output": "v2 feature"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Dogfood scenario 2: other repo"
+  ]
+}

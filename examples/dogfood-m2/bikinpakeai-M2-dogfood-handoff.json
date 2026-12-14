@@ -1,0 +1,156 @@
+{
+  "kind": "bikinpakeai-handoff",
+  "schemaVersion": 1,
+  "ctxId": "ctx-9ffef938",
+  "exportedAt": "2026-12-14T18:55:51.199Z",
+  "project": {
+    "id": "bikinpakeai-m2-dogfood",
+    "name": "bikinpakeai M2 dogfood",
+    "template": "blank"
+  },
+  "agent": {
+    "preferred": "Claude Code",
+    "supported": [
+      "Pi",
+      "Claude Code",
+      "Codex",
+      "OpenCode"
+    ]
+  },
+  "repository": {
+    "suggestedSlug": "studio/bikinpakeai-m2-dogfood",
+    "branch": "main",
+    "stack": {
+      "Frontend": "React + Vite",
+      "Services": "Local services",
+      "Database": "Browser storage",
+      "Styling": "Tailwind CSS"
+    }
+  },
+  "plan": {
+    "overview": "",
+    "acceptanceCriteria": []
+  },
+  "tasks": [
+    {
+      "id": "ipze4clo",
+      "title": "Define the MVP scope",
+      "description": "Document the product goals and decide what belongs in the first version.",
+      "status": "todo",
+      "priority": "High",
+      "area": "Research",
+      "assignee": "you",
+      "acceptance": [
+        "Document the product goals and initial scope"
+      ],
+      "source": "Product overview & scope"
+    },
+    {
+      "id": "ao1ttfnm",
+      "title": "Review the task breakdown",
+      "description": "Review the generated tasks for bikinpakeai M2 dogfood, clarify priorities, and approve the handoff to Design.",
+      "status": "progress",
+      "priority": "High",
+      "area": "Research",
+      "assignee": "you",
+      "acceptance": [
+        "Review task priorities and ownership",
+        "Approve the board for design"
+      ],
+      "source": "Planning handoff"
+    }
+  ],
+  "implementation": [
+    {
+      "id": "impl-01",
+      "title": "Set up project and dependencies",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-02",
+      "title": "Build the approved screens",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-03",
+      "title": "Add shared layout and navigation",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-04",
+      "title": "Check responsive layouts",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-05",
+      "title": "Set up the service layer",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-06",
+      "title": "Handle user input",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-07",
+      "title": "Handle empty and error states",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-08",
+      "title": "Configure local data storage",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-09",
+      "title": "Connect frontend and data services",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    },
+    {
+      "id": "impl-10",
+      "title": "Verify the main user flows",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    }
+  ],
+  "design": {
+    "settings": {
+      "accent": "#7250d5",
+      "typography": "Modern",
+      "headline": ""
+    },
+    "screens": []
+  },
+  "instructions": [
+    "You are implementing \"bikinpakeai M2 dogfood\" from a bikinpakeai handoff (ctx-9ffef938).",
+    "Read bikinpakeai-handoff.v1.json for the machine-readable task list; task ids are stable — report results against them.",
+    "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
+    "Run the project verification (typecheck, tests, build) and record every command with its real result.",
+    "Write bikinpakeai-result.v1.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 1, and ctxId \"ctx-9ffef938\".",
+    "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
+    "Never claim a task or check passed without having run it; report partial/failed honestly."
+  ],
+  "result": {
+    "filename": "bikinpakeai-result.v1.json",
+    "contract": "docs/HANDOFF-CONTRACT.md (bikinpakeai-result v1)"
+  }
+}
