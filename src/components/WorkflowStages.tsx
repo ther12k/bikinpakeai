@@ -405,6 +405,8 @@ export function DevelopmentWorkspace({
       markdown: preview.markdown,
       json: preview.json,
       expectedExisting: preview.expectedExisting,
+      expectedRepoId: preview.repoId,
+      expectedHead: preview.repoHead,
     })
     if (!mounted.current) return
     if (!result.ok) {

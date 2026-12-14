@@ -185,14 +185,16 @@ describe('handoff write capability (PR #18)', () => {
       expect(repo.handoffFiles.map((f: { name: string }) => f.name)).toEqual([
         'handoff.md', 'bikinpakeai-handoff.v3.json',
       ])
-      const write = (body: unknown, headers: Record<string, string> = {}) =>
+      const write = (body: Record<string, unknown>, headers: Record<string, string> = {}) =>
         fetch(`${wBase}/api/handoff/write`, {
           method: 'POST',
           headers: {
             origin: ORIGIN, 'content-type': 'application/json',
             authorization: `Bearer ${token}`, ...headers,
           },
-          body: JSON.stringify(body),
+          body: JSON.stringify({
+            expectedRepoId: repo.repoId, expectedHead: repo.head, ...body,
+          }),
         })
       const absent = { 'handoff.md': null, 'bikinpakeai-handoff.v3.json': null }
       // No confirmation, traversal field, arbitrary markdown, bad JSON.
@@ -242,6 +244,29 @@ describe('handoff write capability (PR #18)', () => {
       })
       expect(ok2.status).toBe(200)
       expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(md2)
+      // HEAD moved since preview (ordinary checkout change): the
+      // bridge itself conflicts, nothing written (Dot PR #18 P2).
+      const staleHead = await write({
+        confirmed: true, markdown: md2, json: json2,
+        expectedHead: '0'.repeat(40),
+        expectedExisting: { 'handoff.md': sha(md2), 'bikinpakeai-handoff.v3.json': sha(json2) },
+      })
+      expect(staleHead.status).toBe(409)
+      expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(md2)
+      // Oversize wire body rejected by bounded read, not parsed.
+      const huge = await fetch(`${wBase}/api/handoff/write`, {
+        method: 'POST',
+        headers: {
+          origin: ORIGIN, 'content-type': 'application/json',
+          authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          confirmed: true, markdown: 'x'.repeat(26 * 1024 * 1024), json,
+          expectedExisting: absent,
+          expectedRepoId: repo.repoId, expectedHead: repo.head,
+        }),
+      })
+      expect(huge.status).toBe(413)
       // Symlink destination refused, target untouched.
       unlinkSync(join(dir, 'handoff.md'))
       symlinkSync(join(dir, 'a.txt'), join(dir, 'handoff.md'))
@@ -256,5 +281,5 @@ describe('handoff write capability (PR #18)', () => {
     } finally {
       wb.stop()
     }
-  })
+  }, 30_000)
 })

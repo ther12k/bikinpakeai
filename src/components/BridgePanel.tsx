@@ -78,6 +78,8 @@ export type BridgeConnection = {
     markdown: string
     json: string
     expectedExisting: Record<string, string | null>
+    expectedRepoId: string
+    expectedHead: string
   }) => Promise<{ ok: boolean; error?: string }>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
@@ -554,6 +556,8 @@ export function useBridgeConnection(
       markdown: string
       json: string
       expectedExisting: Record<string, string | null>
+      expectedRepoId: string
+      expectedHead: string
     }): Promise<{ ok: boolean; error?: string }> => {
       const active = session.current
       if (!active) return { ok: false, error: 'Connect the bridge before writing the handoff.' }
@@ -578,7 +582,7 @@ export function useBridgeConnection(
         setError('')
         return { ok: true }
       } catch {
-        return { ok: false, error: 'Could not reach the bridge to write the handoff — download it instead.' }
+        return { ok: false, error: 'Write outcome unknown (network error) — refresh and inspect the repository handoff files before retrying or downloading.' }
       } finally {
         if (session.current?.gen === active.gen) setBusy(false)
       }

@@ -32,7 +32,7 @@
 import { spawnSync } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync,
+  closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync,
   readFileSync, readSync, realpathSync, renameSync, statSync, unlinkSync,
   watch, writeSync,
 } from 'node:fs'
@@ -385,6 +385,10 @@ export type HandoffWriteRequest = {
    * when previewed absent. A mismatch is a conflict, never a
    * silent overwrite. */
   expectedExisting?: unknown
+  /** Repository identity + HEAD as previewed; the bridge re-observes
+   * both at write time and conflicts on any drift (Dot PR #18 P2). */
+  expectedRepoId?: unknown
+  expectedHead?: unknown
   [key: string]: unknown
 }
 
@@ -395,7 +399,14 @@ export type HandoffWriteResult =
       handoffDigest: string
       runId: string
     }
-  | { ok: false; status: number; error: string; handoffFiles?: HandoffFileMeta[] }
+  | {
+      ok: false; status: number; error: string
+      handoffFiles?: HandoffFileMeta[]
+      /** Mid-write recovery outcome: rename is atomic per file only,
+       * so a pair failure reports exactly what landed / rolled back /
+       * still needs manual recovery. */
+      recovery?: { landed: string[]; rolledBack: string[]; needsRecovery: string[] }
+    }
 
 const sha256Hex = (bytes: Buffer | string) =>
   createHash('sha256').update(bytes).digest('hex')
@@ -444,7 +455,7 @@ export function writeHandoffFiles(
   })
   if (!body || typeof body !== 'object') return fail(400, 'handoff write requires a JSON body')
   for (const key of Object.keys(body))
-    if (!['confirmed', 'markdown', 'json', 'expectedExisting'].includes(key))
+    if (!['confirmed', 'markdown', 'json', 'expectedExisting', 'expectedRepoId', 'expectedHead'].includes(key))
       return fail(400, `unexpected field "${key}": destination is fixed to ${HANDOFF_FILENAMES.join(' + ')} at the repository root`)
   if (body.confirmed !== true)
     return fail(400, 'handoff write requires explicit user confirmation')
@@ -478,6 +489,22 @@ export function writeHandoffFiles(
   } catch {
     return fail(409, 'bound repository root is unavailable; restart the bridge')
   }
+  // Bind the write to the previewed repository identity + HEAD,
+  // re-observed here — UI poll state is not authority. A checkout
+  // change between preview and confirm conflicts, nothing written.
+  const actualRepoId = createHash('sha256').update(repo).digest('hex').slice(0, 16)
+  let actualHead: string
+  try {
+    actualHead = git(repo, ['rev-parse', 'HEAD']).trim()
+  } catch {
+    return fail(409, 'bound repository HEAD cannot be observed; nothing written')
+  }
+  if (body.expectedRepoId !== actualRepoId || body.expectedHead !== actualHead)
+    return fail(409, 'repository or HEAD changed since the write preview; preview again before writing')
+  if (handoff.run.repositoryId !== null && handoff.run.repositoryId !== actualRepoId)
+    return fail(409, 'handoff was exported for a different repository; nothing written')
+  if (handoff.run.baseCommit !== null && handoff.run.baseCommit !== actualHead)
+    return fail(409, 'handoff baseCommit does not match the current HEAD; export a fresh handoff')
   const expected = body.expectedExisting
   if (!expected || typeof expected !== 'object' || Array.isArray(expected))
     return fail(400, 'expectedExisting digests from the write preview are required')
@@ -489,6 +516,10 @@ export function writeHandoffFiles(
     name: HandoffFilename
     content: string
     prior: string | null
+    priorSha: string | null
+    /** Destination identity at check time (dev+ino); re-verified at
+     * the commit boundary before rename. */
+    priorIdentity: string | null
     written: boolean
   }
   const plans: Plan[] = []
@@ -522,28 +553,81 @@ export function writeHandoffFiles(
       name,
       content: contents[name],
       prior: current.meta.exists ? current.content : null,
+      priorSha: currentSha,
+      priorIdentity: lst ? `${lst.dev}:${lst.ino}` : null,
       written: sha256Hex(contents[name]) !== currentSha,
     })
   }
   const staged: { plan: Plan; tmp: string }[] = []
   const landed: Plan[] = []
+  // Compare-and-replace at the commit boundary: POSIX rename alone
+  // cannot prove the destination is still the previewed file, so
+  // identity (dev+ino) and digest are re-verified immediately before
+  // each rename, creation uses link() (atomic, fails if the name
+  // appeared), and any drift aborts with pair rollback. Rename is
+  // atomic per file only — the recovery report states exactly what
+  // landed, what rolled back, and what still needs manual recovery.
+  const destinationIntact = (plan: Plan): boolean => {
+    let lst
+    try {
+      lst = lstatSync(join(repo, plan.name))
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ENOENT' &&
+        plan.priorIdentity === null
+    }
+    if (!lst.isFile() || `${lst.dev}:${lst.ino}` !== plan.priorIdentity)
+      return false
+    const now = readTransportFileNamed(repo, plan.name, 'handoff file')
+    return !now.meta.refused && !now.meta.tooLarge &&
+      now.meta.sha256 === plan.priorSha
+  }
   try {
     for (const plan of plans)
       if (plan.written) staged.push({ plan, tmp: stageTempFile(repo, plan.content) })
     for (const { plan, tmp } of staged) {
-      renameSync(tmp, join(repo, plan.name))
+      if (!destinationIntact(plan))
+        throw new Error(`${plan.name} changed during the write`)
+      if (plan.priorIdentity === null) {
+        // Atomic create-only: link fails if the name appeared since
+        // the preview check, so a local file is never clobbered.
+        linkSync(tmp, join(repo, plan.name))
+        unlinkSync(tmp)
+      } else {
+        renameSync(tmp, join(repo, plan.name))
+      }
       landed.push(plan)
+      const after = readTransportFileNamed(repo, plan.name, 'handoff file')
+      if (after.meta.sha256 !== sha256Hex(plan.content))
+        throw new Error(`${plan.name} did not land with the confirmed digest`)
     }
-  } catch {
-    // Roll back any landed file from its prior bytes so the pair is
-    // never half-new; a file that did not exist is removed.
-    for (const plan of landed.reverse()) {
+  } catch (e) {
+    const rolledBack: string[] = []
+    const needsRecovery: string[] = []
+    for (const plan of [...landed].reverse()) {
       try {
         if (plan.prior === null) unlinkSync(join(repo, plan.name))
         else renameSync(stageTempFile(repo, plan.prior), join(repo, plan.name))
-      } catch { /* best effort; error below stays honest */ }
+        rolledBack.push(plan.name)
+      } catch {
+        needsRecovery.push(plan.name)
+      }
     }
-    return fail(500, 'handoff write failed mid-write; prior files restored where possible')
+    const detail = e instanceof Error ? e.message : 'write failed'
+    return {
+      ok: false,
+      status: 409,
+      error:
+        `handoff write aborted (${detail}); rename is atomic per file only — ` +
+        (needsRecovery.length
+          ? `manual recovery needed for: ${needsRecovery.join(', ')}`
+          : 'prior files restored, nothing half-new'),
+      handoffFiles: readHandoffFiles(repo),
+      recovery: {
+        landed: landed.map((plan) => plan.name),
+        rolledBack,
+        needsRecovery,
+      },
+    }
   } finally {
     for (const { tmp } of staged)
       try { unlinkSync(tmp) } catch { /* renamed away already */ }
@@ -875,16 +959,55 @@ export function createBridge(options: BridgeOptions) {
             { error: 'handoff write is not enabled on this bridge (restart with --allow-handoff-write); download the handoff instead' },
             403, origin,
           )
-        const length = Number(req.headers.get('content-length') ?? 0)
-        if (length > 2 * MAX_HANDOFF_BYTES + 64 * 1024)
-          return json({ error: 'handoff write body too large' }, 413, origin)
-        const body = (await req.json().catch(() => null)) as
-          | HandoffWriteRequest
-          | null
+        // Bounded byte read BEFORE parsing (Dot PR #18 P2): the wire
+        // cap accounts for worst-case JSON escaping (\u00XX = 6 bytes
+        // per content byte) so a valid max-size handoff is never
+        // falsely rejected, while memory stays bounded regardless
+        // of the declared content-length.
+        const wireCap = 6 * 2 * MAX_HANDOFF_BYTES + 64 * 1024
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        let raw = ''
+        if (req.body) {
+          const reader = req.body.getReader()
+          const decoder = new TextDecoder()
+          let total = 0
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done) break
+            total += value.byteLength
+            if (total > wireCap) {
+              await reader.cancel().catch(() => {})
+              return json({ error: 'handoff write body too large' }, 413, origin)
+            }
+            raw += decoder.decode(value, { stream: true })
+          }
+          raw += decoder.decode()
+        }
+        // Revalidate the session after the await, immediately before
+        // any mutation: a disconnect/re-pair during the body read
+        // must not let this request write.
+        if (
+          options.allowHandoffWrite !== true ||
+          !token || token !== sessionToken ||
+          pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
+          !safeEqual(auth, `Bearer ${token}`)
+        )
+          return json({ error: 'session changed during handoff write; nothing written' }, 401, origin)
+        let body: HandoffWriteRequest | null = null
+        try {
+          body = JSON.parse(raw) as HandoffWriteRequest
+        } catch {
+          return json({ error: 'handoff write requires a JSON body' }, 400, origin)
+        }
         const result = writeHandoffFiles(repo, body)
         if (!result.ok)
           return json(
-            { error: result.error, handoffFiles: result.handoffFiles },
+            {
+              error: result.error,
+              handoffFiles: result.handoffFiles,
+              recovery: result.recovery,
+            },
             result.status, origin,
           )
         log(`Handoff written to repository root (${result.runId}).`)
