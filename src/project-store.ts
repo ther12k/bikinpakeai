@@ -289,6 +289,13 @@ export class ProjectStoreImpl implements ProjectStore {
     ])
   }
 
+  /** Restore a captured registry verbatim (import rollback). */
+  async restoreRegistry(registry: Registry): Promise<void> {
+    await this.backend.putMany([
+      { store: 'meta', key: META_REGISTRY, value: registry },
+    ])
+  }
+
   async registry(): Promise<Registry> {
     const raw = (await this.backend.get('meta', META_REGISTRY)) as
       | Registry
@@ -784,16 +791,36 @@ export async function cleanupV1Source(
 //
 // Import touches two stores (IndexedDB + localStorage cache). Neither
 // can transact across the other, so the commit order is: IndexedDB
-// first (atomic), then cache materialization; if the cache step fails
-// (quota), the IndexedDB write is rolled back to the prior record (or
-// removed for a new project). If IndexedDB fails first, the cache is
-// never touched. A sync marker in the cache records which record
-// revision the cache reflects; boot reconciliation re-materializes any
-// record whose marker is stale/missing (IDB is primary), and a failed
-// materialization leaves the marker unset so the next boot retries.
+// first (atomic), then cache materialization as ONE cache transaction
+// (project entries + sync marker + pending-intent cleanup together:
+// a marker-only failure rolls the whole cache back, never leaving new
+// cache content under an old marker). If materialization fails, the
+// IndexedDB write is rolled back to the captured prior record(s) and
+// registry, and the rollback is VERIFIED by re-reading — success is
+// only claimed when it actually holds. If the IDB rollback itself
+// fails, that is reported as a partial commit, not a rollback: the
+// cache holds pre-import state, IndexedDB (authoritative) holds the
+// imported record, and boot reconciliation materializes IDB into the
+// cache on next open. A sync marker records which record revision the
+// cache reflects; a separate pending-sync intent (written
+// synchronously on every edit, before the debounce) records that the
+// cache is NEWER than IndexedDB, so a reload inside the debounce
+// window commits cache -> IDB at boot instead of hydration
+// overwriting the pending edit.
 
 export const syncMarkerKey = (name: string) =>
   `${STORAGE_PREFIX}store-sync:${name}`
+
+export const pendingSyncKey = (name: string) =>
+  `${STORAGE_PREFIX}store-pending:${name}`
+
+type SyncMarker = { projectId: string; updatedAt: string }
+type PendingSync = {
+  revision: string
+  baseProjectId: string | null
+  baseUpdatedAt: string | null
+  since: string
+}
 
 function writeSyncMarker(storage: StorageLike, record: ProjectRecord): void {
   storage.setItem(
@@ -802,15 +829,116 @@ function writeSyncMarker(storage: StorageLike, record: ProjectRecord): void {
   )
 }
 
-function readSyncMarker(
-  storage: StorageLike,
-  name: string,
-): { projectId: string; updatedAt: string } | null {
+function readSyncMarker(storage: StorageLike, name: string): SyncMarker | null {
   try {
     const raw = storage.getItem(syncMarkerKey(name))
     return raw ? JSON.parse(raw) : null
   } catch {
     return null
+  }
+}
+
+export function readPendingSync(
+  storage: StorageLike,
+  name: string,
+): PendingSync | null {
+  try {
+    const raw = storage.getItem(pendingSyncKey(name))
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    return typeof parsed?.revision === 'string' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+let pendingCounter = 0
+/**
+ * Record, synchronously, that the cache holds edits IndexedDB has not
+ * seen yet. Called on every persisted edit BEFORE the write-through
+ * debounce, so the intent survives a reload/crash inside the window.
+ */
+export function markPendingSync(storage: StorageLike, name: string): PendingSync {
+  const marker = readSyncMarker(storage, name)
+  const pending: PendingSync = {
+    revision: `${Date.now()}-${++pendingCounter}-${Math.random().toString(36).slice(2, 8)}`,
+    baseProjectId: marker?.projectId ?? null,
+    baseUpdatedAt: marker?.updatedAt ?? null,
+    since: new Date().toISOString(),
+  }
+  storage.setItem(pendingSyncKey(name), JSON.stringify(pending))
+  return pending
+}
+
+/** Clear the intent only if no newer edit landed while syncing. */
+function clearPendingSync(
+  storage: StorageLike,
+  name: string,
+  revision: string | null,
+): void {
+  if (revision !== null && readPendingSync(storage, name)?.revision !== revision)
+    return
+  storage.removeItem(pendingSyncKey(name))
+}
+
+/** Cache materialization failed AND its rollback could not restore. */
+export class CacheRollbackError extends SnapshotError {
+  constructor(
+    message: string,
+    readonly unrestored: string[],
+  ) {
+    super(message)
+  }
+}
+
+/**
+ * Run a synchronous cache mutation as a transaction: back up every
+ * cache entry first; on any failure delete-then-restore the exact
+ * prior contents and verify. Materialization is synchronous, so no
+ * concurrent edit can interleave with the backup/restore.
+ */
+function withCacheRollback<T>(storage: StorageLike, run: () => T): T {
+  const backup = new Map<string, string>()
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)
+    if (key === null) continue
+    const value = storage.getItem(key)
+    if (value !== null) backup.set(key, value)
+  }
+  try {
+    return run()
+  } catch (error) {
+    // Delete-then-restore only what actually changed: unchanged
+    // entries (e.g. the prior sync marker when only the new marker
+    // write failed) are never rewritten, so a fault scoped to that
+    // write cannot break its own rollback. Deleting changed keys
+    // first also frees quota before old values go back.
+    const current = new Map<string, string | null>()
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i)
+      if (key !== null) current.set(key, storage.getItem(key))
+    }
+    for (const [key, value] of current)
+      if (backup.get(key) !== value) {
+        try { storage.removeItem(key) } catch { /* verified below */ }
+      }
+    for (const [key, value] of backup)
+      if (storage.getItem(key) !== value) {
+        try { storage.setItem(key, value) } catch { /* verified below */ }
+      }
+    const unrestored: string[] = []
+    for (const [key, value] of backup)
+      if (storage.getItem(key) !== value) unrestored.push(key)
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i)
+      if (key !== null && !backup.has(key)) unrestored.push(key)
+    }
+    if (unrestored.length)
+      throw new CacheRollbackError(
+        `Cache write failed (${error instanceof Error ? error.message : 'unknown error'}) and cache rollback could not restore: ${unrestored.join(', ')}.`,
+        unrestored,
+      )
+    throw error
   }
 }
 
@@ -839,10 +967,82 @@ export async function removeFromStore(
   await store.backendDelete(projectId, registry)
 }
 
+type PriorState = {
+  registry: Registry
+  records: (ProjectRecord | null)[]
+}
+
+/**
+ * Roll the store back to the captured prior state and VERIFY by
+ * re-reading every affected record + the registry. Returns a detail
+ * string on failure instead of letting the caller claim a rollback
+ * that did not happen.
+ */
+async function rollbackStore(
+  store: ProjectStoreImpl,
+  outcomeId: string,
+  prior: PriorState,
+): Promise<{ ok: true } | { ok: false; detail: string }> {
+  const priors = prior.records.filter(
+    (r): r is ProjectRecord => r !== null,
+  )
+  try {
+    const outcomePrior = priors.find((r) => r.projectId === outcomeId)
+    if (outcomePrior) await store.save(outcomePrior)
+    else await removeFromStore(store, outcomeId)
+    for (const record of priors)
+      if (record.projectId !== outcomeId) await store.save(record)
+    await store.restoreRegistry(prior.registry)
+  } catch (error) {
+    return {
+      ok: false,
+      detail: error instanceof Error ? error.message : 'unknown error',
+    }
+  }
+  // Verify, never assume.
+  const mismatches: string[] = []
+  const outcomeNow = await store.load(outcomeId).catch(() => undefined)
+  const outcomePrior = priors.find((r) => r.projectId === outcomeId)
+  if (JSON.stringify(outcomeNow ?? null) !== JSON.stringify(outcomePrior ?? null))
+    mismatches.push(outcomeId)
+  for (const record of priors) {
+    if (record.projectId === outcomeId) continue
+    const now = await store.load(record.projectId).catch(() => undefined)
+    if (JSON.stringify(now ?? null) !== JSON.stringify(record))
+      mismatches.push(record.projectId)
+  }
+  const registryNow = await store.registry().catch(() => null)
+  if (JSON.stringify(registryNow) !== JSON.stringify(prior.registry))
+    mismatches.push('registry')
+  return mismatches.length
+    ? { ok: false, detail: `rollback verification mismatch: ${mismatches.join(', ')}` }
+    : { ok: true }
+}
+
+function importFailure(
+  cacheError: unknown,
+  rollback: { ok: true } | { ok: false; detail: string },
+): SnapshotError {
+  const cause =
+    cacheError instanceof Error ? cacheError.message : 'unknown error'
+  const cacheState =
+    cacheError instanceof CacheRollbackError
+      ? `the local cache could not be fully restored (${cacheError.unrestored.join(', ')})`
+      : 'the local cache was restored to its pre-import state'
+  if (rollback.ok)
+    return new SnapshotError(
+      `Import failed while writing the local cache (${cause}); ${cacheState} and the project store was rolled back and verified. Free space and retry.`,
+    )
+  return new SnapshotError(
+    `Import partially committed: writing the local cache failed (${cause}), ${cacheState}, but the project store could NOT be rolled back (${rollback.detail}). IndexedDB is authoritative and holds the imported project; reopen the app to reconcile the cache from it, or re-import from a snapshot file.`,
+  )
+}
+
 /**
  * Import a v2 snapshot into BOTH stores atomically-or-rolled-back.
- * Returns the same outcomes as store.import; on a cache failure the
- * store is restored and a SnapshotError is thrown.
+ * Returns the same outcomes as store.import; on a cache failure both
+ * sides are restored and verified, or the partial commit is reported
+ * as such (never as a rollback).
  */
 export async function importV2CrossStore(
   storage: StorageLike,
@@ -850,31 +1050,8 @@ export async function importV2CrossStore(
   snapshot: ProjectSnapshotV2,
   resolution?: OverlapResolution,
 ): Promise<ImportOutcome> {
-  if (!resolution) {
-    const outcome = await store.import(snapshot)
-    if (outcome.status === 'overlap') return outcome
-    if (outcome.status === 'already-restored') {
-      // Reconcile the cache: a previous attempt may have committed
-      // IDB and failed materialization before this retry.
-      const record = await store.load(outcome.projectId)
-      if (record) materializeRecord(storage, record)
-      return outcome
-    }
-    if (outcome.status === 'imported') {
-      const record = await store.load(outcome.projectId)
-      try {
-        if (record) materializeRecord(storage, record)
-      } catch (error) {
-        await removeFromStore(store, outcome.projectId).catch(() => {})
-        throw new SnapshotError(
-          `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
-        )
-      }
-    }
-    return outcome
-  }
   if (resolution === 'skip') return store.import(snapshot, 'skip')
-  // Capture prior record(s) before the IDB commit for rollback.
+  // Capture prior record(s) + registry before the IDB commit.
   const summaries = await store.list()
   const priorById = await store.load(snapshot.project.projectId)
   const priorByNameSummary = summaries.find(
@@ -883,27 +1060,25 @@ export async function importV2CrossStore(
   const priorByName = priorByNameSummary
     ? await store.load(priorByNameSummary.projectId)
     : null
+  const prior: PriorState = {
+    registry: await store.registry(),
+    records: [priorById, priorByName],
+  }
   const outcome = await store.import(snapshot, resolution)
-  if (outcome.status !== 'imported') return outcome
+  if (outcome.status === 'overlap' || outcome.status === 'skipped')
+    return outcome
   const record = await store.load(outcome.projectId)
+  if (outcome.status === 'already-restored') {
+    // The record was already committed before this call (a previous
+    // attempt may have failed materialization). Reconcile the cache;
+    // a failure here must NOT roll back a pre-existing record.
+    if (record) materializeRecord(storage, record)
+    return outcome
+  }
   try {
     if (record) materializeRecord(storage, record)
   } catch (error) {
-    try {
-      const prior = [priorById, priorByName].find(
-        (r) => r && r.projectId === outcome.projectId,
-      )
-      if (prior) await store.save(prior)
-      else await removeFromStore(store, outcome.projectId)
-      // Restore registry mapping for a name-replaced prior if needed.
-      if (priorByName && priorByName.projectId !== outcome.projectId)
-        await store.save(priorByName)
-      if (priorById && priorById.projectId !== outcome.projectId)
-        await store.save(priorById)
-    } catch { /* surfaced below */ }
-    throw new SnapshotError(
-      `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
-    )
+    throw importFailure(error, await rollbackStore(store, outcome.projectId, prior))
   }
   return outcome
 }
@@ -916,51 +1091,95 @@ export async function importV1CrossStore(
 ): Promise<ProjectRecord> {
   const registry = await store.registry()
   const priorId = registry.byName[snapshot.project.name]
-  const prior = priorId ? await store.load(priorId) : null
+  const priorRecord = priorId ? await store.load(priorId) : null
   const record = recordFromV1(snapshot, priorId)
   await store.save(record) // IDB first; failure leaves cache untouched
   try {
-    applyProjectSnapshot(storage, snapshot)
-    writeSyncMarker(storage, record)
+    withCacheRollback(storage, () => {
+      applyProjectSnapshot(storage, snapshot)
+      writeSyncMarker(storage, record)
+      storage.removeItem(pendingSyncKey(record.name))
+    })
   } catch (error) {
-    try {
-      if (prior) await store.save(prior)
-      else await removeFromStore(store, record.projectId)
-    } catch { /* surfaced below */ }
-    throw new SnapshotError(
-      `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
+    throw importFailure(
+      error,
+      await rollbackStore(store, record.projectId, {
+        registry,
+        records: [priorRecord],
+      }),
     )
   }
   return record
 }
 
 function materializeRecord(storage: StorageLike, record: ProjectRecord): void {
-  applyProjectSnapshot(storage, recordToV1Snapshot(record))
-  writeSyncMarker(storage, record)
+  withCacheRollback(storage, () => {
+    applyProjectSnapshot(storage, recordToV1Snapshot(record))
+    writeSyncMarker(storage, record)
+    // Cache now equals the record; any pending edit intent for this
+    // project is superseded by the materialization.
+    storage.removeItem(pendingSyncKey(record.name))
+  })
 }
 
 export type ReconcileReport = {
   hydrated: string[]
+  /** Pending cache edits committed cache -> IDB at boot. */
+  recovered: string[]
   failed: { name: string; reason: string }[]
   envReview: boolean
 }
 
 /**
- * Boot reconciliation: IndexedDB is primary. Any record the cache
+ * Boot reconciliation. A pending-sync intent means the cache is newer
+ * than IndexedDB (edit inside the debounce window): commit cache ->
+ * IDB, never hydrate over it; failure keeps cache + intent for the
+ * next boot. Otherwise IndexedDB is primary: any record the cache
  * does not reflect (missing project, stale/absent sync marker, name
- * divergence) is materialized into the cache; failures are reported
- * and retried next boot because the marker stays unset.
+ * divergence) is materialized; failures are reported and retried next
+ * boot because the marker stays unset.
  */
 export async function reconcileStoreToCache(
   storage: StorageLike,
   store: ProjectStoreImpl,
 ): Promise<ReconcileReport> {
-  const report: ReconcileReport = { hydrated: [], failed: [], envReview: false }
+  const report: ReconcileReport = {
+    hydrated: [],
+    recovered: [],
+    failed: [],
+    envReview: false,
+  }
   const activeBefore = storage.getItem(`${STORAGE_PREFIX}active-project`)
   for (const summary of await store.list()) {
     const record = await store.load(summary.projectId)
     if (!record) continue
     if (record.envReviewRequired) report.envReview = true
+    if (readPendingSync(storage, record.name)) {
+      try {
+        const templates = (() => {
+          try {
+            return JSON.parse(
+              storage.getItem(`${STORAGE_PREFIX}project-templates`) ?? '{}',
+            )
+          } catch { return {} }
+        })()
+        await syncProjectToStore(
+          storage,
+          record.name,
+          templates[record.name] === 'blank' || templates[record.name] === 'clinic'
+            ? templates[record.name]
+            : record.template,
+          store,
+        )
+        report.recovered.push(record.name)
+      } catch (error) {
+        report.failed.push({
+          name: record.name,
+          reason: `pending edit could not be committed to the project store (${error instanceof Error ? error.message : 'unknown error'}); it is kept in the local cache and will retry next open`,
+        })
+      }
+      continue
+    }
     const marker = readSyncMarker(storage, record.name)
     const cacheNames = (() => {
       try {
@@ -1008,6 +1227,9 @@ export async function syncProjectToStore(
   template: ProjectTemplate,
   store: ProjectStoreImpl = getBrowserStore(),
 ): Promise<ProjectRecord> {
+  // Capture the pending revision this sync covers; edits landing
+  // during the async save write a newer revision and stay pending.
+  const pendingRevision = readPendingSync(storage, name)?.revision ?? null
   const registry = await store.registry()
   const snapshot = collectProjectSnapshot(storage, name, template)
   const existing = registry.byName[name]
@@ -1022,6 +1244,10 @@ export async function syncProjectToStore(
     record.envReviewRequired = existing.envReviewRequired
   }
   await store.save(record)
-  try { writeSyncMarker(storage, record) } catch { /* boot reconciles */ }
+  // Bookkeeping last, and never silently: if the marker cannot be
+  // written the pending intent stays, so boot commits cache -> IDB
+  // again instead of hydrating over the edit.
+  writeSyncMarker(storage, record)
+  clearPendingSync(storage, name, pendingRevision)
   return record
 }

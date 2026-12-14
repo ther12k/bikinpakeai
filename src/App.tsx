@@ -72,6 +72,7 @@ import {
   recordFromV1,
   importV1CrossStore,
   importV2CrossStore,
+  markPendingSync,
   reconcileStoreToCache,
   serializeSnapshotV2,
   syncProjectToStore,
@@ -180,6 +181,15 @@ export default function App() {
           } catch { return '' }
         })()
       if (!name) return
+      // Durable pending intent first, synchronously: a reload inside
+      // the debounce window must commit this edit cache -> IDB at
+      // boot, never let hydration overwrite it (Dot P2).
+      try {
+        markPendingSync(localStorage, name)
+      } catch {
+        if (!cancelled)
+          setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
+      }
       clearTimeout(timers.get(name))
       timers.set(name, setTimeout(() => {
         let template: ProjectTemplate = 'clinic'
@@ -205,6 +215,8 @@ export default function App() {
           notices.push(`Migrated ${report.migrated.length} project(s) to the v2 store (UUID + IndexedDB). Local v1 data is retained.`)
         if (report.quarantined.length)
           notices.push(`Migration quarantined ${report.quarantined.length} corrupt entr${report.quarantined.length === 1 ? 'y' : 'ies'} (${report.quarantined.map((q) => `${q.project}/${q.key}`).join(', ')}); originals retained locally.`)
+        if (reconciled.recovered.length)
+          notices.push(`Recovered pending edit(s) for ${reconciled.recovered.join(', ')} into the project store.`)
         if (reconciled.failed.length)
           notices.push(`Project store could not write the local cache for ${reconciled.failed.map((f) => f.name).join(', ')} (storage may be full); data is safe in IndexedDB and will retry next open.`)
         if (envReview)

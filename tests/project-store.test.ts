@@ -5,6 +5,9 @@ import {
   cleanupV1Source,
   importV1CrossStore,
   importV2CrossStore,
+  markPendingSync,
+  readPendingSync,
+  syncMarkerKey,
   migrateV1Projects,
   reconcileStoreToCache,
   parseAnySnapshot,
@@ -351,4 +354,162 @@ test('keep-both clone remaps evidence strict/pin identity to new name', async ()
   // cache materialized under new name with remapped strict (gate survives reload)
   const cached = JSON.parse(storage.getItem(`studio-v1:${projectKey('evidence-strict', 'demo (2)')}`)!)
   expect(cached).toEqual({ project: 'demo (2)', resultId: 'run-abc' })
+})
+
+// --- Dot re-review c589434: marker-only fault, rollback failure, pending edits ---
+
+function storageDump(storage: MemoryStorage): Record<string, string> {
+  const dump: Record<string, string> = {}
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i)!
+    dump[key] = storage.getItem(key)!
+  }
+  return dump
+}
+
+class MarkerFailStorage extends MemoryStorage {
+  failMarker = false
+  onMarkerFail: (() => void) | null = null
+  override setItem(key: string, value: string) {
+    if (this.failMarker && key.includes('store-sync:')) {
+      this.onMarkerFail?.()
+      throw new Error('QuotaExceededError (marker only)')
+    }
+    super.setItem(key, value)
+  }
+}
+
+test('marker-only failure: cache restored exactly, IDB rollback verified (v2 replace + v1 + new)', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store) // prior marker exists
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const cacheBefore = storageDump(storage)
+  storage.failMarker = true
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/rolled back and verified/)
+  expect(storageDump(storage)).toEqual(cacheBefore) // new cache content NOT left behind
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  // v1 import, same fault
+  const v1 = collectProjectSnapshot(storage, 'demo', 'blank')
+  const v1Changed = { ...v1, state: { ...v1.state, [projectKey('branch', 'demo')]: 'v1-other', [projectKey('branches', 'demo')]: ['v1-other'] } }
+  await expect(importV1CrossStore(storage, store, v1Changed))
+    .rejects.toThrow(/rolled back and verified/)
+  expect(storageDump(storage)).toEqual(cacheBefore)
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  // new project into empty cache
+  const fresh = new MarkerFailStorage()
+  fresh.failMarker = true
+  const roomy = newStore()
+  await expect(importV2CrossStore(fresh, roomy, snap)).rejects.toThrow(/rolled back and verified/)
+  expect(fresh.length).toBe(0)
+  expect(await roomy.list()).toEqual([])
+})
+
+test('IDB rollback failure is reported as partial commit, then boot reconcile recovers from IDB', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const cacheBefore = storageDump(storage)
+  storage.failMarker = true
+  storage.onMarkerFail = () => { failWrites = true } // rollback writes will fail
+  await expect(importV2CrossStore(storage, store, changed, 'replace'))
+    .rejects.toThrow(/partially committed.*could NOT be rolled back.*IndexedDB is authoritative/s)
+  expect(storageDump(storage)).toEqual(cacheBefore) // cache pre-import
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('other') // IDB holds import
+  // recovery: next boot reconciles cache from authoritative IDB
+  storage.failMarker = false
+  failWrites = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.hydrated).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('other')
+})
+
+test('pending edit inside debounce: reload commits cache -> IDB, hydration does not overwrite', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  // edit + synchronous pending intent, then "reload" before debounce fires
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo')
+  storage.removeItem(syncMarkerKey('demo')) // even with sync marker lost
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.recovered).toEqual(['demo'])
+  expect(report.hydrated).toEqual([])
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('pending-edit')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('pending-edit')
+})
+
+test('pending edit commit failure keeps cache + intent; next boot recovers', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const flaky = {
+    get: (s: never, k: string) => backend.get(s, k),
+    all: (s: never) => backend.all(s),
+    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB quota'); return backend.putMany(e) },
+    deleteMany: (e: never[]) => backend.deleteMany(e),
+  }
+  const store = new ProjectStoreImpl(flaky as never)
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"kept"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["kept"]')
+  markPendingSync(storage, 'demo')
+  failWrites = true
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.recovered).toEqual([])
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('kept')
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('main')
+  failWrites = false
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.recovered).toEqual(['demo'])
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('kept')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+})
+
+test('sync marker write failure keeps pending intent; boot recovers instead of hydrating', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"markerless"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["markerless"]')
+  markPendingSync(storage, 'demo')
+  storage.failMarker = true
+  await expect(syncProjectToStore(storage, 'demo', 'blank', store)).rejects.toThrow(/marker only/)
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  storage.failMarker = false
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.recovered).toEqual(['demo'])
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['branch']).toBe('markerless')
+  expect(readPendingSync(storage, 'demo')).toBeNull()
 })
