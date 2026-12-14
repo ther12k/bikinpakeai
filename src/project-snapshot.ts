@@ -724,19 +724,30 @@ function checkEntry(base: string, key: string, value: unknown): void {
         fail(`${key} must be null or { project, resultId }.`)
       break
     case 'evidence-pin': {
-      // Run-binding fields are optional (pins written before PR #16 have
-      // none and stay readable) but must be well-formed when present —
-      // a malformed binding must not mint a v3-bound pin on import.
+      // Provenance and the five v3 binding fields are cross-checked
+      // (Gemini PR #16 P2): 'run-v3' requires all five valid
+      // (runId/specDigest/handoffDigest/baseCommit/headCommit, commits
+      // explicit-nullable); 'legacy-v1' or absent provenance (pins
+      // written before PR #16) requires all five absent — a partial
+      // or stray binding must not mint a v3-bound pin on import, and
+      // a legacy pin must not smuggle v3 identity. 'full' binding
+      // likewise only exists on a complete run-v3 pin.
       const pinRunOk =
         !isRecord(value) ||
-        ((value.provenance === undefined ||
-          value.provenance === 'run-v3' ||
-          value.provenance === 'legacy-v1') &&
-          (value.runId === undefined || isRunId(value.runId)) &&
-          (value.baseCommit === undefined || isNullableCommit(value.baseCommit)) &&
-          (value.headCommit === undefined || isNullableCommit(value.headCommit)) &&
-          (value.specDigest === undefined || isDigest(value.specDigest)) &&
-          (value.handoffDigest === undefined || isDigest(value.handoffDigest)) &&
+        (((value.provenance === 'run-v3' &&
+            isRunId(value.runId) &&
+            isDigest(value.specDigest) &&
+            isDigest(value.handoffDigest) &&
+            isNullableCommit(value.baseCommit) &&
+            isNullableCommit(value.headCommit)) ||
+            ((value.provenance === undefined ||
+              value.provenance === 'legacy-v1') &&
+              value.runId === undefined &&
+              value.specDigest === undefined &&
+              value.handoffDigest === undefined &&
+              value.baseCommit === undefined &&
+              value.headCommit === undefined &&
+              value.binding !== 'full')) &&
           (value.repositoryId === undefined ||
             value.repositoryId === null ||
             (typeof value.repositoryId === 'string' &&
@@ -756,7 +767,7 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'handoff-run':
       if (value !== null && !isExportedRunRecord(value))
         fail(
-          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId? } with valid run binding fields.`,
+          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId?, createdAt? } with valid run binding fields.`,
         )
       break
     case 'handoff-ctx':

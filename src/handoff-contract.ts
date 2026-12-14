@@ -19,6 +19,8 @@ import {
   isDigest,
   isNullableCommit,
   isRunId,
+  sameNullableCommit,
+  type ExportedRunRecord,
   type HandoffRunBinding,
   type ResultRunBinding,
 } from './run-contract'
@@ -339,6 +341,49 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
       createdAt: exportedAt,
     },
   }
+}
+
+/**
+ * Build the handoff for an export action (copy prompt / download
+ * handoff.md / download handoff.json), reusing the stored run while
+ * it is still outstanding and its binding is unchanged (Gemini PR #16
+ * P3): companion exports of the same spec + baseCommit + repositoryId
+ * must carry the SAME runId/handoffDigest, or a result answering the
+ * first file is rejected against the second export's record.
+ *
+ * Reuse reproduces the stored handoff exactly (stored runId +
+ * createdAt) and is accepted only when the rebuilt handoffDigest
+ * still equals the stored one — drift in non-spec content (agent
+ * preference, task statuses) or a legacy record without createdAt
+ * mints a fresh run instead of silently rebinding the same runId to
+ * different content. A changed spec/base/repository also mints, as
+ * does re-export after a result for the stored run was accepted
+ * (`acceptedRunId`): that is the explicit new-run intent that
+ * supersedes the accepted result (Dot PR #16 P1).
+ */
+export function buildHandoffForExport(
+  input: HandoffInput,
+  storedRun: ExportedRunRecord | null | undefined,
+  acceptedRunId?: string | null,
+): HandoffV3 {
+  if (storedRun && storedRun.runId !== acceptedRunId) {
+    const identity = specIdentityOf(input)
+    const bindingUnchanged =
+      storedRun.ctxId === identity.ctxId &&
+      storedRun.specDigest === identity.specDigest &&
+      sameNullableCommit(storedRun.baseCommit, input.baseCommit ?? null) &&
+      (storedRun.repositoryId ?? null) === (input.repositoryId ?? null)
+    if (bindingUnchanged && storedRun.createdAt) {
+      const reused = buildHandoff({
+        ...input,
+        runId: storedRun.runId,
+        exportedAt: new Date(storedRun.createdAt),
+      })
+      if (reused.run.handoffDigest === storedRun.handoffDigest)
+        return reused
+    }
+  }
+  return buildHandoff(input)
 }
 
 export function renderHandoffMarkdown(h: Handoff): string {

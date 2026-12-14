@@ -253,6 +253,62 @@ export const realTestsPassed = (
   (imported!.verification?.length ?? 0) > 0 &&
   imported!.verification.every((v) => v.status === 'passed')
 
+/**
+ * Build/Testing completion, separating "no active run" from "active
+ * run with no result for it yet" (Dot PR #16 P2). resultExpiry(null)
+ * is null — nothing imported, nothing expired — so deriving from
+ * expiry alone let a manual checklist + simulated tests satisfy
+ * readiness after the FIRST v3 export, before any result answered
+ * that run. While a v3 run is active for the current spec, Build and
+ * Testing wait for currentResult (the matching imported result);
+ * manual/simulation state is only evidence when no run is active.
+ * An expired imported result (spec-changed/superseded/legacy) also
+ * holds both stages, as before.
+ */
+export function buildTestsDone(input: {
+  imported: ImportedResult | null
+  currentCtxId: string
+  activeRun?: ActiveRun
+  /** Manual implementation checklist all checked. */
+  tasksDone: boolean
+  /** Simulated verification all passed (pre-export manual mode). */
+  simulatedTestsPassed: boolean
+}): {
+  buildDone: boolean
+  testsDone: boolean
+  /** Active v3 run exported, but no current result answers it yet. */
+  awaitingActiveRunResult: boolean
+} {
+  const active =
+    input.activeRun && input.activeRun.ctxId === input.currentCtxId
+      ? input.activeRun
+      : null
+  const current = currentResult(
+    input.imported,
+    input.currentCtxId,
+    input.activeRun,
+  )
+  const awaitingActiveRunResult = Boolean(active) && !current
+  const expired = isResultExpired(
+    input.imported,
+    input.currentCtxId,
+    input.activeRun,
+  )
+  return {
+    awaitingActiveRunResult,
+    buildDone: !awaitingActiveRunResult && !expired && input.tasksDone,
+    testsDone: awaitingActiveRunResult
+      ? false
+      : input.imported
+        ? realTestsPassed(
+            input.imported,
+            input.currentCtxId,
+            input.activeRun,
+          )
+        : input.simulatedTestsPassed,
+  }
+}
+
 /** Honest-labeling rule (evidence model): mock surfaces are
  * "Simulated"; an imported result is "Agent reported" — reported is
  * not verified. "Repo matched" needs a bridge observation on top

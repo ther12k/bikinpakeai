@@ -233,6 +233,24 @@ export function matchResultToRepo(
       reasons.push(
         `reported headCommit ${run.headCommit.slice(0, 7)} != observed HEAD ${repo.head.slice(0, 7)}`,
       )
+    // Defensive cross-field check (Gemini PR #16 P3): validateResult
+    // enforces headCommit == commit.sha at import, but cast/restored
+    // state reaching here must not earn Repo matched on a result
+    // whose run binding and commit describe different revisions.
+    if (run && isNullableCommit(run.headCommit)) {
+      if (run.headCommit === null && result.commit !== null)
+        reasons.push(
+          'run.headCommit is null but commit is present — contradictory run binding',
+        )
+      else if (
+        run.headCommit !== null &&
+        result.commit &&
+        !sameCommit(run.headCommit, result.commit.sha)
+      )
+        reasons.push(
+          `run.headCommit ${run.headCommit.slice(0, 7)} != commit.sha ${result.commit.sha.slice(0, 7)} — contradictory run binding`,
+        )
+    }
     // base == head with claimed changes on a clean tree is contradictory:
     // no commit advanced and no working-tree change explains the files.
     // (base == head with a dirty tree is ordinary uncommitted work; the

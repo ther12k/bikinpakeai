@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import {
   activeExportedRun,
   buildHandoff,
+  buildHandoffForExport,
   exportedRunRecordOf,
   specIdentityOf,
   validateHandoff,
@@ -20,6 +21,7 @@ import {
 import {
   applyResultImport,
   applyResultImportAfterRead,
+  buildTestsDone,
   currentResult,
   isResultExpired,
   realTestsPassed,
@@ -39,7 +41,7 @@ import {
   type RepoState,
 } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
-import { copyAgentPrompt } from '../src/clipboard'
+import { copyAgentPrompt, ExportOrderGuard } from '../src/clipboard'
 import {
   isValidStoredEntry,
   parseProjectSnapshot,
@@ -960,5 +962,251 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(
       isValidStoredEntry('evidence-pin', { ...pin, repositoryId: 42 }),
     ).toBe(false)
+  })
+})
+
+describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
+  const { runId: _runId, exportedAt: _exportedAt, ...bareInput } = input
+  const repo: RepoState = {
+    repoName: 'demo', repoId: 'repo-1', branch: 'main', head: HEAD,
+    dirty: false, changedFiles: [], observedAt: '2026-12-15T01:00:00.000Z',
+  }
+
+  test('manual ready + simulation, never imported -> first v3 export holds readiness until matching result', () => {
+    // Pre-export manual mode: checklist + simulation pass (old rules).
+    const manual = buildTestsDone({
+      imported: null, currentCtxId: 'ctx-x', activeRun: null,
+      tasksDone: true, simulatedTestsPassed: true,
+    })
+    expect(manual).toEqual({
+      buildDone: true, testsDone: true, awaitingActiveRunResult: false,
+    })
+    // First v3 export of the spec: no result imported yet. Expiry of
+    // null is false, but Build/Testing/readiness must HOLD.
+    const handoff = buildHandoff({ ...bareInput, repositoryId: 'repo-1' })
+    const record = exportedRunRecordOf(handoff)
+    expect(isResultExpired(null, handoff.ctxId, record)).toBe(false)
+    const held = buildTestsDone({
+      imported: null, currentCtxId: handoff.ctxId, activeRun: record,
+      tasksDone: true, simulatedTestsPassed: true,
+    })
+    expect(held).toEqual({
+      buildDone: false, testsDone: false, awaitingActiveRunResult: true,
+    })
+    expect(
+      deployReadiness({
+        designApproved: true, buildDone: held.buildDone,
+        testsDone: held.testsDone, checks: [true, true, true, true, true],
+      }).ready,
+    ).toBe(false)
+    // Matching result accepted: stages pass on the real evidence.
+    const applied = applyResultImport({
+      text: JSON.stringify(resultFor(handoff)),
+      expectedCtxId: handoff.ctxId,
+      expectedSpecDigest: handoff.run.specDigest,
+      expectedRunId: record.runId,
+      expectedHandoffDigest: record.handoffDigest,
+      expectedBaseCommit: record.baseCommit,
+      projectName: 'Klinik Gigi', boardTaskIds: ['task-1'],
+      implementation: [true, true],
+    })
+    expect(applied.ok).toBe(true)
+    if (!applied.ok) return
+    const restored = buildTestsDone({
+      imported: applied.value.result, currentCtxId: handoff.ctxId,
+      activeRun: record, tasksDone: true, simulatedTestsPassed: false,
+    })
+    expect(restored).toEqual({
+      buildDone: true, testsDone: true, awaitingActiveRunResult: false,
+    })
+    // A record for another spec is not an active run: manual rules.
+    expect(
+      buildTestsDone({
+        imported: null, currentCtxId: 'ctx-other', activeRun: record,
+        tasksDone: true, simulatedTestsPassed: true,
+      }).awaitingActiveRunResult,
+    ).toBe(false)
+  })
+
+  test('delayed copy finishing after a newer export does not overwrite its record', async () => {
+    const guard = new ExportOrderGuard()
+    const records: string[] = []
+    let releaseCopy!: () => void
+    const clipboardGate = new Promise<void>((resolve) => {
+      releaseCopy = resolve
+    })
+    // Copy A starts (generation 1) and hangs in the clipboard await.
+    const generationA = guard.begin('Project A')
+    let staleA = false
+    const copyA = copyAgentPrompt({
+      text: 'prompt A', ctxId: 'ctx-a', run: 'run-a',
+      onExportHandoff: (_ctx, run) => records.push(run as string),
+      clipboard: { writeText: () => clipboardGate },
+      isCurrent: () => guard.isCurrent(generationA, 'Project A'),
+      onStale: () => { staleA = true },
+    })
+    // A newer export (download) begins generation 2 and records run B.
+    guard.begin('Project A')
+    records.push('run-b')
+    releaseCopy()
+    expect(await copyA).toBe(true) // clipboard write itself succeeded
+    expect(staleA).toBe(true)
+    expect(records).toEqual(['run-b']) // A never overwrote B
+    // Owner mismatch / invalidation are stale too.
+    const generationC = guard.begin('Project A')
+    expect(guard.isCurrent(generationC, 'Project B')).toBe(false)
+    guard.invalidate()
+    expect(guard.isCurrent(generationC, 'Project A')).toBe(false)
+  })
+
+  test('companion exports reuse the outstanding run; changed binding or accepted result mints', () => {
+    const first = buildHandoffForExport(
+      { ...bareInput, repositoryId: 'repo-1' }, null,
+    )
+    const record = exportedRunRecordOf(first)
+    expect(record.createdAt).toBe(first.run.createdAt)
+    expect(isValidStoredEntry('handoff-run', record)).toBe(true)
+    expect(
+      isValidStoredEntry('handoff-run', { ...record, createdAt: 'soon' }),
+    ).toBe(false)
+    // Copy prompt / handoff.md / handoff.json minutes later, same
+    // spec + base + repository: identical run identity and digest.
+    const companion = buildHandoffForExport(
+      {
+        ...bareInput, repositoryId: 'repo-1',
+        exportedAt: new Date('2026-12-15T02:00:00.000Z'),
+      },
+      record,
+    )
+    expect(companion.run.runId).toBe(first.run.runId)
+    expect(companion.run.handoffDigest).toBe(first.run.handoffDigest)
+    expect(companion).toEqual(first)
+    // A result answering the FIRST file still imports against the
+    // companion export's record (the Gemini P3 conflict).
+    const companionRecord = exportedRunRecordOf(companion)
+    expect(
+      applyResultImport({
+        text: JSON.stringify(resultFor(first)),
+        expectedCtxId: first.ctxId,
+        expectedSpecDigest: first.run.specDigest,
+        expectedRunId: companionRecord.runId,
+        expectedHandoffDigest: companionRecord.handoffDigest,
+        expectedBaseCommit: companionRecord.baseCommit,
+        projectName: 'Klinik Gigi', boardTaskIds: ['task-1'],
+        implementation: [true, true],
+      }).ok,
+    ).toBe(true)
+    // Changed base / repository / spec: fresh run each time.
+    for (const changed of [
+      { ...bareInput, repositoryId: 'repo-1', baseCommit: 'c'.repeat(40) },
+      { ...bareInput, repositoryId: 'repo-2' },
+      { ...bareInput, repositoryId: null, baseCommit: null },
+      {
+        ...bareInput, repositoryId: 'repo-1',
+        plan: { overview: 'Other scope.', criteria: [] },
+      },
+      // Non-spec content drift (agent) changes the handoff digest:
+      // mint rather than rebind the same runId to different content.
+      { ...bareInput, repositoryId: 'repo-1', agent: 'Codex' },
+    ]) {
+      expect(buildHandoffForExport(changed, record).run.runId)
+        .not.toBe(first.run.runId)
+    }
+    // Re-export after the stored run's result was accepted is the
+    // new-run intent that supersedes it (Dot P1).
+    expect(
+      buildHandoffForExport(
+        { ...bareInput, repositoryId: 'repo-1' }, record, record.runId,
+      ).run.runId,
+    ).not.toBe(first.run.runId)
+    // Legacy record without createdAt cannot be reproduced: mint once,
+    // then the new record (with createdAt) reuses normally.
+    const { createdAt: _createdAt, ...legacyRecord } = record
+    const reminted = buildHandoffForExport(
+      { ...bareInput, repositoryId: 'repo-1' }, legacyRecord,
+    )
+    expect(reminted.run.runId).not.toBe(first.run.runId)
+    expect(
+      buildHandoffForExport(
+        { ...bareInput, repositoryId: 'repo-1' },
+        exportedRunRecordOf(reminted),
+      ).run.runId,
+    ).toBe(reminted.run.runId)
+  })
+
+  test('evidence-pin provenance cross-field: run-v3 needs all five, legacy/undefined none', () => {
+    const handoff = buildHandoff(input)
+    const pin = {
+      project: 'X', ctxId: handoff.ctxId, resultId: 'run-0123abcd',
+      repoId: 'repo-1', branch: 'main', head: HEAD,
+      changedPaths: [], observedAt: '2026-12-15T01:00:00.000Z',
+    }
+    const binding = {
+      runId: RUN_ID, specDigest: handoff.run.specDigest,
+      handoffDigest: handoff.run.handoffDigest,
+      baseCommit: BASE, headCommit: HEAD,
+    }
+    // Complete run-v3 (incl. explicit-null commits) and clean legacy.
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pin, provenance: 'run-v3', ...binding, binding: 'full',
+    })).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pin, provenance: 'run-v3', ...binding,
+      baseCommit: null, headCommit: null,
+    })).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pin, provenance: 'legacy-v1', binding: 'partial',
+    })).toBe(true)
+    expect(isValidStoredEntry('evidence-pin', pin)).toBe(true)
+    // Partial run-v3: provenance alone, and each field missing.
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pin, provenance: 'run-v3',
+    })).toBe(false)
+    for (const field of Object.keys(binding)) {
+      const partial: Record<string, unknown> = {
+        ...pin, provenance: 'run-v3', ...binding,
+      }
+      delete partial[field]
+      expect(isValidStoredEntry('evidence-pin', partial)).toBe(false)
+    }
+    // Legacy / undefined provenance with any stray v3 field.
+    for (const [field, value] of Object.entries(binding)) {
+      expect(isValidStoredEntry('evidence-pin', {
+        ...pin, provenance: 'legacy-v1', [field]: value,
+      })).toBe(false)
+      expect(isValidStoredEntry('evidence-pin', {
+        ...pin, [field]: value,
+      })).toBe(false)
+    }
+    // A legacy pin cannot claim a full binding.
+    expect(isValidStoredEntry('evidence-pin', {
+      ...pin, provenance: 'legacy-v1', binding: 'full',
+    })).toBe(false)
+  })
+
+  test('matchResultToRepo defensively rejects headCommit vs commit.sha contradictions', () => {
+    const handoff = buildHandoff(input)
+    const imported = (run: Record<string, unknown>): ImportedResult =>
+      ({
+        ...resultFor(handoff), run,
+        importedAt: '2026-12-15T01:00:00.000Z',
+      }) as ImportedResult
+    const nullHead = matchResultToRepo(
+      imported({ ...resultFor(handoff).run, headCommit: null }), repo,
+    )
+    expect(nullHead.matched).toBe(false)
+    expect(nullHead.reasons.join(' ')).toContain(
+      'headCommit is null but commit is present',
+    )
+    const mismatched = matchResultToRepo(
+      imported({ ...resultFor(handoff).run, headCommit: 'c'.repeat(40) }),
+      repo,
+    )
+    expect(mismatched.matched).toBe(false)
+    expect(mismatched.reasons.join(' ')).toContain('!= commit.sha')
+    // Consistent binding still matches.
+    expect(
+      matchResultToRepo(imported(resultFor(handoff).run), repo).matched,
+    ).toBe(true)
   })
 })

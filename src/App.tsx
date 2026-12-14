@@ -69,7 +69,7 @@ import {
 } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, currentResult, isResultExpired, realTestsPassed, resultExpiryMessage, type AppliedResult, type ImportedResult } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, isResultExpired, resultExpiryMessage, type AppliedResult, type ImportedResult } from './result-import'
 import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
 import {
   composeProjectSnapshot,
@@ -598,13 +598,23 @@ function Workspace({
   const resultExpired = isResultExpired(importedResult, currentCtxId, storedRun)
   const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun)
   const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun)
-  const buildDone =
-    !staleStages.includes(3) && !resultExpired && tasks.every(Boolean)
-  const testsDone =
-    !staleStages.includes(4) &&
-    (importedResult
-      ? realTestsPassed(importedResult, currentCtxId, storedRun)
-      : results.every((r) => r === true))
+  // Active v3 run with no matching result yet holds Build/Testing/
+  // readiness: manual checklist + simulation only count when no run
+  // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
+  // alone let the first export pass on simulation).
+  const stageEvidence = buildTestsDone({
+    imported: importedResult,
+    currentCtxId,
+    activeRun: storedRun,
+    tasksDone: tasks.every(Boolean),
+    simulatedTestsPassed: results.every((r) => r === true),
+  })
+  const awaitingRunResult = stageEvidence.awaitingActiveRunResult
+  const awaitingMessage = storedRun
+    ? `Run ${storedRun.runId.slice(0, 12)} is exported but no result answers it yet — import its result in Development. Manual checks and simulation cannot pass this run.`
+    : null
+  const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
+  const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
   const releaseCurrent = published && !staleStages.includes(5)
   const doneStages = completedStages({
     approved,
@@ -1042,14 +1052,20 @@ function Workspace({
     }
     if (!checkPriorApproval(activeStage)) return
     if (activeStage === 3 && !buildDone) {
-      if (resultExpired) {
-        notify(expiryMessage ?? 'Imported result is expired — export a fresh handoff and import its result.')
+      if (resultExpired || awaitingRunResult) {
+        notify(expiryMessage ?? awaitingMessage ?? 'Imported result is expired — export a fresh handoff and import its result.')
         return
       }
       runImplementation()
       return
     }
     if (activeStage === 4 && !testsDone) {
+      if (awaitingRunResult) {
+        // Active run, no result yet: simulated checks must not pass it.
+        notify(awaitingMessage ?? 'Import the result for the exported run in Development.')
+        setStage(3)
+        return
+      }
       if (importedResult) {
         // Real failure: a simulated repair must not clear it (Dot P2).
         notify('Fix it in your agent, then import the newest result in Development.')
@@ -1119,13 +1135,13 @@ function Workspace({
       : 'Add a screen to design your product, or continue without a preview.',
     buildDone
       ? 'All tasks are complete. Continue to the testing workspace.'
-      : resultExpired
-        ? (expiryMessage ?? 'Imported result is expired and held as history.')
+      : resultExpired || awaitingRunResult
+        ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
         : `${tasks.filter(Boolean).length} of ${tasks.length} tasks complete. Run the agent to finish the implementation.`,
     testsDone
       ? 'The application is ready for a release.'
-      : resultExpired
-        ? (expiryMessage ?? 'Imported result is expired and held as history.')
+      : resultExpired || awaitingRunResult
+        ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
         : 'Review the test results and resolve any outstanding issues.',
     releaseCurrent
       ? `Your ${environment.toLowerCase()} release record is available.`
@@ -1524,6 +1540,7 @@ function Workspace({
               onImportNewest={() => setStage(3)}
               resultExpired={resultExpired}
               expiryMessage={expiryMessage}
+              awaitingMessage={awaitingRunResult ? awaitingMessage : null}
               bridge={bridge}
               notify={notify}
             />

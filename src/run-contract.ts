@@ -60,6 +60,14 @@ export type ExportedRunRecord = {
   handoffDigest: string
   baseCommit: string | null
   repositoryId?: string | null
+  /** Export instant of the run (handoff run.createdAt). Persisted so a
+   * companion export (copy prompt / handoff.md / handoff.json) of the
+   * same unchanged binding reproduces the identical handoff — same
+   * runId AND handoffDigest — instead of minting a conflicting run
+   * (Gemini PR #16 P3). Optional only so records written before it was
+   * persisted stay readable; such a record cannot be reproduced
+   * byte-identically, so the next export mints a fresh run once. */
+  createdAt?: string
 }
 
 /** Persisted record for one exact export. The repository identity the
@@ -75,6 +83,7 @@ export const exportedRunRecordOf = (handoff: {
   handoffDigest: handoff.run.handoffDigest,
   baseCommit: handoff.run.baseCommit,
   repositoryId: handoff.run.repositoryId,
+  createdAt: handoff.run.createdAt,
 })
 
 /** The exported run that is still active for the current spec. A record
@@ -252,6 +261,15 @@ export function isExportedRunRecord(
     (record.repositoryId === undefined ||
       record.repositoryId === null ||
       (typeof record.repositoryId === 'string' &&
-        record.repositoryId.trim().length > 0))
+        record.repositoryId.trim().length > 0)) &&
+    // Optional for records written before createdAt was persisted;
+    // when present it must be a strict ISO date-time (same shape
+    // validateHandoff requires of run.createdAt).
+    (record.createdAt === undefined ||
+      (typeof record.createdAt === 'string' &&
+        /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(
+          record.createdAt,
+        ) &&
+        !Number.isNaN(Date.parse(record.createdAt))))
   )
 }

@@ -6,8 +6,8 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
-  createBridge, parseNumstat, RESULT_FILENAME, RESULT_FILENAME_V1,
-  RESULT_FILENAME_V3,
+  createBridge, parseNumstat, readResultFile, RESULT_FILENAME,
+  RESULT_FILENAME_V1, RESULT_FILENAME_V3,
 } from '../bridge/bridge'
 import {
   compareChangedFiles, resultFileKey, revalidatePending, sameResultContent,
@@ -276,5 +276,36 @@ describe('result-watch pure logic', () => {
     expect(resultFileKey(meta)).toBe('abc')
     expect(resultFileKey({ ...meta, sha256: null, tooLarge: true }))
       .toBe('too-large:3:9')
+  })
+})
+
+describe('readResultFile fail-closed (Gemini PR #16 P2)', () => {
+  test('symlinked v3 + valid v1 fails closed on v3, never falls back', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'bikinpakeai-result-v3-'))
+    try {
+      writeFileSync(join(repo, 'elsewhere.json'), '{"v3":true}')
+      symlinkSync(join(repo, 'elsewhere.json'), join(repo, RESULT_FILENAME_V3))
+      writeFileSync(join(repo, RESULT_FILENAME_V1), '{"legacy":true}')
+      const read = readResultFile(repo)
+      expect(read.meta.name).toBe(RESULT_FILENAME_V3)
+      expect(read.meta.refused).toContain('symlink')
+      expect(read.content).toBeNull()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
+  })
+
+  test('absent v3 + symlinked v1 surfaces the v1 refusal', () => {
+    const repo = mkdtempSync(join(tmpdir(), 'bikinpakeai-result-v1-'))
+    try {
+      writeFileSync(join(repo, 'elsewhere.json'), '{"legacy":true}')
+      symlinkSync(join(repo, 'elsewhere.json'), join(repo, RESULT_FILENAME_V1))
+      const read = readResultFile(repo)
+      expect(read.meta.name).toBe(RESULT_FILENAME_V1)
+      expect(read.meta.refused).toContain('symlink')
+      expect(read.content).toBeNull()
+    } finally {
+      rmSync(repo, { recursive: true, force: true })
+    }
   })
 })

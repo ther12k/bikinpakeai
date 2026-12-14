@@ -69,14 +69,30 @@ Rules:
   the same spec supersedes an accepted result A immediately. A stays
   as labeled history but cannot pass Development/Testing, readiness,
   or a Repo-matched pin until B's result is accepted. A legacy v1
-  result likewise cannot satisfy an active v3 run.
+  result likewise cannot satisfy an active v3 run. The same hold
+  applies when NO result was ever imported: after the first v3
+  export, a manual checklist + simulated tests cannot pass
+  Development/Testing/readiness until the active run's result is
+  accepted (manual/simulation evidence counts only with no active run).
+- Companion exports reuse the outstanding run: copy prompt,
+  `handoff.md`, and `bikinpakeai-handoff.v3.json` of an unchanged
+  spec + `baseCommit` + `repositoryId` carry the identical
+  `runId`/`handoffDigest` (the record persists `createdAt` so the
+  handoff reproduces exactly). A changed binding — or re-export after
+  the stored run's result was accepted — mints a fresh run. Export
+  completion is generation/owner-guarded: a delayed clipboard copy
+  finishing after a newer export cannot overwrite its record.
 - Manual import rechecks project/spec/run after the async file read,
   before mutating state; a change during a delayed read cancels the
   import with zero state change.
 - The bridge watches/reads both result filenames (v3 preferred, v1
-  only when no v3 file exists) and excludes both from dirty/diff.
+  only when no v3 file exists) and excludes both from dirty/diff. A
+  refused v3 file (symlink/non-regular) fails closed — never a
+  fallback to v1 — and a refused v1 surfaces instead of reading absent.
 - Evidence pins bind `runId`/`baseCommit`/`headCommit`/digests for v3
-  results (see EVIDENCE-MODEL.md).
+  results (see EVIDENCE-MODEL.md). On snapshot import, pin provenance
+  is cross-checked: `run-v3` requires all five binding fields valid,
+  `legacy-v1`/absent provenance requires all five absent.
 
 ### Compatibility
 

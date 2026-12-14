@@ -79,15 +79,18 @@ new-run/old-HEAD pairings) → dirty the matched file set (downgrade).
 `ctxId` identifies the approved specification. It does not identify an
 execution: the same spec can be run twice, fail then pass, and a late
 result from run A must not supersede run B. **Run contract v3
-(PR #16, HANDOFF-CONTRACT.md) implements this binding**: each export
+(PR #16, HANDOFF-CONTRACT.md) implements this binding**: each new run
 mints a unique `runId` with `specDigest`/`handoffDigest` (SHA-256 over
 canonical JSON) and an explicit `baseCommit` (bridge-observed HEAD or
-null); the result echoes them plus `headCommit`. Import checks the
+null); companion exports of an unchanged outstanding run reuse its
+identity, and the result echoes them plus `headCommit`. Import checks the
 spec digest always and the exact exported run when known, so a stale
 or replayed result cannot satisfy the current run. Currency is also
 checked at use time: exporting a newer run of the same spec
 supersedes the accepted result and its pin immediately (history, not
-evidence), and a legacy v1 result cannot satisfy an active v3 run.
+evidence), a legacy v1 result cannot satisfy an active v3 run, and
+with an active run but no result yet, manual checks + simulation
+cannot pass Development/Testing/readiness.
 Repo matching for v3 requires `headCommit` to match observed HEAD,
 explicit present-or-null base/head, and rejects
 `baseCommit == headCommit` with claimed changes on a clean tree as

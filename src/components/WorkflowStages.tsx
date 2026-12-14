@@ -47,7 +47,7 @@ import {
 import { BrowserChrome, IconButton, Modal, SelectField } from './UI'
 import {
   activeExportedRun,
-  buildHandoff,
+  buildHandoffForExport,
   exportedRunRecordOf,
   renderHandoffMarkdown,
   specIdentityOf,
@@ -60,11 +60,12 @@ import {
 } from '../handoff-contract'
 import { shortRunId } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
-import { copyAgentPrompt } from '../clipboard'
+import { copyAgentPrompt, ExportOrderGuard } from '../clipboard'
 import { projectKey } from '../storage-keys'
 import {
   applyResultImport,
   applyResultImportAfterRead,
+  currentResult,
   implTaskId,
   isResultExpired,
   resultExpiryMessage,
@@ -215,26 +216,55 @@ export function DevelopmentWorkspace({
     'README.md': `# ${project}\n\nAn interactive local prototype. Open Design to preview the project screens.`,
     'api-spec.yaml': 'No external API is configured for this prototype.',
   }
+  // Latest import-relevant state, refreshed every render, so async
+  // completions (result file read, clipboard copy) can recheck
+  // project/spec/run AFTER the await against current values instead
+  // of the closure snapshot (Dot PR #16 P2). Unmount (project/stage
+  // switch) invalidates pending completions entirely.
+  const latestImport = useRef({ project, specInput, handoffRun, boardTasks, tasks })
+  latestImport.current = { project, specInput, handoffRun, boardTasks, tasks }
+  const mounted = useRef(true)
+  // Export ordering: each export action begins a new generation for
+  // this workspace owner; a delayed copy finishing after a newer
+  // export must not overwrite that export's run record (Dot P2).
+  const exportGuard = useRef(new ExportOrderGuard())
+  useEffect(() => {
+    mounted.current = true
+    const guard = exportGuard.current
+    return () => {
+      mounted.current = false
+      guard.invalidate()
+    }
+  }, [project])
   const validatedHandoff = () => {
-    const handoff = buildHandoff({
-      project,
-      template,
-      agent,
-      branch,
-      stack,
-      plan,
-      boardTasks,
-      implementationTasks: implementationTasks.map((name, i) => ({
-        name,
-        done: Boolean(tasks[i]),
-      })),
-      screens,
-      settings,
-      // Bridge-observed identity when connected; explicit nulls in the
-      // handoff when not (unknown/new repo is stated, not omitted).
-      repositoryId: bridge.repo?.repoId ?? null,
-      baseCommit: bridge.repo?.head ?? null,
-    })
+    // Companion exports (copy / .md / .json) of an unchanged binding
+    // reuse the outstanding stored run — same runId + handoffDigest —
+    // instead of minting conflicting runs (Gemini P3). Re-export after
+    // a result for the stored run was accepted mints a fresh run.
+    const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun)
+    const handoff = buildHandoffForExport(
+      {
+        project,
+        template,
+        agent,
+        branch,
+        stack,
+        plan,
+        boardTasks,
+        implementationTasks: implementationTasks.map((name, i) => ({
+          name,
+          done: Boolean(tasks[i]),
+        })),
+        screens,
+        settings,
+        // Bridge-observed identity when connected; explicit nulls in
+        // the handoff when not (unknown/new repo is stated, not omitted).
+        repositoryId: bridge.repo?.repoId ?? null,
+        baseCommit: bridge.repo?.head ?? null,
+      },
+      activeRun,
+      accepted?.schemaVersion === 3 ? accepted.run.runId : null,
+    )
     // Gate both downloads on the contract: e.g. a board task id colliding
     // with a generated impl-* id would make the result file ambiguous.
     const validation = validateHandoff(handoff)
@@ -249,7 +279,12 @@ export function DevelopmentWorkspace({
   const copyPrompt = async () => {
     const handoff = validatedHandoff()
     if (!handoff) return
-    // onExportHandoff fires only on a successful copy (see clipboard.ts).
+    const owner = project
+    const generation = exportGuard.current.begin(owner)
+    let stale = false
+    // onExportHandoff fires only on a successful, still-current copy:
+    // generation + workspace owner + spec ctx are rechecked after the
+    // clipboard await (see clipboard.ts).
     const copied = await copyAgentPrompt({
       text: renderHandoffMarkdown(handoff),
       ctxId: handoff.ctxId,
@@ -257,8 +292,22 @@ export function DevelopmentWorkspace({
       onExportHandoff: (ctxId, run) => {
         if (run) onExportHandoff(ctxId, run)
       },
+      isCurrent: () =>
+        mounted.current &&
+        exportGuard.current.isCurrent(generation, owner) &&
+        latestImport.current.project === owner &&
+        specIdentityOf(latestImport.current.specInput).ctxId ===
+          handoff.ctxId,
+      onStale: () => {
+        stale = true
+      },
     })
-    if (copied) {
+    if (!mounted.current) return
+    if (stale) {
+      notify(
+        'Copy finished after a newer export — the newer run stays active; copy the prompt again to refresh the clipboard',
+      )
+    } else if (copied) {
       notify(
         `Copied agent prompt (${handoff.ctxId}, ${shortRunId(handoff.run.runId)}) — paste it into ${agent}`,
       )
@@ -269,6 +318,8 @@ export function DevelopmentWorkspace({
   const exportHandoff = (format: 'markdown' | 'json') => {
     const handoff = validatedHandoff()
     if (!handoff) return
+    // A download supersedes any copy still awaiting the clipboard.
+    exportGuard.current.begin(project)
     const isJson = format === 'json'
     const blob = new Blob(
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
@@ -285,19 +336,6 @@ export function DevelopmentWorkspace({
       `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
     )
   }
-  // Latest import-relevant state, refreshed every render, so an async
-  // file read can recheck project/spec/run AFTER the await against
-  // current values instead of the closure snapshot (Dot PR #16 P2).
-  // Unmount (project/stage switch) invalidates the import entirely.
-  const latestImport = useRef({ project, specInput, handoffRun, boardTasks, tasks })
-  latestImport.current = { project, specInput, handoffRun, boardTasks, tasks }
-  const mounted = useRef(true)
-  useEffect(() => {
-    mounted.current = true
-    return () => {
-      mounted.current = false
-    }
-  }, [])
   const importContextOf = (
     state: typeof latestImport.current,
   ): ResultImportContext => {
@@ -466,6 +504,16 @@ export function DevelopmentWorkspace({
               {expiryMessage}
             </p>
           )}
+          {activeRun &&
+            !currentResult(importedResult, currentSpec.ctxId, activeRun) &&
+            !expiryMessage && (
+              <p className="handoff-note import-error" role="alert">
+                Run {shortRunId(activeRun.runId)} is exported but no
+                result answers it yet — Development, Testing, and
+                readiness wait for its result; manual checks and
+                simulation cannot pass this run.
+              </p>
+            )}
           {handoffCtx && handoffCtx !== currentSpec.ctxId && (
             <p className="handoff-note import-error" role="status">
               Spec changed since the last handoff export ({handoffCtx}) —
@@ -862,12 +910,16 @@ export function TestingWorkspace({
   onImportNewest,
   resultExpired = false,
   expiryMessage = null,
+  awaitingMessage = null,
   bridge,
 }: Common & {
   bridge?: BridgeConnection
   resultExpired?: boolean
   /** Why the accepted result is expired/superseded history, if it is. */
   expiryMessage?: string | null
+  /** Active v3 run exported, no result answers it yet: simulation
+   * rows below are not evidence for that run (Dot PR #16 P2). */
+  awaitingMessage?: string | null
   screens?: Screen[]
   settings: DesignSettings
   results: (boolean | null)[]
@@ -1252,6 +1304,11 @@ export function TestingWorkspace({
               <Sparkles size={13} />
               {running ? 'Working...' : 'Apply suggested fix'}
             </button>
+          )}
+          {awaitingMessage && !resultExpired && (
+            <p className="handoff-note import-error" role="alert">
+              {awaitingMessage}
+            </p>
           )}
           {importedResult && resultExpired && (
             <p className="handoff-note import-error" role="alert">
