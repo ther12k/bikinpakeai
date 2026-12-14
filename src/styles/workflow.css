@@ -1094,6 +1094,29 @@
 .handoff-note.import-error {
   color: #b3261e;
 }
+.bridge-field {
+  display: block;
+  font-size: 11.5px;
+  color: var(--muted, #6f6a7d);
+  margin: 0 0 8px;
+}
+.bridge-field input {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
+  padding: 7px 9px;
+  font-size: 12px;
+  border: 1px solid var(--line, #ddd6e8);
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  box-sizing: border-box;
+}
+.bridge-file {
+  font-family: monospace;
+  margin-bottom: 2px;
+  overflow-wrap: anywhere;
+}
 .artifact-static-row {
   display: flex;
   align-items: center;

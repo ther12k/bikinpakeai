@@ -1,0 +1,227 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { FolderGit2, Link2, Unlink } from 'lucide-react'
+import {
+  evidenceLabel,
+  matchResultToRepo,
+  createPin,
+  type EvidencePin,
+  type RepoState,
+} from '../bridge-evidence'
+import type { ImportedResult } from '../result-import'
+
+export type BridgeConnection = {
+  repo: RepoState | null
+  pin: EvidencePin | null
+  label: ReturnType<typeof evidenceLabel>
+  connect: (baseUrl: string, code: string) => Promise<void>
+  disconnect: () => Promise<void>
+  refresh: () => Promise<void>
+  error: string
+  busy: boolean
+}
+
+const POLL_MS = 5000
+
+/** Bridge session lives at App level so evidence survives stage switches.
+ * Token is memory-only: never stored, never in snapshots/exports. */
+export function useBridgeConnection(
+  project: string,
+  importedResult: ImportedResult | null,
+): BridgeConnection {
+  const [repo, setRepo] = useState<RepoState | null>(null)
+  const [pin, setPin] = useState<EvidencePin | null>(null)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const session = useRef<{ baseUrl: string; token: string } | null>(null)
+
+  const observe = useCallback(
+    (state: RepoState) => {
+      setRepo(state)
+      // A fresh observation that matches earns (or restores) the pin;
+      // a non-matching observation leaves the old pin stale, which
+      // evidenceLabel reports as a downgrade.
+      if (importedResult && matchResultToRepo(importedResult, state).matched)
+        setPin(createPin(project, importedResult, state))
+    },
+    [importedResult, project],
+  )
+
+  const refresh = useCallback(async () => {
+    if (!session.current) return
+    try {
+      const res = await fetch(`${session.current.baseUrl}/api/repo/state`, {
+        headers: { authorization: `Bearer ${session.current.token}` },
+      })
+      if (!res.ok) throw new Error(`bridge state ${res.status}`)
+      observe((await res.json()).repo as RepoState)
+    } catch {
+      // Bridge went away: visible disconnected state, pin goes stale.
+      session.current = null
+      setRepo(null)
+      setError('Bridge disconnected — back to manual mode.')
+    }
+  }, [observe])
+
+  useEffect(() => {
+    if (!repo) return
+    const timer = setInterval(() => void refresh(), POLL_MS)
+    return () => clearInterval(timer)
+  }, [repo, refresh])
+
+  const connect = useCallback(
+    async (baseUrl: string, code: string) => {
+      setBusy(true)
+      setError('')
+      try {
+        if (window.location.protocol === 'file:')
+          throw new Error(
+            'Pairing from a file:// artifact is refused (opaque origin). Serve the workspace on loopback first — see docs/LOCAL-BRIDGE.md.',
+          )
+        const base = baseUrl.replace(/\/$/, '')
+        const res = await fetch(`${base}/api/pair`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ code: code.trim() }),
+        })
+        const body = await res.json().catch(() => ({}))
+        if (!res.ok) throw new Error(body.error ?? `pairing failed (${res.status})`)
+        session.current = { baseUrl: base, token: body.token }
+        observe(body.repo as RepoState)
+      } catch (e) {
+        setError(e instanceof Error ? e.message : 'Could not reach the bridge.')
+      } finally {
+        setBusy(false)
+      }
+    },
+    [observe],
+  )
+
+  const disconnect = useCallback(async () => {
+    if (session.current)
+      await fetch(`${session.current.baseUrl}/api/disconnect`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${session.current.token}` },
+      }).catch(() => {})
+    session.current = null
+    setRepo(null)
+    setError('')
+  }, [])
+
+  return {
+    repo,
+    pin,
+    label: evidenceLabel({ result: importedResult, repo, pin }),
+    connect,
+    disconnect,
+    refresh,
+    error,
+    busy,
+  }
+}
+
+export function BridgePanel({
+  bridge,
+  importedResult,
+  notify,
+}: {
+  bridge: BridgeConnection
+  importedResult: ImportedResult | null
+  notify: (text: string) => void
+}) {
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:4317')
+  const [code, setCode] = useState('')
+  const { repo, label } = bridge
+  const mismatch =
+    repo && importedResult
+      ? matchResultToRepo(importedResult, repo)
+      : null
+  return (
+    <div className="bridge-panel">
+      <div className="section-eyebrow section-gap">LOCAL BRIDGE (READ-ONLY)</div>
+      {!repo ? (
+        <>
+          <p className="handoff-note">
+            Run <code>bun bridge/bridge.ts --repo &lt;path&gt;</code> in your
+            repository, then pair with the code it prints. Manual
+            export/import keeps working without it.
+          </p>
+          <label className="bridge-field">
+            Bridge URL
+            <input
+              value={baseUrl}
+              onChange={(e) => setBaseUrl(e.target.value)}
+              aria-label="Bridge URL"
+            />
+          </label>
+          <label className="bridge-field">
+            Pairing code
+            <input
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              inputMode="numeric"
+              aria-label="Pairing code"
+              placeholder="6-digit code from bridge terminal"
+            />
+          </label>
+          <button
+            type="button"
+            className="secondary-btn full-width"
+            disabled={bridge.busy || !code.trim()}
+            onClick={() =>
+              void bridge.connect(baseUrl, code).then(() => setCode(''))
+            }
+          >
+            <Link2 size={13} />
+            Connect bridge
+          </button>
+        </>
+      ) : (
+        <>
+          <p className="handoff-note" role="status">
+            <FolderGit2 size={13} /> {repo.repoName} · {repo.branch} · HEAD{' '}
+            {repo.head.slice(0, 7)} ·{' '}
+            {repo.dirty
+              ? `${repo.changedFiles.length} changed file(s)`
+              : 'clean tree'}
+          </p>
+          {repo.changedFiles.slice(0, 8).map((f) => (
+            <p className="handoff-note bridge-file" key={f.path}>
+              {f.status} {f.path}
+            </p>
+          ))}
+          {importedResult && (
+            <p className="handoff-note" role="status">
+              Evidence: <strong>{label.label}</strong>
+              {label.stale &&
+                ' — repo match stale, reconnect/re-check to restore'}
+              {mismatch && !mismatch.matched && !label.stale &&
+                ` — ${mismatch.reasons.join('; ')}`}
+            </p>
+          )}
+          <button
+            type="button"
+            className="secondary-btn full-width"
+            onClick={() => void bridge.refresh()}
+          >
+            Refresh repo state
+          </button>
+          <button
+            type="button"
+            className="secondary-btn full-width"
+            onClick={() =>
+              void bridge.disconnect().then(() => notify('Bridge disconnected'))
+            }
+          >
+            <Unlink size={13} />
+            Disconnect bridge
+          </button>
+        </>
+      )}
+      {bridge.error && (
+        <p className="handoff-note import-error" role="alert">
+          {bridge.error}
+        </p>
+      )}
+    </div>
+  )
+}

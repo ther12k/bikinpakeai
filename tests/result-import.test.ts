@@ -80,7 +80,7 @@ describe('result import (M1 Task 4)', () => {
     const applied = applyResultImport(base)
     if (!applied.ok) throw new Error('fixture must apply')
     expect(runBadge(applied.value.result)).toEqual({
-      label: 'Real run · Pi',
+      label: 'Agent reported · Pi',
       simulated: false,
     })
   })

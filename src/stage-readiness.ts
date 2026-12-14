@@ -26,6 +26,10 @@ export function deployReadiness(input: {
   testsDone: boolean
   /** Stored preflight checkboxes; index 0/1 are derived, not trusted. */
   checks: boolean[]
+  /** Evidence gate (M2): with a bridge connected, release-ready
+   * requires a current "Repo matched" label; manual mode may accept
+   * "Agent reported" (the preflight UI must say so). Omit = manual. */
+  evidence?: { bridgeConnected: boolean; label: string }
 }): {
   upstreamDone: boolean
   ready: boolean
@@ -43,9 +47,11 @@ export function deployReadiness(input: {
     (_, i) => input.checks[2 + i] === true,
   )
   const effectiveChecks = [input.buildDone, input.testsDone, ...manual]
+  const evidenceOk =
+    !input.evidence?.bridgeConnected || input.evidence.label === 'Repo matched'
   return {
     upstreamDone,
-    ready: upstreamDone && effectiveChecks.every(Boolean),
+    ready: upstreamDone && evidenceOk && effectiveChecks.every(Boolean),
     firstIncompleteStage: !input.designApproved
       ? 2
       : !input.buildDone

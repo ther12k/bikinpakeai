@@ -1,0 +1,150 @@
+import { describe, expect, test } from 'bun:test'
+import {
+  createPin,
+  evidenceLabel,
+  matchResultToRepo,
+  type RepoState,
+} from '../src/bridge-evidence'
+import { deployReadiness } from '../src/stage-readiness'
+import type { ImportedResult } from '../src/result-import'
+
+const HEAD = 'a'.repeat(40)
+const result = (over: Partial<ImportedResult> = {}): ImportedResult =>
+  ({
+    kind: 'bikinpakeai-result',
+    schemaVersion: 1,
+    ctxId: 'ctx-12345678',
+    project: { name: 'Demo' },
+    agent: { name: 'Pi' },
+    status: 'completed',
+    summary: 'done',
+    tasks: [],
+    changedFiles: [{ path: 'src/a.ts', change: 'modified' }],
+    commit: { sha: HEAD, branch: 'main' },
+    verification: [{ command: 'bun test', status: 'passed' }],
+    artifacts: [],
+    notes: [],
+    importedAt: '2026-12-14T00:00:00.000Z',
+    ...over,
+  }) as ImportedResult
+
+const repo = (over: Partial<RepoState> = {}): RepoState => ({
+  repoName: 'demo',
+  repoId: 'repo-1',
+  branch: 'main',
+  head: HEAD,
+  dirty: false,
+  changedFiles: [],
+  observedAt: '2026-12-14T00:00:00.000Z',
+  ...over,
+})
+
+describe('bridge evidence matching', () => {
+  test('clean tree at reported commit matches', () => {
+    expect(matchResultToRepo(result(), repo()).matched).toBe(true)
+  })
+  test('short sha prefix matches, wrong/short sha does not', () => {
+    expect(
+      matchResultToRepo(result({ commit: { sha: HEAD.slice(0, 7) } }), repo())
+        .matched,
+    ).toBe(true)
+    expect(
+      matchResultToRepo(result({ commit: { sha: 'b'.repeat(40) } }), repo())
+        .matched,
+    ).toBe(false)
+    expect(
+      matchResultToRepo(result({ commit: { sha: 'abc' } }), repo()).matched,
+    ).toBe(false)
+  })
+  test('no commit, wrong branch, dirty differing set do not match', () => {
+    expect(matchResultToRepo(result({ commit: null }), repo()).matched).toBe(false)
+    expect(matchResultToRepo(result(), repo({ branch: 'feat' })).matched).toBe(false)
+    expect(
+      matchResultToRepo(
+        result(),
+        repo({ dirty: true, changedFiles: [{ path: 'src/b.ts', status: 'M' }] }),
+      ).matched,
+    ).toBe(false)
+    expect(
+      matchResultToRepo(
+        result(),
+        repo({ dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }] }),
+      ).matched,
+    ).toBe(true)
+  })
+})
+
+describe('label pinning and downgrade (G4)', () => {
+  const pin = createPin('Demo', result(), repo())
+  test('manual ceiling is Agent reported', () => {
+    expect(evidenceLabel({ result: result(), repo: null, pin: null })).toEqual({
+      label: 'Agent reported',
+      stale: false,
+    })
+    expect(evidenceLabel({ result: null, repo: repo(), pin: null }).label).toBe(
+      'Simulated',
+    )
+  })
+  test('match -> disconnect downgrades stale -> reconnect same HEAD restores', () => {
+    expect(evidenceLabel({ result: result(), repo: repo(), pin }).label).toBe(
+      'Repo matched',
+    )
+    expect(evidenceLabel({ result: result(), repo: null, pin })).toEqual({
+      label: 'Agent reported',
+      stale: true,
+    })
+    expect(evidenceLabel({ result: result(), repo: repo(), pin }).label).toBe(
+      'Repo matched',
+    )
+  })
+  test('HEAD move, branch switch, dirty set change all downgrade', () => {
+    for (const moved of [
+      repo({ head: 'b'.repeat(40) }),
+      repo({ branch: 'feat' }),
+      repo({ dirty: true, changedFiles: [{ path: 'src/a.ts', status: 'M' }] }),
+      repo({ repoId: 'repo-2' }),
+    ])
+      expect(evidenceLabel({ result: result(), repo: moved, pin })).toEqual({
+        label: 'Agent reported',
+        stale: true,
+      })
+  })
+  test('pin for another run never labels this run', () => {
+    const other = result({ ctxId: 'ctx-87654321' })
+    expect(evidenceLabel({ result: other, repo: repo(), pin }).label).toBe(
+      'Agent reported',
+    )
+  })
+})
+
+describe('release evidence gate', () => {
+  const base = {
+    designApproved: true,
+    buildDone: true,
+    testsDone: true,
+    checks: [true, true, true, true, true],
+  }
+  test('manual mode accepts Agent reported', () => {
+    expect(deployReadiness(base).ready).toBe(true)
+    expect(
+      deployReadiness({
+        ...base,
+        evidence: { bridgeConnected: false, label: 'Agent reported' },
+      }).ready,
+    ).toBe(true)
+  })
+  test('bridge connected requires current Repo matched', () => {
+    expect(
+      deployReadiness({
+        ...base,
+        evidence: { bridgeConnected: true, label: 'Agent reported' },
+      }).ready,
+    ).toBe(false)
+    expect(
+      deployReadiness({
+        ...base,
+        evidence: { bridgeConnected: true, label: 'Repo matched' },
+      }).ready,
+    ).toBe(true)
+  })
+})

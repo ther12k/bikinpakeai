@@ -52,6 +52,7 @@ import {
   Tooth,
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
+import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
 import { buildHandoff } from './handoff-contract'
@@ -434,11 +435,16 @@ function Workspace({
     releaseCurrent,
     staleStages,
   })
+  const bridge = useBridgeConnection(project, importedResult)
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
     buildDone,
     testsDone,
     checks,
+    evidence: {
+      bridgeConnected: Boolean(bridge.repo),
+      label: bridge.label.label,
+    },
   })
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
@@ -1189,6 +1195,7 @@ function Workspace({
               screens={screens}
               settings={settings}
               importedResult={importedResult}
+              bridge={bridge}
               handoffCtx={handoffCtx}
               agent={agent}
               setAgent={setAgent}
