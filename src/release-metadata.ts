@@ -94,22 +94,32 @@ export function createReleaseRecord(input: {
   now?: Date
 }): Release {
   const now = input.now ?? new Date()
+  // Label derives from the eligible captured result: no result (e.g.
+  // expired run dropped at click) can only claim Simulated, whatever
+  // the bridge label said — own records must pass own validation.
+  const evidenceLabel: EvidenceLabel = !input.result
+    ? 'Simulated'
+    : input.evidenceLabel === 'Repo matched'
+      ? 'Repo matched'
+      : 'Agent reported'
   const probe = input.previewProbe
+  const previewLabel = previewEvidence({
+    probe,
+    repoHead: input.repoHead,
+    evidenceLabel,
+  }).label
   const preview: ReleasePreview = {
-    label: previewEvidence({
-      probe,
-      repoHead: input.repoHead,
-      evidenceLabel: input.evidenceLabel,
-    }).label,
-    status: probe?.status ?? null,
-    checkedAt: probe?.checkedAt ?? null,
-    repoHead: probe?.repoHead ?? null,
+    label: previewLabel,
+    // A downgraded/stale probe must not keep showing its old HTTP status.
+    status: previewLabel === 'Not probed' ? null : probe?.status ?? null,
+    checkedAt: previewLabel === 'Not probed' ? null : probe?.checkedAt ?? null,
+    repoHead: previewLabel === 'Not probed' ? null : probe?.repoHead ?? null,
   }
   const recordedAt = now.toISOString()
   return {
     version: input.version,
     env: input.env,
-    date: 'Just now',
+    date: recordedAt.slice(0, 10),
     metadata: {
       source: 'evidence',
       id: recordId(
@@ -123,8 +133,8 @@ export function createReleaseRecord(input: {
         : null,
       agent: input.result?.agent.name ?? null,
       resultStatus: input.result?.status ?? null,
-      evidenceLabel: input.evidenceLabel,
-      repoMatchRequired: input.repoMatchRequired,
+      evidenceLabel,
+      repoMatchRequired: input.result ? input.repoMatchRequired : false,
       preview,
       recordedAt,
     },
@@ -159,6 +169,12 @@ export const capturePublishRequest = (input: {
   deployReady: boolean
 }): PublishRequest => ({
   ...input,
+  evidenceLabel: !input.result
+    ? 'Simulated'
+    : input.evidenceLabel === 'Repo matched'
+      ? 'Repo matched'
+      : 'Agent reported',
+  repoMatchRequired: input.result ? input.repoMatchRequired : false,
   resultId: input.result ? resultId(input.result) : null,
 })
 
@@ -169,12 +185,18 @@ export const capturePublishRequest = (input: {
  *   captured run — a cached label is never enough. */
 export function decideRecordRelease(input: {
   request: PublishRequest
-  current: { project: string; env: string; branch: string; ctxId: string; resultId: string | null }
+  current: { project: string; env: string; branch: string; ctxId: string; resultId: string | null; deployReady: boolean; repoMatchRequired: boolean }
   freshRepo: RepoState | null
 }): { ok: true; evidenceLabel: EvidenceLabel } | { ok: false; reason: string } {
   const { request, current } = input
   if (!request.deployReady)
     return { ok: false, reason: 'release gate was not ready at publish click' }
+  // Re-read after any await: current full gate + strict mode must still
+  // hold immediately before persisting (manual->strict drift aborts).
+  if (!current.deployReady)
+    return { ok: false, reason: 'release gate is no longer ready' }
+  if (current.repoMatchRequired !== request.repoMatchRequired)
+    return { ok: false, reason: 'evidence mode changed since publish click' }
   if (
     current.project !== request.project ||
     current.env !== request.env ||

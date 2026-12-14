@@ -1470,7 +1470,7 @@ export function DeployWorkspace({
                   {r.env}
                 </span>
                 <span
-                  className={`small-tag ${isRecordedRelease(r) ? 'green' : 'amber'}`}
+                  className={`small-tag ${releaseLabel(r) === 'Repo matched' ? 'green' : releaseLabel(r) === 'Agent reported' ? 'purple' : 'amber'}`}
                   title={
                     isRecordedRelease(r)
                       ? 'Historical evidence claim from record time — not re-observed'

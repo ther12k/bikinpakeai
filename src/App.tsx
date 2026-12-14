@@ -527,7 +527,7 @@ function Workspace({
   // Identity captured at the Publish click; completion records exactly
   // this or aborts on drift (Dot PR14 P2).
   const publishRequest = useRef<PublishRequest | null>(null)
-  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -608,7 +608,7 @@ function Workspace({
       label: bridge.label.label,
     },
   })
-  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, bridge }
+  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -804,13 +804,16 @@ function Workspace({
     const request = publishRequest.current
     const t = setTimeout(() => {
       void (async () => {
-        const live = liveRef.current
         // Strict records need a fresh bridge observation, not a cached
         // label; manual records need no bridge.
         const freshRepo = request?.repoMatchRequired
-          ? await live.bridge?.refresh() ?? null
-          : live.bridge?.repo ?? null
-        const decision = request
+          ? await liveRef.current.bridge?.refresh() ?? null
+          : liveRef.current.bridge?.repo ?? null
+        // Re-read identity + full gate AFTER the await, immediately
+        // before persisting; edits during refresh must abort.
+        const live = liveRef.current
+        const tokenCurrent = publishRequest.current === request
+        const decision = request && tokenCurrent
           ? decideRecordRelease({
               request,
               current: {
@@ -822,10 +825,12 @@ function Workspace({
                   live.importedResult && !live.resultExpired
                     ? resultId(live.importedResult)
                     : null,
+                deployReady: live.deployReady,
+                repoMatchRequired: live.repoMatchRequired,
               },
               freshRepo,
             })
-          : { ok: false as const, reason: 'no publish request was captured' }
+          : { ok: false as const, reason: 'publish request was superseded' }
         publishRequest.current = null
         setPublishing(false)
         if (!decision.ok || !request) {

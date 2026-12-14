@@ -133,6 +133,7 @@ describe('release record flow decision', () => {
   const current = {
     project: 'Demo', env: 'Production', branch: 'main',
     ctxId: 'ctx-12345678', resultId: resultId(result),
+    deployReady: true, repoMatchRequired: true,
   }
   test('strict records only on fresh matching observation', () => {
     expect(decideRecordRelease({ request: request(), current, freshRepo: repo() }))
@@ -158,9 +159,36 @@ describe('release record flow decision', () => {
     })
     expect(decideRecordRelease({
       request: manual,
-      current: { ...current, env: 'Staging', resultId: null },
+      current: { ...current, env: 'Staging', resultId: null, repoMatchRequired: false },
       freshRepo: null,
     })).toEqual({ ok: true, evidenceLabel: 'Simulated' })
+  })
+  test('post-await gate drift aborts: preflight lost, manual-to-strict', () => {
+    expect(decideRecordRelease({ request: request(), current: { ...current, deployReady: false }, freshRepo: repo() }).ok).toBe(false)
+    const manual = capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Agent reported', repoMatchRequired: false,
+      previewProbe: null, deployReady: true,
+    })
+    // Bridge connected during refresh: strict now required, abort.
+    expect(decideRecordRelease({ request: manual, current, freshRepo: repo() }).ok).toBe(false)
+  })
+  test('expired run dropped at click records Simulated and round-trips', () => {
+    const req = capturePublishRequest({
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-87654321',
+      result: null, evidenceLabel: 'Agent reported', repoMatchRequired: false,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(req.evidenceLabel).toBe('Simulated')
+    const r = createReleaseRecord({
+      version: 'v0.4.1', env: req.env, project: req.project, branch: req.branch,
+      result: req.result, evidenceLabel: req.evidenceLabel,
+      repoMatchRequired: req.repoMatchRequired, previewProbe: req.previewProbe,
+      repoHead: HEAD,
+    })
+    expect(r.metadata?.evidenceLabel).toBe('Simulated')
+    expect(validateReleaseMetadata(r.metadata)).toBe(true)
+    expect(isValidStoredEntry('releases', [r])).toBe(true)
   })
   test('version allocation never collides with imported history', () => {
     expect(nextReleaseVersion([])).toBe('v0.4.1')
