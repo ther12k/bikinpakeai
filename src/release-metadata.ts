@@ -156,6 +156,19 @@ export const createPublishOwner = (project: string): PublishOwner => ({
 export const invalidatePublishOwner = (owner: PublishOwner) => {
   owner.cancelled = true
 }
+/** Effect lifecycle for the owner token. StrictMode dev runs
+ * setup/cleanup/setup on the same mount: each setup installs a FRESH
+ * owner (never resurrects the cancelled one), cleanup invalidates
+ * only its own setup's owner — a request captured under a previous
+ * setup stays cancelled, Publish after replay uses the fresh owner. */
+export function setupPublishOwner(
+  holder: { current: PublishOwner },
+  project: string,
+): () => void {
+  const owner = createPublishOwner(project)
+  holder.current = owner
+  return () => invalidatePublishOwner(owner)
+}
 
 export type PublishRequest = {
   owner?: PublishOwner

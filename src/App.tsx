@@ -57,7 +57,7 @@ import {
   capturePublishRequest,
   createPublishOwner,
   createReleaseRecord,
-  invalidatePublishOwner,
+  setupPublishOwner,
   decideRecordRelease,
   nextReleaseVersion,
   type PublishRequest,
@@ -533,13 +533,16 @@ function Workspace({
   // Project switch remounts Workspace (key=project): invalidate the
   // owner + request on unmount so an in-flight publish continuation
   // (timer fired, refresh awaited) cannot persist for the old project.
+  // StrictMode-safe: setup installs a fresh owner each time, cleanup
+  // invalidates only that setup's owner.
   useEffect(() => {
-    const owner = publishOwner.current
+    const cleanup = setupPublishOwner(publishOwner, project)
     return () => {
-      invalidatePublishOwner(owner)
-      publishRequest.current = null
+      cleanup()
+      if (publishRequest.current?.owner?.cancelled)
+        publishRequest.current = null
     }
-  }, [])
+  }, [project])
   const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')

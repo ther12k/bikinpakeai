@@ -3,6 +3,7 @@ import {
   capturePublishRequest,
   createPublishOwner,
   invalidatePublishOwner,
+  setupPublishOwner,
   createReleaseRecord,
   decideRecordRelease,
   exportReleaseMetadata,
@@ -218,6 +219,33 @@ describe('release record flow decision', () => {
       current: { ...current, project: 'Other' },
       freshRepo: repo(),
     }).ok).toBe(true)
+  })
+  test('StrictMode setup/cleanup/setup: fresh owner, old request stays cancelled', () => {
+    const holder = { current: createPublishOwner('Demo') }
+    const cleanup1 = setupPublishOwner(holder, 'Demo')
+    const owner1 = holder.current
+    const req1 = capturePublishRequest({
+      owner: owner1,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    cleanup1() // StrictMode simulated unmount
+    const cleanup2 = setupPublishOwner(holder, 'Demo') // replay setup
+    expect(holder.current).not.toBe(owner1)
+    expect(holder.current.cancelled).toBe(false)
+    // Request captured under first setup remains cancelled.
+    expect(decideRecordRelease({ request: req1, current, freshRepo: repo() }).ok).toBe(false)
+    // Publish after replay uses fresh owner and records.
+    const req2 = capturePublishRequest({
+      owner: holder.current,
+      project: 'Demo', env: 'Production', branch: 'main', ctxId: 'ctx-12345678',
+      result, evidenceLabel: 'Repo matched', repoMatchRequired: true,
+      previewProbe: probe, deployReady: true,
+    })
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(true)
+    cleanup2() // real unmount
+    expect(decideRecordRelease({ request: req2, current, freshRepo: repo() }).ok).toBe(false)
   })
   test('version allocation never collides with imported history', () => {
     expect(nextReleaseVersion([])).toBe('v0.4.1')
