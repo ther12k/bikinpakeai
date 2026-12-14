@@ -814,7 +814,7 @@ export const syncMarkerKey = (name: string) =>
 export const pendingSyncKey = (name: string) =>
   `${STORAGE_PREFIX}store-pending:${name}`
 
-type SyncMarker = { projectId: string; updatedAt: string }
+type SyncMarker = { projectId: string; updatedAt: string; digest?: string }
 type PendingSync = {
   revision: string
   baseProjectId: string | null
@@ -822,10 +822,29 @@ type PendingSync = {
   since: string
 }
 
+/** Content digest: updatedAt has ms resolution and can collide
+ * between the prior sync and an import in the same millisecond,
+ * which would make a stale cache look current. */
+function recordDigest(record: ProjectRecord): string {
+  const text = JSON.stringify([
+    record.projectId, record.name, record.template, record.state, record.globals,
+  ])
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16)
+}
+
 function writeSyncMarker(storage: StorageLike, record: ProjectRecord): void {
   storage.setItem(
     syncMarkerKey(record.name),
-    JSON.stringify({ projectId: record.projectId, updatedAt: record.updatedAt }),
+    JSON.stringify({
+      projectId: record.projectId,
+      updatedAt: record.updatedAt,
+      digest: recordDigest(record),
+    }),
   )
 }
 
@@ -1191,7 +1210,8 @@ export async function reconcileStoreToCache(
     const current =
       cacheNames.includes(record.name) &&
       marker?.projectId === record.projectId &&
-      marker?.updatedAt === record.updatedAt
+      marker?.updatedAt === record.updatedAt &&
+      (marker?.digest === undefined || marker.digest === recordDigest(record))
     if (current) continue
     try {
       materializeRecord(storage, record)
