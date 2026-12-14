@@ -3,7 +3,10 @@ import {
   MemoryBackend,
   ProjectStoreImpl,
   cleanupV1Source,
+  importV1CrossStore,
+  importV2CrossStore,
   migrateV1Projects,
+  reconcileStoreToCache,
   parseAnySnapshot,
   parseSnapshotV2,
   recordFromV1,
@@ -20,10 +23,17 @@ import { projectKey } from '../src/storage-keys'
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>()
+  quota = Number.POSITIVE_INFINITY
   get length() { return this.map.size }
   key(index: number) { return [...this.map.keys()][index] ?? null }
   getItem(key: string) { return this.map.get(key) ?? null }
-  setItem(key: string, value: string) { this.map.set(key, value) }
+  setItem(key: string, value: string) {
+    const next = new Map(this.map); next.set(key, value)
+    const bytes = [...next.entries()].reduce((n, [k, v]) => n + k.length + v.length, 0)
+    if (bytes > this.quota) throw new Error('QuotaExceededError')
+    this.map = next
+  }
+  bytes() { return [...this.map.entries()].reduce((n, [k, v]) => n + k.length + v.length, 0) }
   removeItem(key: string) { this.map.delete(key) }
 }
 
@@ -235,4 +245,110 @@ test('record validation rejects invalid state shapes', async () => {
     state: { branch: 42 }, globals: {},
   } as unknown as ProjectRecord
   await expect(store.save(bad)).rejects.toThrow(/invalid shape/)
+})
+
+
+test('cross-store: cache quota failure rolls IDB back (existing project, second step)', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, notes: [{ id: 'n2', text: 'x'.repeat(4000), time: 't' }] } }
+  storage.quota = storage.bytes() + 10
+  await expect(importV2CrossStore(storage, store, changed, 'replace')).rejects.toThrow(/rolled back/)
+  // IDB prior restored, cache unchanged
+  expect((await store.load(summary.projectId))!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('notes', 'demo')}`)!)).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+  // retry after freeing space succeeds both stores
+  storage.quota = Number.POSITIVE_INFINITY
+  expect((await importV2CrossStore(storage, store, changed, 'replace')).status).toBe('imported')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('notes', 'demo')}`)!)[0].id).toBe('n2')
+})
+
+test('cross-store: IDB quota failure leaves cache untouched; new project cache failure leaves no record', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const source = newStore()
+  await migrateV1Projects(storage, source)
+  const [summary] = await source.list()
+  const snap = await source.export(summary.projectId, 'private-backup')
+  const freshCache = new MemoryStorage()
+  const tinyStore = newStore(64)
+  await expect(importV2CrossStore(freshCache, tinyStore, snap)).rejects.toThrow(/quota/i)
+  expect(freshCache.length).toBe(0)
+  freshCache.quota = 10
+  const roomy = newStore()
+  await expect(importV2CrossStore(freshCache, roomy, snap)).rejects.toThrow(/rolled back/)
+  expect(await roomy.list()).toEqual([])
+  expect(freshCache.getItem('studio-v1:projects')).toBeNull()
+})
+
+test('cross-store v1: cache failure rolls IDB back', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const v1 = collectProjectSnapshot(storage, 'demo', 'blank')
+  const big = { ...v1, state: { ...v1.state, [projectKey('notes', 'demo')]: [{ id: 'n2', text: 'y'.repeat(4000), time: 't' }] } }
+  storage.quota = storage.bytes() + 10
+  await expect(importV1CrossStore(storage, store, big)).rejects.toThrow(/rolled back/)
+  const [summary] = await store.list()
+  expect((await store.load(summary.projectId))!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
+})
+
+test('boot reconcile: IDB primary overwrites stale cache; quota failure reported + retry', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  record.state['branch'] = 'from-idb'
+  record.state['branches'] = ['from-idb']
+  record.updatedAt = new Date(Date.now() + 1000).toISOString()
+  await store.save(record)
+  storage.quota = storage.bytes() // any growth fails; branch value longer
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  storage.quota = Number.POSITIVE_INFINITY
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.hydrated).toEqual(['demo'])
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('from-idb')
+  const again = await reconcileStoreToCache(storage, store)
+  expect(again.hydrated).toEqual([])
+})
+
+test('already-restored requires template + globals identical too', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const diffTemplate = { ...snap, project: { ...snap.project, template: 'clinic' as const } }
+  expect((await store.import(diffTemplate)).status).toBe('overlap')
+  const diffGlobals = { ...snap, globals: { ...snap.globals, 'coding-agent': 'Other' } }
+  expect((await store.import(diffGlobals)).status).toBe('overlap')
+})
+
+test('keep-both clone remaps evidence strict/pin identity to new name', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  const [summary] = await store.list()
+  const snap = await store.export(summary.projectId, 'private-backup')
+  const changed = { ...snap, state: { ...snap.state, branch: 'other', branches: ['other'] } }
+  const outcome = await importV2CrossStore(storage, store, changed, 'keep-both')
+  expect(outcome.status).toBe('imported')
+  if (outcome.status !== 'imported') return
+  const clone = (await store.load(outcome.projectId))!
+  expect(clone.name).toBe('demo (2)')
+  expect(clone.state['evidence-strict']).toEqual({ project: 'demo (2)', resultId: 'run-abc' })
+  expect((clone.state['evidence-pin'] as { project: string }).project).toBe('demo (2)')
+  // cache materialized under new name with remapped strict (gate survives reload)
+  const cached = JSON.parse(storage.getItem(`studio-v1:${projectKey('evidence-strict', 'demo (2)')}`)!)
+  expect(cached).toEqual({ project: 'demo (2)', resultId: 'run-abc' })
 })

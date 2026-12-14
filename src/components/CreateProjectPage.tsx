@@ -3,15 +3,14 @@ import { ArrowLeft, ArrowRight, Check, FolderPlus, Upload } from 'lucide-react'
 import { clearStoredSessionState, type ProjectTemplate } from '../model'
 import { BrandMark, Tooth } from './UI'
 import {
-  applyProjectSnapshot,
   snapshotOverwritesProject,
   SnapshotError,
 } from '../project-snapshot'
 import {
   getBrowserStore,
   parseAnySnapshot,
-  recordFromV1,
-  recordToV1Snapshot,
+  importV1CrossStore,
+  importV2CrossStore,
 } from '../project-store'
 
 const sampleName = 'Klinik Gigi'
@@ -187,16 +186,14 @@ export function CreateProjectPage({
                     setImportError('Import cancelled.')
                     return
                   }
-                  applyProjectSnapshot(localStorage, snapshot)
-                  const registry = await store.registry()
-                  await store.save(recordFromV1(snapshot, registry.byName[snapshot.project.name]))
+                  await importV1CrossStore(localStorage, store, snapshot)
                 } else {
-                  let outcome = await store.import(parsed.snapshot)
+                  let outcome = await importV2CrossStore(localStorage, store, parsed.snapshot)
                   if (outcome.status === 'overlap') {
                     if (window.confirm(`"${outcome.existing.name}" already exists here. OK = replace it, Cancel = choose keep-both/skip.`)) {
-                      outcome = await store.import(parsed.snapshot, 'replace')
+                      outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'replace')
                     } else if (window.confirm('Keep both projects (imported copy gets a new name)? Cancel = skip import.')) {
-                      outcome = await store.import(parsed.snapshot, 'keep-both')
+                      outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'keep-both')
                     } else {
                       setImportError('Import skipped.')
                       return
@@ -208,7 +205,6 @@ export function CreateProjectPage({
                   }
                   const record = await store.load(outcome.projectId)
                   if (!record) throw new SnapshotError('Imported project could not be read back.')
-                  applyProjectSnapshot(localStorage, recordToV1Snapshot(record))
                   if (record.envReviewRequired)
                     window.alert('Imported environment values are flagged for review before use.')
                 }

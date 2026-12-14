@@ -16,6 +16,7 @@ import {
   REQUIRED_STATE_BASES,
   SNAPSHOT_APP,
   SnapshotError,
+  applyProjectSnapshot,
   collectProjectSnapshot,
   defaultStoredEntry,
   isValidStoredEntry,
@@ -275,6 +276,19 @@ type Registry = {
 export class ProjectStoreImpl implements ProjectStore {
   constructor(private backend: StoreBackend) {}
 
+  /** Delete a record everywhere (rollback of a new-project import). */
+  async backendDelete(projectId: string, registry: Registry): Promise<void> {
+    await this.backend.deleteMany([
+      { store: 'projects', key: projectId },
+      { store: 'workspace', key: projectId },
+      { store: 'runs', key: projectId },
+      { store: 'evidence', key: projectId },
+    ])
+    await this.backend.putMany([
+      { store: 'meta', key: META_REGISTRY, value: registry },
+    ])
+  }
+
   async registry(): Promise<Registry> {
     const raw = (await this.backend.get('meta', META_REGISTRY)) as
       | Registry
@@ -382,7 +396,9 @@ export class ProjectStoreImpl implements ProjectStore {
     if (
       existingById &&
       JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
-      existingById.name === incoming.name
+      JSON.stringify(existingById.globals) === JSON.stringify(incoming.globals) &&
+      existingById.name === incoming.name &&
+      existingById.template === incoming.template
     )
       return { status: 'already-restored', projectId: incoming.projectId }
     const overlap = existingById
@@ -397,6 +413,7 @@ export class ProjectStoreImpl implements ProjectStore {
     if (overlap && resolution === 'keep-both') {
       incoming.projectId = newProjectId()
       incoming.name = uniqueName(incoming.name, summaries.map((s) => s.name))
+      remapEvidenceIdentity(incoming)
     }
     if (overlap && resolution === 'replace' && overlap.reason === 'name') {
       // Replace the named project, keeping its UUID identity.
@@ -763,6 +780,215 @@ export async function cleanupV1Source(
   return cleaned
 }
 
+// --- cross-store atomicity (Dot P1) -------------------------------------------
+//
+// Import touches two stores (IndexedDB + localStorage cache). Neither
+// can transact across the other, so the commit order is: IndexedDB
+// first (atomic), then cache materialization; if the cache step fails
+// (quota), the IndexedDB write is rolled back to the prior record (or
+// removed for a new project). If IndexedDB fails first, the cache is
+// never touched. A sync marker in the cache records which record
+// revision the cache reflects; boot reconciliation re-materializes any
+// record whose marker is stale/missing (IDB is primary), and a failed
+// materialization leaves the marker unset so the next boot retries.
+
+export const syncMarkerKey = (name: string) =>
+  `${STORAGE_PREFIX}store-sync:${name}`
+
+function writeSyncMarker(storage: StorageLike, record: ProjectRecord): void {
+  storage.setItem(
+    syncMarkerKey(record.name),
+    JSON.stringify({ projectId: record.projectId, updatedAt: record.updatedAt }),
+  )
+}
+
+function readSyncMarker(
+  storage: StorageLike,
+  name: string,
+): { projectId: string; updatedAt: string } | null {
+  try {
+    const raw = storage.getItem(syncMarkerKey(name))
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
+}
+
+/** Evidence strict/pin carry the project name; a renamed clone must
+ * carry its new name or the release gate silently relaxes on reload. */
+function remapEvidenceIdentity(record: ProjectRecord): void {
+  const strict = record.state['evidence-strict'] as
+    | { project: string; resultId: string | null }
+    | null
+    | undefined
+  if (strict) record.state['evidence-strict'] = { ...strict, project: record.name }
+  const pin = record.state['evidence-pin'] as
+    | { project: string }
+    | null
+    | undefined
+  if (pin) record.state['evidence-pin'] = { ...pin, project: record.name }
+}
+
+export async function removeFromStore(
+  store: ProjectStoreImpl,
+  projectId: string,
+): Promise<void> {
+  const registry = await store.registry()
+  for (const [name, id] of Object.entries(registry.byName))
+    if (id === projectId) delete registry.byName[name]
+  await store.backendDelete(projectId, registry)
+}
+
+/**
+ * Import a v2 snapshot into BOTH stores atomically-or-rolled-back.
+ * Returns the same outcomes as store.import; on a cache failure the
+ * store is restored and a SnapshotError is thrown.
+ */
+export async function importV2CrossStore(
+  storage: StorageLike,
+  store: ProjectStoreImpl,
+  snapshot: ProjectSnapshotV2,
+  resolution?: OverlapResolution,
+): Promise<ImportOutcome> {
+  if (!resolution) {
+    const outcome = await store.import(snapshot)
+    if (outcome.status === 'overlap') return outcome
+    if (outcome.status === 'already-restored') {
+      // Reconcile the cache: a previous attempt may have committed
+      // IDB and failed materialization before this retry.
+      const record = await store.load(outcome.projectId)
+      if (record) materializeRecord(storage, record)
+      return outcome
+    }
+    if (outcome.status === 'imported') {
+      const record = await store.load(outcome.projectId)
+      try {
+        if (record) materializeRecord(storage, record)
+      } catch (error) {
+        await removeFromStore(store, outcome.projectId).catch(() => {})
+        throw new SnapshotError(
+          `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
+        )
+      }
+    }
+    return outcome
+  }
+  if (resolution === 'skip') return store.import(snapshot, 'skip')
+  // Capture prior record(s) before the IDB commit for rollback.
+  const summaries = await store.list()
+  const priorById = await store.load(snapshot.project.projectId)
+  const priorByNameSummary = summaries.find(
+    (s) => s.name === snapshot.project.name && s.projectId !== snapshot.project.projectId,
+  )
+  const priorByName = priorByNameSummary
+    ? await store.load(priorByNameSummary.projectId)
+    : null
+  const outcome = await store.import(snapshot, resolution)
+  if (outcome.status !== 'imported') return outcome
+  const record = await store.load(outcome.projectId)
+  try {
+    if (record) materializeRecord(storage, record)
+  } catch (error) {
+    try {
+      const prior = [priorById, priorByName].find(
+        (r) => r && r.projectId === outcome.projectId,
+      )
+      if (prior) await store.save(prior)
+      else await removeFromStore(store, outcome.projectId)
+      // Restore registry mapping for a name-replaced prior if needed.
+      if (priorByName && priorByName.projectId !== outcome.projectId)
+        await store.save(priorByName)
+      if (priorById && priorById.projectId !== outcome.projectId)
+        await store.save(priorById)
+    } catch { /* surfaced below */ }
+    throw new SnapshotError(
+      `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
+    )
+  }
+  return outcome
+}
+
+/** Import a v1 snapshot into both stores, same rollback contract. */
+export async function importV1CrossStore(
+  storage: StorageLike,
+  store: ProjectStoreImpl,
+  snapshot: ProjectSnapshot,
+): Promise<ProjectRecord> {
+  const registry = await store.registry()
+  const priorId = registry.byName[snapshot.project.name]
+  const prior = priorId ? await store.load(priorId) : null
+  const record = recordFromV1(snapshot, priorId)
+  await store.save(record) // IDB first; failure leaves cache untouched
+  try {
+    applyProjectSnapshot(storage, snapshot)
+    writeSyncMarker(storage, record)
+  } catch (error) {
+    try {
+      if (prior) await store.save(prior)
+      else await removeFromStore(store, record.projectId)
+    } catch { /* surfaced below */ }
+    throw new SnapshotError(
+      `Import failed while writing the local cache (${error instanceof Error ? error.message : 'unknown error'}); the project store was rolled back. Free space and retry.`,
+    )
+  }
+  return record
+}
+
+function materializeRecord(storage: StorageLike, record: ProjectRecord): void {
+  applyProjectSnapshot(storage, recordToV1Snapshot(record))
+  writeSyncMarker(storage, record)
+}
+
+export type ReconcileReport = {
+  hydrated: string[]
+  failed: { name: string; reason: string }[]
+  envReview: boolean
+}
+
+/**
+ * Boot reconciliation: IndexedDB is primary. Any record the cache
+ * does not reflect (missing project, stale/absent sync marker, name
+ * divergence) is materialized into the cache; failures are reported
+ * and retried next boot because the marker stays unset.
+ */
+export async function reconcileStoreToCache(
+  storage: StorageLike,
+  store: ProjectStoreImpl,
+): Promise<ReconcileReport> {
+  const report: ReconcileReport = { hydrated: [], failed: [], envReview: false }
+  const activeBefore = storage.getItem(`${STORAGE_PREFIX}active-project`)
+  for (const summary of await store.list()) {
+    const record = await store.load(summary.projectId)
+    if (!record) continue
+    if (record.envReviewRequired) report.envReview = true
+    const marker = readSyncMarker(storage, record.name)
+    const cacheNames = (() => {
+      try {
+        const raw = storage.getItem(`${STORAGE_PREFIX}projects`)
+        const parsed = raw ? JSON.parse(raw) : []
+        return Array.isArray(parsed) ? parsed : []
+      } catch { return [] }
+    })()
+    const current =
+      cacheNames.includes(record.name) &&
+      marker?.projectId === record.projectId &&
+      marker?.updatedAt === record.updatedAt
+    if (current) continue
+    try {
+      materializeRecord(storage, record)
+      report.hydrated.push(record.name)
+    } catch (error) {
+      report.failed.push({
+        name: record.name,
+        reason: error instanceof Error ? error.message : 'cache write failed',
+      })
+    }
+  }
+  if (report.hydrated.length && activeBefore)
+    try { storage.setItem(`${STORAGE_PREFIX}active-project`, activeBefore) } catch { /* keep imported active */ }
+  return report
+}
+
 // --- browser singleton + cache sync -------------------------------------------
 
 let browserStore: ProjectStoreImpl | null = null
@@ -796,5 +1022,6 @@ export async function syncProjectToStore(
     record.envReviewRequired = existing.envReviewRequired
   }
   await store.save(record)
+  try { writeSyncMarker(storage, record) } catch { /* boot reconciles */ }
   return record
 }

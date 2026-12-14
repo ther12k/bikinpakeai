@@ -58,7 +58,6 @@ import { parseProjectKey, projectKey } from './storage-keys'
 import { isResultExpired, realTestsPassed, type AppliedResult, type ImportedResult } from './result-import'
 import { buildHandoff } from './handoff-contract'
 import {
-  applyProjectSnapshot,
   composeProjectSnapshot,
   exportableSessionState,
   assertStoredSchemaVersion,
@@ -71,7 +70,9 @@ import {
   migrateV1Projects,
   parseAnySnapshot,
   recordFromV1,
-  recordToV1Snapshot,
+  importV1CrossStore,
+  importV2CrossStore,
+  reconcileStoreToCache,
   serializeSnapshotV2,
   syncProjectToStore,
   type ExportKind,
@@ -196,29 +197,16 @@ export default function App() {
       try {
         const store = getBrowserStore()
         const report = await migrateV1Projects(localStorage, store)
-        const localNames: string[] = (() => {
-          try { return JSON.parse(localStorage.getItem('studio-v1:projects') ?? '[]') }
-          catch { return [] }
-        })()
-        const activeBefore = localStorage.getItem('studio-v1:active-project')
-        let hydrated = 0
-        let envReview = false
-        for (const summary of await store.list()) {
-          const record = await store.load(summary.projectId)
-          if (record?.envReviewRequired) envReview = true
-          if (record && !localNames.includes(summary.name)) {
-            applyProjectSnapshot(localStorage, recordToV1Snapshot(record))
-            hydrated++
-          }
-        }
-        if (hydrated && activeBefore)
-          localStorage.setItem('studio-v1:active-project', activeBefore)
+        const reconciled = await reconcileStoreToCache(localStorage, store)
+        const envReview = reconciled.envReview
         if (cancelled) return
         const notices: string[] = []
         if (report.migrated.length)
           notices.push(`Migrated ${report.migrated.length} project(s) to the v2 store (UUID + IndexedDB). Local v1 data is retained.`)
         if (report.quarantined.length)
           notices.push(`Migration quarantined ${report.quarantined.length} corrupt entr${report.quarantined.length === 1 ? 'y' : 'ies'} (${report.quarantined.map((q) => `${q.project}/${q.key}`).join(', ')}); originals retained locally.`)
+        if (reconciled.failed.length)
+          notices.push(`Project store could not write the local cache for ${reconciled.failed.map((f) => f.name).join(', ')} (storage may be full); data is safe in IndexedDB and will retry next open.`)
         if (envReview)
           notices.push('Restored environment values are flagged for review before use.')
         if (notices.length) setStoreNotice(notices.join(' '))
@@ -651,21 +639,19 @@ function Workspace({
           notify('Import cancelled.')
           return
         }
-        applyProjectSnapshot(localStorage, snapshot)
-        const registry = await store.registry()
-        await store.save(recordFromV1(snapshot, registry.byName[snapshot.project.name]))
+        await importV1CrossStore(localStorage, store, snapshot)
       } else {
-        let outcome = await store.import(parsed.snapshot)
+        let outcome = await importV2CrossStore(localStorage, store, parsed.snapshot)
         if (outcome.status === 'overlap') {
           const replace = window.confirm(
             `"${outcome.existing.name}" already exists here. OK = replace it, Cancel = choose keep-both/skip.`,
           )
           if (replace) {
-            outcome = await store.import(parsed.snapshot, 'replace')
+            outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'replace')
           } else if (
             window.confirm('Keep both projects (imported copy gets a new name)? Cancel = skip import.')
           ) {
-            outcome = await store.import(parsed.snapshot, 'keep-both')
+            outcome = await importV2CrossStore(localStorage, store, parsed.snapshot, 'keep-both')
           } else {
             notify('Import skipped.')
             return
@@ -677,7 +663,6 @@ function Workspace({
         }
         const record = await store.load(outcome.projectId)
         if (!record) throw new SnapshotError('Imported project could not be read back.')
-        applyProjectSnapshot(localStorage, recordToV1Snapshot(record))
         if (record.envReviewRequired)
           window.alert('Imported environment values are flagged for review before use.')
       }
