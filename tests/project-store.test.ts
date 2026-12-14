@@ -552,6 +552,11 @@ test('old pending intent + partial import: boot keeps both versions, IDB import 
   expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('imported')
   const clone = (await store.list()).find((p) => p.name === 'demo (pending edit)')!
   expect((await store.load(clone.projectId))!.state['branch']).toBe('pending-edit')
+  // clone materialized in the SAME boot: project list + cache entry
+  // visible to AppShell immediately, active stays on the original
+  expect(JSON.parse(storage.getItem('studio-v1:projects')!)).toContain('demo (pending edit)')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo (pending edit)')}`)!)).toBe('pending-edit')
+  expect(JSON.parse(storage.getItem('studio-v1:active-project')!)).toBe('demo')
   expect(readPendingSync(storage, 'demo')).toBeNull()
   // retry boot: no duplicate clone
   const again = await reconcileStoreToCache(storage, store)
@@ -709,4 +714,31 @@ test('rename-replace drops stale registry alias for same UUID', async () => {
   await store.save({ ...record, name: 'renamed' })
   const registry = await store.registry()
   expect(registry.byName).toEqual({ renamed: summary.projectId })
+})
+
+test('conflict clone hydration failure: retry same boot path, no duplicate clone', async () => {
+  const storage = new MarkerFailStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  await migrateV1Projects(storage, store)
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  const [summary] = await store.list()
+  const record = (await store.load(summary.projectId))!
+  // IDB moves ahead (imported revision), cache keeps stale pending edit
+  await store.save({ ...record, state: { ...record.state, branch: 'imported', branches: ['imported'] }, updatedAt: new Date(Date.now() + 5000).toISOString() })
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+  markPendingSync(storage, 'demo') // base = pre-import marker
+  storage.failMarker = true // clone materialization will fail
+  const failed = await reconcileStoreToCache(storage, store)
+  expect(failed.conflicts).toEqual([])
+  expect(failed.failed.map((f) => f.name)).toEqual(['demo'])
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  expect(await store.list()).toHaveLength(2) // deterministic clone saved
+  storage.failMarker = false
+  const ok = await reconcileStoreToCache(storage, store)
+  expect(ok.conflicts).toEqual(['demo (pending edit)'])
+  expect(await store.list()).toHaveLength(2) // reused, not duplicated
+  expect(JSON.parse(storage.getItem('studio-v1:projects')!)).toContain('demo (pending edit)')
+  expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('imported')
 })

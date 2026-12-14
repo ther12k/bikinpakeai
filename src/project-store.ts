@@ -1295,9 +1295,14 @@ export async function reconcileStoreToCache(
           remapEvidenceIdentity(clone)
           clone.envReviewRequired = hasEnvValues(clone) || undefined
           await store.save(clone)
-          // IDB authoritative version materializes into the cache
-          // (clears the intent); failure rolls cache back and the
-          // deterministic clone is reused on retry.
+          // Materialize BOTH records before the shell mounts (Dot
+          // 89): clone first, then the IDB authoritative version
+          // (clears the intent, active project back to the original),
+          // so the project list AppShell reads already contains the
+          // copy the notice announces — no second reload. Failure
+          // rolls that cache transaction back; the deterministic
+          // clone is reused on retry, never duplicated.
+          materializeRecord(storage, clone)
           materializeRecord(storage, record)
           report.conflicts.push(clone.name)
           continue
@@ -1336,7 +1341,7 @@ export async function reconcileStoreToCache(
       })
     }
   }
-  if (report.hydrated.length && activeBefore)
+  if ((report.hydrated.length || report.conflicts.length) && activeBefore)
     try { storage.setItem(`${STORAGE_PREFIX}active-project`, activeBefore) } catch { /* keep imported active */ }
   return report
 }
