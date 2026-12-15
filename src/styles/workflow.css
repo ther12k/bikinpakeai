@@ -651,6 +651,49 @@
 .deploy-column .panel-heading h2 {
   font-size: 12px;
 }
+.deployment-dimensions {
+  padding: 6px 14px 4px;
+}
+.deployment-dimension {
+  display: grid;
+  grid-template-columns: minmax(118px, 0.9fr) minmax(0, 1.1fr);
+  gap: 3px 12px;
+  align-items: baseline;
+  padding: 7px 0;
+  border-bottom: 1px solid #eee9f3;
+}
+.deployment-dimension:last-child {
+  border-bottom: 0;
+}
+.deployment-dimension > span {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #554a66;
+}
+.deployment-dimension > strong {
+  min-width: 0;
+}
+.deployment-dimension .small-tag {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.deployment-dimension > small {
+  grid-column: 1 / -1;
+  font-size: 10px;
+  line-height: 1.45;
+  color: #8a7d99;
+}
+.deployment-note {
+  padding: 0 14px;
+}
+.deployment-note:last-child {
+  padding-bottom: 10px;
+}
+@media (max-width: 640px) {
+  .deployment-dimension {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .environment-select {
   display: flex;
   align-items: center;

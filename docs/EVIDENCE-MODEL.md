@@ -257,3 +257,39 @@ release tag, deployment URL, environment, verification summary with
 labels, release notes, and current-vs-outdated state relative to the
 accepted run. A manually entered URL alone never claims a successful
 production deployment; the record shows who/what reported it.
+
+### Deployment evidence contract (M4 PR #22)
+
+Provider-neutral architecture before any deployment connector
+(Vercel read-only observation is PR #23). `src/deployment-evidence.ts`
+defines a `DeploymentObservation` — provider label, deployment id,
+environment (preview / staging / production / custom name),
+`DeploymentState` (queued / building / ready / failed / cancelled /
+unknown), provider-reported source revision (full SHA or explicitly
+null), provider-established serving state, serving reason (rollback
+is only ever provider-reported, never inferred from an older SHA),
+optional merge/squash lineage, safe https URL, and `observedAt` —
+plus strict validation (malformed observations are rejected whole
+and counted, never partially trusted; a preview kind wearing a
+production name is rejected, not normalized).
+
+`reconcileDeployment` keeps the dimensions separate and coexisting:
+ready-to-release (preflight input, never derived from deployment
+evidence — requiring release-observed before authorizing a first
+release would be circular), release record (local metadata),
+deployment observation, revision correlation (exact only for
+identical full-length SHAs; short/prefix/missing is unknown; a
+merge/squash commit is a different revision whose lineage is a
+separate evidence-requiring dimension, never silently exact),
+environment match (preview is never production), current serving
+(provider-established only; ready does not imply serving), freshness
+(disconnect or age makes an observation stale history, unknown
+connection establishes nothing), and application health (always
+unknown — ready is not health). `acceptedRevisionDelivered` is true
+only for a fresh, ready, currently-serving deployment in the
+intended environment whose revision correlates exact. The Deploy
+stage renders these as separate rows with no global verdict color.
+Regression fixtures for the eight scenarios (exact intended,
+different SHA, preview-as-production, missing revision, superseded
+success, rollback, stale after disconnect, merge/squash identity)
+live in `tests/fixtures/deployment-evidence.ts`.

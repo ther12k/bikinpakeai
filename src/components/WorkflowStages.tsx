@@ -84,6 +84,11 @@ import {
   releaseLabel,
   type Release,
 } from '../release-metadata'
+import {
+  environmentFromLabel,
+  reconcileDeployment,
+  type DeploymentReconciliation,
+} from '../deployment-evidence'
 
 export type { Release }
 
@@ -1519,6 +1524,123 @@ export const initialReleases: Release[] = [
   { version: 'v0.2.0', env: 'Staging', date: 'Yesterday' },
   { version: 'v0.1.0', env: 'Local', date: '2 days ago' },
 ]
+/** Deployment evidence dimensions (M4 PR #22): each row is its own
+ * claim. There is deliberately no single stage-level verdict color —
+ * ready-to-release, a release record, and an observed deployment are
+ * different facts and must be able to disagree on screen. */
+function DeploymentEvidencePanel({
+  reconciliation,
+}: {
+  reconciliation: DeploymentReconciliation
+}) {
+  const r = reconciliation
+  const obs = r.observation
+  const rows: { label: string; value: string; tone: string; detail: string }[] = [
+    {
+      label: 'Ready to release',
+      value: r.readyToRelease ? 'Yes — preflight gate' : 'No — preflight gate',
+      tone: r.readyToRelease ? 'purple' : 'amber',
+      detail: 'A release decision. It does not mean a deployment was observed.',
+    },
+    {
+      label: 'Release record',
+      value:
+        r.releaseRecord.kind === 'recorded'
+          ? `Recorded ${r.releaseRecord.version ?? ''}`.trim()
+          : r.releaseRecord.kind === 'simulated'
+            ? `Simulated ${r.releaseRecord.version ?? ''}`.trim()
+            : 'None recorded',
+      tone: r.releaseRecord.kind === 'recorded' ? 'purple' : 'amber',
+      detail: 'Local metadata recorded by you — not provider evidence.',
+    },
+    {
+      label: 'Deployment observed',
+      value: obs
+        ? `${obs.provider} · ${obs.state} · ${obs.environment.name}`
+        : 'Not observed',
+      tone: obs ? 'purple' : 'amber',
+      detail: obs
+        ? `Deployment ${obs.deploymentId}, observed ${obs.observedAt}.`
+        : 'No deployment provider is connected yet.',
+    },
+    {
+      label: 'Revision correlation',
+      value:
+        r.correlation === 'exact'
+          ? 'Exact accepted revision'
+          : r.correlation === 'different'
+            ? 'Different revision'
+            : 'Unknown',
+      tone:
+        r.correlation === 'exact'
+          ? 'purple'
+          : r.correlation === 'different'
+            ? 'red'
+            : 'amber',
+      detail: `Accepted ${r.acceptedRevisionSha?.slice(0, 7) ?? 'unknown'} vs deployed ${obs?.sourceRevision.sha?.slice(0, 7) ?? 'unknown'}${r.lineage !== 'none' ? ` · lineage ${r.lineage}` : ''}.`,
+    },
+    {
+      label: 'Environment',
+      value: obs
+        ? `${obs.environment.name} (${r.environmentMatch})`
+        : `Intended: ${r.intendedEnvironment.name}`,
+      tone: r.environmentMatch === 'intended' ? 'purple' : 'amber',
+      detail: 'Preview evidence is never production evidence.',
+    },
+    {
+      label: 'Currently serving',
+      value: obs ? obs.serving : 'Unknown',
+      tone: obs?.serving === 'current' ? 'purple' : 'amber',
+      detail: 'Only what the provider establishes; ready alone does not prove serving.',
+    },
+    {
+      label: 'Observation freshness',
+      value: r.freshness,
+      tone: r.freshness === 'current' ? 'purple' : 'amber',
+      detail: 'Disconnect or age makes an observation historical, not current.',
+    },
+    {
+      label: 'Application health',
+      value: 'Unknown',
+      tone: 'amber',
+      detail: 'Provider-reported ready is not application health.',
+    },
+    {
+      label: 'Accepted revision delivered',
+      value: r.acceptedRevisionDelivered ? 'Yes — observed exact' : 'Not established',
+      tone: r.acceptedRevisionDelivered ? 'green' : 'amber',
+      detail: r.headline,
+    },
+  ]
+  return (
+    <section className="panel deployment-evidence-panel">
+      <div className="panel-heading">
+        <ShieldCheck size={15} />
+        <h2>Deployment evidence</h2>
+        <span className="small-tag amber" title="Provider-neutral contract; no deployment provider connected yet">
+          {obs ? obs.provider : 'No provider'}
+        </span>
+      </div>
+      <div className="deployment-dimensions">
+        {rows.map((row) => (
+          <div key={row.label} className="deployment-dimension">
+            <span>{row.label}</span>
+            <strong>
+              <span className={`small-tag ${row.tone}`}>{row.value}</span>
+            </strong>
+            <small>{row.detail}</small>
+          </div>
+        ))}
+      </div>
+      {r.notes.map((note) => (
+        <p key={note} className="handoff-note deployment-note">
+          {note}
+        </p>
+      ))}
+    </section>
+  )
+}
+
 export function DeployWorkspace({
   project,
   template = 'clinic',
@@ -1533,6 +1655,10 @@ export function DeployWorkspace({
   checks,
   setChecks,
   evidence,
+  readyToRelease = false,
+  acceptedRevisionSha = null,
+  deploymentObservations = [],
+  deploymentConnection = 'unknown',
   notify,
 }: Common & {
   evidence?: { repoMatchRequired: boolean; label: string; bindingNote?: string | null }
@@ -1546,6 +1672,12 @@ export function DeployWorkspace({
   published: boolean
   checks: boolean[]
   setChecks: (v: boolean[]) => void
+  /** Preflight gate result; deployment evidence never feeds it. */
+  readyToRelease?: boolean
+  acceptedRevisionSha?: string | null
+  /** Provider observations (PR #23 connector); empty until then. */
+  deploymentObservations?: unknown[]
+  deploymentConnection?: 'connected' | 'disconnected' | 'unknown'
 }) {
   const [kind, setKind] = useState<ScreenKind>('home')
   const isClinic = template === 'clinic'
@@ -1561,6 +1693,28 @@ export function DeployWorkspace({
   const [draftVars, setDraftVars] = useState(vars)
   const [release, setRelease] = useState<Release | null>(null)
   const [expand, setExpand] = useState(false)
+  const latestRelease = releases[0]
+  const deploymentReconciliation = reconcileDeployment({
+    readyToRelease,
+    releaseRecord: latestRelease
+      ? {
+          kind: isRecordedRelease(latestRelease) ? 'recorded' : 'simulated',
+          version: latestRelease.version,
+          environment: latestRelease.env,
+          revisionSha: isRecordedRelease(latestRelease)
+            ? latestRelease.metadata.commit?.sha ?? null
+            : null,
+        }
+      : { kind: 'none', version: null, environment: null, revisionSha: null },
+    acceptedRevisionSha:
+      acceptedRevisionSha ??
+      (latestRelease && isRecordedRelease(latestRelease)
+        ? latestRelease.metadata.commit?.sha ?? null
+        : null),
+    intendedEnvironment: environmentFromLabel(environment),
+    observations: deploymentObservations,
+    connection: deploymentConnection,
+  })
   const logs = publishing
     ? [
         'Preparing local release...',
@@ -1732,6 +1886,7 @@ export function DeployWorkspace({
             ))}
           </div>
         </section>
+        <DeploymentEvidencePanel reconciliation={deploymentReconciliation} />
       </div>
       <div className="deploy-column">
         <section className="panel">
