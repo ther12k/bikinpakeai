@@ -350,6 +350,29 @@ describe('mapping: pointer, correlation, environments', () => {
     })
     expect(unlinked.observations[0].sourceRevision.sha).toBeNull()
     expect(reconcile(unlinked).acceptedRevisionDelivered).toBe(false)
+    // Name-only link (org/repo, no repoId) + unrelated gitSource
+    // repoId: identity unproven, never exact (Dot round 2 P2).
+    const nameOnly = map({
+      project: project({
+        link: { type: 'github', org: 'ther12k', repo: 'my-app' },
+        targets: {
+          production: deployment({
+            gitSource: { type: 'github', repoId: 99999, ref: 'main', sha: ACCEPTED },
+          }),
+        },
+      }),
+      deploymentsPayload: payload([
+        deployment({
+          gitSource: { type: 'github', repoId: 99999, ref: 'main', sha: ACCEPTED },
+        }),
+      ]),
+    })
+    expect(nameOnly.observations[0].sourceRevision.sha).toBeNull()
+    expect(reconcile(nameOnly).correlation).toBe('unknown')
+    expect(reconcile(nameOnly).acceptedRevisionDelivered).toBe(false)
+    expect(
+      vercelGitLink(project({ link: { type: 'github', org: 'o', repo: 'r' } })),
+    ).toBeNull()
     // gitSource/meta disagreement is a conflict, never exact.
     const conflict = deploymentAt(OTHER)
     conflict.meta = { githubCommitSha: ACCEPTED, githubCommitRef: 'main' }

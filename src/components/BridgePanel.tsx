@@ -247,8 +247,15 @@ export function useBridgeConnection(
       DEPLOYMENT_FRESHNESS_MS,
     )
     if (delay === null) return
+    const armedFor = vercelObservation
     const timer = setTimeout(() => {
-      setVercelConnection((prev) => markVercelStale(prev))
+      // Guard against superseding bundles: only the session this
+      // timer was armed for may be marked stale by it.
+      setVercelConnection((prev) =>
+        armedFor && prev.sessionId === armedFor.connection.sessionId
+          ? markVercelStale(prev)
+          : prev,
+      )
     }, delay)
     return () => clearTimeout(timer)
   }, [vercelObservation, vercelConnection])

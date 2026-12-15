@@ -175,7 +175,11 @@ export function vercelGitLink(project: unknown): VercelGitLink | null {
       : null
   const org = str(link.org)
   const repo = str(link.repo)
-  if (!repoId && !(org && repo)) return null
+  // Repository identity must be provable: a name-only link
+  // (org/repo without repoId) cannot be matched against a
+  // deployment gitSource repoId, so it establishes nothing
+  // (Dot PR #23 round 2 P2) — correlation stays unknown.
+  if (!repoId || repoId === '0') return null
   return { type, repoId, org, repo }
 }
 
@@ -232,11 +236,11 @@ export function vercelSourceRevision(
     gitSource !== null &&
     gitSha !== null &&
     gitType === link.type &&
-    // Repository identity must actually match: a git source for a
-    // different repository (or with no repo identity to check
-    // against a repoId-bearing link) is not provenance here.
-    (link.repoId === null || gitRepoId === link.repoId) &&
-    gitRepoId !== null
+    // Repository identity must actually match: nonempty repoIds on
+    // BOTH sides, exactly equal. Anything else is unproven.
+    link.repoId !== null &&
+    gitRepoId !== null &&
+    gitRepoId === link.repoId
   if (verified)
     return { sha: gitSha, branch, conflict: false, unverifiedMetaSha: null }
   return {
@@ -381,17 +385,17 @@ export function mapVercelObservation(input: {
     const state = mapVercelState(d.readyState ?? d.state)
     const revision = vercelSourceRevision(d, gitLink)
     if (revision.conflict) {
-      currentEvidenceIncomplete = true
+      if (deploymentId === pointerId) currentEvidenceIncomplete = true
       notes.push(
         `Deployment ${deploymentId} carries conflicting source-revision metadata — correlation unknown.`,
       )
     } else if (!revision.sha && revision.unverifiedMetaSha) {
-      currentEvidenceIncomplete = true
+      if (deploymentId === pointerId) currentEvidenceIncomplete = true
       notes.push(
         `Deployment ${deploymentId} claims revision ${revision.unverifiedMetaSha.slice(0, 7)} in caller-settable metadata without a verified Git source matching the linked repository — unverified, correlation unknown, never exact delivery.`,
       )
     } else if (!revision.sha) {
-      currentEvidenceIncomplete = true
+      if (deploymentId === pointerId) currentEvidenceIncomplete = true
       notes.push(
         `Deployment ${deploymentId} has no verified full source revision — correlation unknown.`,
       )
@@ -437,7 +441,7 @@ export function mapVercelObservation(input: {
   const seen = new Set<string>()
   for (const entry of rawList.slice(0, 20)) {
     if (!isRecord(entry)) {
-      currentEvidenceIncomplete = true
+      historyTruncated = true
       notes.push('A malformed deployment entry was skipped — list incomplete.')
       continue
     }
@@ -445,13 +449,13 @@ export function mapVercelObservation(input: {
     // via the incomplete flag, never used as evidence here.
     const entryProject = str(entry.projectId)
     if (entryProject && entryProject !== projectId) {
-      currentEvidenceIncomplete = true
+      historyTruncated = true
       notes.push('A deployment from another project was excluded — not evidence for the bound project.')
       continue
     }
     const observation = toObservation(entry)
     if (!observation) {
-      currentEvidenceIncomplete = true
+      historyTruncated = true
       notes.push('A deployment without identity was skipped — list incomplete.')
       continue
     }
