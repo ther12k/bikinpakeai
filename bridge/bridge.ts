@@ -37,6 +37,7 @@ import {
   watch, writeSync,
 } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
+import { createRequire } from 'node:module'
 import {
   extractTitle,
   validatePreviewUrl,
@@ -398,6 +399,9 @@ export type HandoffWriteResult =
       files: { name: HandoffFilename; sha256: string; size: number; written: boolean }[]
       handoffDigest: string
       runId: string
+      /** Temp-cleanup leftovers after a landed commit (separate
+       * from the commit; files themselves are correct). */
+      cleanupWarnings?: string[]
     }
   | {
       ok: false; status: number; error: string
@@ -433,6 +437,52 @@ function stageTempFile(repo: string, content: string): string {
   }
   return tmp
 }
+
+/** Atomic conditional replace primitive (Linux renameat2
+ * RENAME_EXCHANGE): swaps staged temp and destination in one
+ * syscall, so the displaced file can be verified as exactly the
+ * previewed one — and swapped back if it is not. Returns false
+ * where the platform/FFI cannot provide it; overwrite is then
+ * refused (manual download), never downgraded to blind rename. */
+let exchangeFn: ((a: string, b: string) => boolean) | null | undefined
+function atomicExchange(a: string, b: string): boolean {
+  if (exchangeFn === undefined) {
+    exchangeFn = null
+    const syscallNo =
+      process.platform === 'linux'
+        ? { x64: 316, arm64: 276, ia32: 353 }[process.arch]
+        : undefined
+    if (syscallNo) {
+      try {
+        const ffi = createRequire(import.meta.url)('bun:ffi') as {
+          dlopen: (name: string, symbols: unknown) => {
+            symbols: { syscall: (...args: unknown[]) => bigint }
+          }
+          FFIType: Record<string, unknown>
+        }
+        const libc = ffi.dlopen('libc.so.6', {
+          syscall: {
+            args: [
+              ffi.FFIType.i64, ffi.FFIType.i32, ffi.FFIType.cstring,
+              ffi.FFIType.i32, ffi.FFIType.cstring, ffi.FFIType.u32,
+            ],
+            returns: ffi.FFIType.i64,
+          },
+        })
+        exchangeFn = (x, y) =>
+          libc.symbols.syscall(
+            BigInt(syscallNo), -100, x, -100, y, 2, // AT_FDCWD, RENAME_EXCHANGE
+          ) === 0n
+      } catch {
+        exchangeFn = null
+      }
+    }
+  }
+  return exchangeFn ? exchangeFn(a, b) : false
+}
+export const conditionalReplaceAvailable = (): boolean =>
+  process.platform === 'linux' &&
+  ['x64', 'arm64', 'ia32'].includes(process.arch)
 
 /**
  * Explicit handoff write (PR #18). Authority is narrow by
@@ -558,44 +608,54 @@ export function writeHandoffFiles(
       written: sha256Hex(contents[name]) !== currentSha,
     })
   }
+  // Overwrite requires the conditional-replace primitive; without
+  // it the contract narrows to create-only + manual download.
+  if (
+    plans.some((plan) => plan.written && plan.priorIdentity !== null) &&
+    !conditionalReplaceAvailable()
+  )
+    return fail(409, 'conditional overwrite is unavailable on this platform; download the handoff and replace the existing files manually')
   const staged: { plan: Plan; tmp: string }[] = []
-  const landed: Plan[] = []
-  // Compare-and-replace at the commit boundary: POSIX rename alone
-  // cannot prove the destination is still the previewed file, so
-  // identity (dev+ino) and digest are re-verified immediately before
-  // each rename, creation uses link() (atomic, fails if the name
-  // appeared), and any drift aborts with pair rollback. Rename is
-  // atomic per file only — the recovery report states exactly what
-  // landed, what rolled back, and what still needs manual recovery.
-  const destinationIntact = (plan: Plan): boolean => {
-    let lst
-    try {
-      lst = lstatSync(join(repo, plan.name))
-    } catch (e) {
-      return (e as NodeJS.ErrnoException).code === 'ENOENT' &&
-        plan.priorIdentity === null
-    }
-    if (!lst.isFile() || `${lst.dev}:${lst.ino}` !== plan.priorIdentity)
-      return false
-    const now = readTransportFileNamed(repo, plan.name, 'handoff file')
-    return !now.meta.refused && !now.meta.tooLarge &&
-      now.meta.sha256 === plan.priorSha
-  }
+  type Landed = { plan: Plan; identity: string; sha: string }
+  const landed: Landed[] = []
+  const cleanupWarnings: string[] = []
+  // Commit boundary (Dot PR #18 84->89): creation is atomic
+  // create-only (link); overwrite is atomic exchange, after which
+  // the displaced file must prove it is exactly the previewed one
+  // (identity + digest) or it is exchanged back untouched. A file
+  // is recorded landed the instant its commit syscall succeeds —
+  // temp cleanup is a separate, non-rolling-back operation.
+  // Rollback touches a destination only while it still carries this
+  // write's landed identity+digest; a later local change stops
+  // recovery for that file instead of being clobbered.
   try {
     for (const plan of plans)
       if (plan.written) staged.push({ plan, tmp: stageTempFile(repo, plan.content) })
     for (const { plan, tmp } of staged) {
-      if (!destinationIntact(plan))
-        throw new Error(`${plan.name} changed during the write`)
+      const dest = join(repo, plan.name)
       if (plan.priorIdentity === null) {
-        // Atomic create-only: link fails if the name appeared since
-        // the preview check, so a local file is never clobbered.
-        linkSync(tmp, join(repo, plan.name))
-        unlinkSync(tmp)
+        linkSync(tmp, dest) // atomic create-only; EEXIST = conflict
+        const lst = lstatSync(dest)
+        landed.push({ plan, identity: `${lst.dev}:${lst.ino}`, sha: sha256Hex(plan.content) })
+        try { unlinkSync(tmp) } catch { cleanupWarnings.push(tmp) }
       } else {
-        renameSync(tmp, join(repo, plan.name))
+        if (!atomicExchange(tmp, dest))
+          throw new Error(`${plan.name} conditional replace unavailable`)
+        const lst = lstatSync(dest)
+        landed.push({ plan, identity: `${lst.dev}:${lst.ino}`, sha: sha256Hex(plan.content) })
+        // tmp now holds the displaced file: prove it is the
+        // previewed one, else exchange back and abort.
+        const displacedLst = lstatSync(tmp)
+        const displaced = readTransportFileNamed(repo, basename(tmp), 'handoff file')
+        if (
+          `${displacedLst.dev}:${displacedLst.ino}` !== plan.priorIdentity ||
+          displaced.meta.sha256 !== plan.priorSha
+        ) {
+          if (atomicExchange(tmp, dest)) landed.pop()
+          throw new Error(`${plan.name} changed during the write; local file restored`)
+        }
+        try { unlinkSync(tmp) } catch { cleanupWarnings.push(tmp) }
       }
-      landed.push(plan)
       const after = readTransportFileNamed(repo, plan.name, 'handoff file')
       if (after.meta.sha256 !== sha256Hex(plan.content))
         throw new Error(`${plan.name} did not land with the confirmed digest`)
@@ -603,8 +663,15 @@ export function writeHandoffFiles(
   } catch (e) {
     const rolledBack: string[] = []
     const needsRecovery: string[] = []
-    for (const plan of [...landed].reverse()) {
+    for (const entry of [...landed].reverse()) {
+      const { plan } = entry
       try {
+        const lst = lstatSync(join(repo, plan.name))
+        const now = readTransportFileNamed(repo, plan.name, 'handoff file')
+        if (`${lst.dev}:${lst.ino}` !== entry.identity || now.meta.sha256 !== entry.sha) {
+          needsRecovery.push(plan.name) // local change after landing: hands off
+          continue
+        }
         if (plan.prior === null) unlinkSync(join(repo, plan.name))
         else renameSync(stageTempFile(repo, plan.prior), join(repo, plan.name))
         rolledBack.push(plan.name)
@@ -623,14 +690,14 @@ export function writeHandoffFiles(
           : 'prior files restored, nothing half-new'),
       handoffFiles: readHandoffFiles(repo),
       recovery: {
-        landed: landed.map((plan) => plan.name),
+        landed: landed.map((entry) => entry.plan.name),
         rolledBack,
         needsRecovery,
       },
     }
   } finally {
     for (const { tmp } of staged)
-      try { unlinkSync(tmp) } catch { /* renamed away already */ }
+      try { unlinkSync(tmp) } catch { /* renamed/exchanged away already */ }
   }
   return {
     ok: true,
@@ -642,6 +709,7 @@ export function writeHandoffFiles(
     })),
     handoffDigest: handoff.run.handoffDigest,
     runId: handoff.run.runId,
+    ...(cleanupWarnings.length ? { cleanupWarnings } : {}),
   }
 }
 
