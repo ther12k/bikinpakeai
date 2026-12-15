@@ -624,7 +624,7 @@ export function writeHandoffFiles(
     return fail(409, 'conditional overwrite is unavailable on this platform; download the handoff and replace the existing files manually')
   type Staged = { plan: Plan; tmp: string; identity: string; holdsDisplaced: boolean }
   const staged: Staged[] = []
-  type Landed = { plan: Plan; identity: string; sha: string }
+  type Landed = { plan: Plan; identity: string; sha: string; displacedTmp?: string }
   const landed: Landed[] = []
   const cleanupWarnings: string[] = []
   const preservedArtifacts: string[] = []
@@ -675,8 +675,10 @@ export function writeHandoffFiles(
             `${plan.name} changed during the write and was NOT restored; displaced local file preserved as ${basename(tmp)} for manual recovery`,
           )
         }
-        entry.holdsDisplaced = false // verified previewed prior; safe to clean
-        try { unlinkSync(tmp) } catch { cleanupWarnings.push(tmp) }
+        // Verified previewed prior: KEEP the original inode at tmp
+        // until the whole pair succeeds — rollback exchanges it
+        // back byte/mode-exact instead of rebuilding from a string.
+        landed[landed.length - 1].displacedTmp = tmp
       }
       const after = readTransportFileNamed(repo, plan.name, 'handoff file')
       if (after.meta.sha256 !== sha256Hex(plan.content))
@@ -715,8 +717,9 @@ export function writeHandoffFiles(
           // Conditional restore via exchange, verifying displaced
           // output ownership; never unlink the recovery artifact
           // when exchange-back cannot be verified.
-          const rbTmp = stageTempFile(repo, plan.prior)
-          let holdsDisplaced = false
+          const rbTmp = entry.displacedTmp
+          if (!rbTmp) throw new Error('original displaced file unavailable')
+          let holdsDisplaced = true // rbTmp holds the original prior inode
           try {
             if (!atomicExchange(rbTmp, dest))
               throw new Error('rollback exchange failed')
@@ -725,8 +728,9 @@ export function writeHandoffFiles(
             const now = readTransportFileNamed(repo, basename(rbTmp), 'handoff file')
             if (`${lst.dev}:${lst.ino}` !== entry.identity || now.meta.sha256 !== entry.sha) {
               if (atomicExchange(rbTmp, dest)) {
-                holdsDisplaced = false
-                needsRecovery.push(plan.name)
+                // Local file restored to dest; rbTmp again holds the
+                // original prior — preserve it, report the artifact.
+                needsRecovery.push(`${plan.name} (original preserved as ${basename(rbTmp)})`)
               } else {
                 needsRecovery.push(`${plan.name} (preserved as ${basename(rbTmp)})`)
               }
@@ -744,6 +748,17 @@ export function writeHandoffFiles(
         needsRecovery.push(plan.name)
       }
     }
+    // Any staged tmp still holding a displaced file that rollback
+    // did not restore is a preserved recovery artifact — name it.
+    for (const entry of staged)
+      if (
+        entry.holdsDisplaced &&
+        !rolledBack.includes(entry.plan.name) &&
+        !needsRecovery.some((n) => n.includes(basename(entry.tmp)))
+      )
+        needsRecovery.push(
+          `${entry.plan.name} (displaced preserved as ${basename(entry.tmp)})`,
+        )
     const detail = e instanceof Error ? e.message : 'write failed'
     return {
       ok: false,
@@ -765,6 +780,12 @@ export function writeHandoffFiles(
       if (entry.holdsDisplaced) continue // user's displaced file: preserve
       try { unlinkSync(entry.tmp) } catch { /* renamed/exchanged away already */ }
     }
+  }
+  // Pair succeeded: now the displaced originals may be cleaned.
+  for (const entry of staged) {
+    if (!entry.holdsDisplaced) continue
+    entry.holdsDisplaced = false
+    try { unlinkSync(entry.tmp) } catch { cleanupWarnings.push(entry.tmp) }
   }
   return {
     ok: true,

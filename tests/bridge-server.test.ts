@@ -354,3 +354,47 @@ describe('handoff write recovery (Gemini P3)', () => {
     expect(readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8')).toBe('{"local":true}\n')
   }, 30_000)
 })
+
+describe('handoff write original-inode rollback (Dot 89)', () => {
+  test('fault after first commit restores exact bytes and mode', async () => {
+    const { writeHandoffFiles } = await import('../bridge/bridge')
+    const { buildHandoff, renderHandoffMarkdown } = await import('../src/handoff-contract')
+    const { createHash } = await import('node:crypto')
+    const fs = await import('node:fs')
+    const sha = (b: Buffer | string) => createHash('sha256').update(b).digest('hex')
+    const priorBytes = Buffer.from([0x23, 0x20, 0xff, 0xfe, 0x00, 0x61, 0x0a])
+    fs.writeFileSync(join(dir, 'handoff.md'), priorBytes)
+    fs.chmodSync(join(dir, 'handoff.md'), 0o640)
+    const priorJson = fs.readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'))
+    const next = buildHandoff({
+      project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
+      stack: ['React + Vite'], plan: { overview: 'next2', criteria: ['C'] },
+      boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
+      screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
+      exportedAt: new Date('2026-12-15T04:00:00.000Z'),
+    })
+    const head = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
+    const repoId = createHash('sha256').update(dir).digest('hex').slice(0, 16)
+    const result = writeHandoffFiles(dir, {
+      confirmed: true,
+      markdown: renderHandoffMarkdown(next),
+      json: JSON.stringify(next, null, 2),
+      expectedExisting: {
+        'handoff.md': sha(priorBytes),
+        'bikinpakeai-handoff.v3.json': sha(priorJson),
+      },
+      expectedRepoId: repoId,
+      expectedHead: head,
+    }, {
+      beforeCommit: (name) => {
+        if (name === 'bikinpakeai-handoff.v3.json')
+          fs.writeFileSync(join(dir, name), '{"local":2}\n')
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) expect(result.recovery?.rolledBack).toContain('handoff.md')
+    expect(fs.readFileSync(join(dir, 'handoff.md'))).toEqual(priorBytes)
+    expect(fs.statSync(join(dir, 'handoff.md')).mode & 0o777).toBe(0o640)
+    expect(fs.readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8')).toBe('{"local":2}\n')
+  }, 30_000)
+})
