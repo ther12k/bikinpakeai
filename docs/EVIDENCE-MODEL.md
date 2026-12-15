@@ -301,7 +301,10 @@ serving watermark (latest current-claim time per scope+environment
 from full history) displaces older current claims: once serving was
 observed to move, the displaced claim stays non-delivering even if
 the successor stops serving, until explicitly re-observed current
-(e.g. observed rollback). Stale/conflicted/displaced serving rows
+(e.g. observed rollback). Equal-time tied current claims at the
+watermark carry their conflict through reduction: one side later
+stopping does not prove the other serves — only a later explicit
+current observation resolves the tie. Stale/conflicted/displaced serving rows
 read "Unknown — last reported …", never raw current. The Deploy
 stage renders these as separate rows with no global verdict color.
 Regression fixtures for the eight scenarios (exact intended,

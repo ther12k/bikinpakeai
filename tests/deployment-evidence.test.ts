@@ -448,6 +448,51 @@ describe('Dot PR #22 round 2: serving watermark', () => {
   })
 })
 
+describe('Dot PR #22 round 3: tied claims then withdrawal', () => {
+  const aTied = observation({
+    deploymentId: 'dep-a',
+    observedAt: '2026-12-15T11:55:00.000Z',
+  })
+  const bTied = observation({
+    deploymentId: 'dep-b',
+    sourceRevision: { sha: OTHER, branch: 'main' },
+    observedAt: '2026-12-15T11:55:00.000Z',
+  })
+  const bStopped = observation({
+    deploymentId: 'dep-b',
+    sourceRevision: { sha: OTHER, branch: 'main' },
+    serving: 'not-serving',
+    observedAt: '2026-12-15T11:58:00.000Z',
+  })
+  test('B stopping does not prove tied A serves, both orderings', () => {
+    for (const list of [
+      [aTied, bTied, bStopped],
+      [bStopped, bTied, aTied],
+    ]) {
+      const r = reconcile(list)
+      expect(r.verdict).toBe('unknown')
+      expect(r.observationConflicted).toBe(true)
+      expect(r.conflictingObservations).toBe(2)
+      expect(r.releaseObserved).toBe(false)
+      expect(r.acceptedRevisionDelivered).toBe(false)
+    }
+  })
+  test('later explicit current observation of A resolves the tie', () => {
+    const r = reconcile([
+      aTied,
+      bTied,
+      bStopped,
+      observation({
+        deploymentId: 'dep-a',
+        observedAt: '2026-12-15T11:59:00.000Z',
+      }),
+    ])
+    expect(r.observationConflicted).toBe(false)
+    expect(r.verdict).toBe('delivered-exact')
+    expect(r.acceptedRevisionDelivered).toBe(true)
+  })
+})
+
 describe('Dot PR #22: scope + trusted freshness + P2', () => {
   test('out-of-scope exact deployment is excluded, never delivered', () => {
     const r = reconcile([

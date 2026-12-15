@@ -519,23 +519,29 @@ export function reconcileDeployment(input: {
     servingWatermark !== null &&
     Date.parse(o.observedAt) < servingWatermark
   const displacedClaims = intended.filter(isDisplaced)
-  // Unresolved multiple serving claims: distinct deployments tied as
-  // latest current-serving in the intended environment. A strictly
-  // newer current claim resolves older ones (the pointer moved);
-  // a tie does not resolve — that is unknown, not a coin flip.
+  // Unresolved multiple serving claims: distinct deployments tied
+  // current at the watermark in FULL history (Dot PR #22 round 3).
+  // The tied set is carried through reduction: if B later stops, A
+  // does not become proven serving — B stopping is not an affirmative
+  // observation of A. Only a later explicit current observation
+  // (which moves the watermark past the tie) resolves it.
+  const watermarkClaimIds = new Set(
+    servingWatermark === null
+      ? []
+      : claimHistory
+          .filter((o) => Date.parse(o.observedAt) === servingWatermark)
+          .map((o) => o.deploymentId),
+  )
   const currentClaims = intended.filter(
     (o) => o.serving === 'current' && !isDisplaced(o),
   )
-  const latestClaimAt = currentClaims.length
-    ? Math.max(...currentClaims.map((o) => Date.parse(o.observedAt)))
-    : null
-  const tiedClaims =
-    latestClaimAt === null
-      ? []
-      : currentClaims.filter(
-          (o) => Date.parse(o.observedAt) === latestClaimAt,
-        )
-  const servingConflict = tiedClaims.length > 1
+  const tiedClaims = currentClaims.filter(
+    (o) =>
+      servingWatermark !== null &&
+      Date.parse(o.observedAt) === servingWatermark &&
+      watermarkClaimIds.has(o.deploymentId),
+  )
+  const servingConflict = watermarkClaimIds.size > 1 && tiedClaims.length > 0
   // Prefer the provider-established current-serving deployment in the
   // intended environment; then the freshest intended observation;
   // only then fall back to another environment (e.g. preview), which
@@ -550,7 +556,7 @@ export function reconcileDeployment(input: {
     (conflicted.has(scopedKey(observation)) ||
       (servingConflict && tiedClaims.includes(observation)))
   const conflictingObservations =
-    conflicted.size + (servingConflict ? tiedClaims.length : 0)
+    conflicted.size + (servingConflict ? watermarkClaimIds.size : 0)
   const servingDisplaced =
     displacedClaims.length > 0 &&
     // Only relevant when no live (non-displaced) current claim in the
@@ -662,7 +668,7 @@ export function reconcileDeployment(input: {
     )
   if (observationConflicted)
     notes.push(
-      'Contradictory serving claims at the same observation time are unresolved — treated as unknown, never as delivery.',
+      'Contradictory serving claims at the same observation time are unresolved — one side stopping does not prove the other serves; treated as unknown until explicitly re-observed current.',
     )
   if (servingDisplaced)
     notes.push(
