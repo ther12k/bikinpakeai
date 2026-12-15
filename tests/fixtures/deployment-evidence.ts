@@ -3,7 +3,9 @@
 // No real provider data — SHAs are synthetic, provider is "fixture".
 import {
   canonicalEnvironment,
+  type DeploymentConnection,
   type DeploymentObservation,
+  type DeploymentScope,
 } from '../../src/deployment-evidence'
 
 export const NOW = new Date('2026-12-15T12:00:00.000Z')
@@ -14,10 +16,22 @@ export const MERGE = 'd'.repeat(40)
 
 const fresh = '2026-12-15T11:58:00.000Z'
 
+export const SCOPE: DeploymentScope = {
+  provider: 'fixture',
+  project: 'fixture-project',
+  target: 'fixture-target',
+}
+export const CONNECTION: DeploymentConnection = {
+  state: 'connected',
+  sessionId: 'session-1',
+  connectedAt: '2026-12-15T11:45:00.000Z',
+}
+
 export const observation = (
   over: Partial<DeploymentObservation> = {},
 ): DeploymentObservation => ({
-  provider: 'fixture',
+  scope: SCOPE,
+  sessionId: 'session-1',
   deploymentId: 'dep-1',
   environment: canonicalEnvironment('production'),
   state: 'ready',

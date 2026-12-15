@@ -21,9 +21,18 @@
 // - Current serving: only what the provider establishes. A `ready`
 //   deployment is not necessarily serving, and ready is not
 //   application health (health stays unknown here, always).
-// - Freshness: an observation is current evidence only while the
-//   provider connection is live and the observation is recent.
-//   Disconnect makes it historical (stale), never current.
+// - Scope: an observation is evidence only for the explicitly bound
+//   provider project/target it was observed in. An environment label
+//   alone is not provenance; out-of-scope observations are excluded.
+// - Freshness: current evidence only from the live connection
+//   session, observed at/after that session connected, and recent.
+//   Pre-reconnect or prior-session observations are stale history,
+//   however recent; disconnect makes everything historical.
+// - Reduction: observations reduce to the latest record per scoped
+//   deployment before any selection — a newer superseded/not-serving
+//   record revokes an earlier current claim inside its TTL.
+//   Equal-time contradictions and unresolved multiple serving
+//   claims are unknown, never a coin-flip delivery.
 // - Ready to release (the preflight gate) is an input, never derived
 //   from deployment evidence: requiring "release observed" before
 //   authorizing the first release would be circular. Conversely,
@@ -71,12 +80,34 @@ export type RevisionLineage = {
 
 export type LineageStatus = 'none' | 'claimed-unverified' | 'evidenced'
 
+/** Explicit observation scope: which provider project/target this
+ * evidence is about. Labels only — never credentials. The workspace
+ * binds an intended scope; observations from any other scope are
+ * excluded, however good they look. */
+export type DeploymentScope = {
+  provider: string
+  project: string
+  target: string
+}
+
+export const scopesMatch = (a: DeploymentScope, b: DeploymentScope): boolean =>
+  a.provider === b.provider && a.project === b.project && a.target === b.target
+
+/** Connection provenance for freshness: which live session observed
+ * what, and when that session connected (trusted local timing). */
+export type DeploymentConnection = {
+  state: 'connected' | 'disconnected' | 'unknown'
+  sessionId: string | null
+  connectedAt: string | null
+}
+
 /** One provider-reported deployment, normalized provider-neutrally.
  * A future connector (PR #23) maps its API into this shape; nothing
- * provider-specific (tokens, team ids, raw payloads) belongs here. */
+ * provider-specific (tokens, raw payloads) belongs here. */
 export type DeploymentObservation = {
-  /** Provider label only, e.g. "vercel" — never a credential. */
-  provider: string
+  scope: DeploymentScope
+  /** Connection session that produced this observation. */
+  sessionId: string
   /** Provider's deployment identity. */
   deploymentId: string
   environment: DeploymentEnvironment
@@ -194,7 +225,15 @@ const SERVING_REASONS = ['deployment', 'rollback', 'promotion', 'unknown']
 export function validateDeploymentObservation(value: unknown): string[] {
   const errors: string[] = []
   if (!isRecord(value)) return ['observation is not an object']
-  if (!isNonEmpty(value.provider)) errors.push('provider missing')
+  const scope = value.scope
+  if (!isRecord(scope)) {
+    errors.push('scope missing')
+  } else {
+    if (!isNonEmpty(scope.provider)) errors.push('scope.provider missing')
+    if (!isNonEmpty(scope.project)) errors.push('scope.project missing')
+    if (!isNonEmpty(scope.target)) errors.push('scope.target missing')
+  }
+  if (!isNonEmpty(value.sessionId)) errors.push('sessionId missing')
   if (!isNonEmpty(value.deploymentId)) errors.push('deploymentId missing')
   if (!STATES.includes(value.state as DeploymentState))
     errors.push('state not in contract')
@@ -306,10 +345,17 @@ export type DeploymentReconciliation = {
   releaseRecord: ReleaseRecordDimension
   acceptedRevisionSha: string | null
   intendedEnvironment: DeploymentEnvironment
+  /** Explicitly bound provider project/target (null = unbound; then
+   * no observation can establish anything). */
+  intendedScope: DeploymentScope | null
   /** The observation the dimensions below describe (null = none). */
   observation: DeploymentObservation | null
   /** Observations rejected by validation — counted, never used. */
   invalidObservations: number
+  /** Valid observations from another scope — excluded, never used. */
+  outOfScopeObservations: number
+  /** Deployments/claims in unresolved contradiction — unknown. */
+  conflictingObservations: number
   environmentMatch: 'intended' | 'different' | 'unknown'
   correlation: RevisionCorrelation
   lineage: LineageStatus
@@ -333,16 +379,79 @@ const short = (sha: string | null | undefined) =>
 
 function freshnessOf(
   observation: DeploymentObservation,
-  connection: 'connected' | 'disconnected' | 'unknown',
+  connection: DeploymentConnection,
   now: Date,
   freshnessMs: number,
 ): ObservationFreshness {
-  if (connection === 'disconnected') return 'stale'
-  if (connection === 'unknown') return 'unknown'
+  if (connection.state === 'disconnected') return 'stale'
+  if (connection.state === 'unknown') return 'unknown'
+  // Trusted timing: only this live session, observed at/after it
+  // connected, counts as current. A prior session's record — or one
+  // predating reconnect — is stale history even inside the TTL.
+  if (
+    !connection.sessionId ||
+    observation.sessionId !== connection.sessionId ||
+    !isIso(connection.connectedAt) ||
+    Date.parse(observation.observedAt) < Date.parse(connection.connectedAt)
+  )
+    return 'stale'
   const age = now.getTime() - Date.parse(observation.observedAt)
   if (age < -CLOCK_SKEW_MS) return 'unknown'
   return age <= freshnessMs ? 'current' : 'stale'
 }
+
+/** Material identity of a record for equal-time contradiction checks. */
+const materialOf = (o: DeploymentObservation) =>
+  JSON.stringify([
+    o.environment.kind,
+    o.environment.name.toLowerCase(),
+    o.state,
+    o.serving,
+    o.servingReason,
+    o.sourceRevision.sha?.toLowerCase() ?? null,
+    o.supersededByDeploymentId,
+  ])
+
+/** Reduce to the latest record per scoped deployment BEFORE any
+ * selection (Dot PR #22 P1): a newer superseded/not-serving record
+ * revokes an earlier current claim. Equal-time records that
+ * materially disagree mark the deployment conflicted (state and
+ * serving unknown) instead of picking a winner. */
+function reduceObservations(valid: DeploymentObservation[]): {
+  reduced: DeploymentObservation[]
+  conflicted: Set<string>
+} {
+  const groups = new Map<string, DeploymentObservation[]>()
+  for (const o of valid) {
+    const key = [
+      o.scope.provider,
+      o.scope.project,
+      o.scope.target,
+      o.deploymentId,
+    ].join('\u0000')
+    const group = groups.get(key)
+    if (group) group.push(o)
+    else groups.set(key, [o])
+  }
+  const reduced: DeploymentObservation[] = []
+  const conflicted = new Set<string>()
+  for (const [key, group] of groups) {
+    const latestAt = Math.max(...group.map((o) => Date.parse(o.observedAt)))
+    const latest = group.filter((o) => Date.parse(o.observedAt) === latestAt)
+    if (new Set(latest.map(materialOf)).size > 1) {
+      conflicted.add(key)
+      reduced.push({ ...latest[0], state: 'unknown', serving: 'unknown' })
+    } else {
+      reduced.push(latest[0])
+    }
+  }
+  return { reduced, conflicted }
+}
+
+const scopedKey = (o: DeploymentObservation) =>
+  [o.scope.provider, o.scope.project, o.scope.target, o.deploymentId].join(
+    '\u0000',
+  )
 
 /** Reconcile the accepted revision + intended environment against
  * provider observations. Pure: callers supply observations and the
@@ -352,8 +461,10 @@ export function reconcileDeployment(input: {
   releaseRecord: ReleaseRecordDimension
   acceptedRevisionSha: string | null
   intendedEnvironment: DeploymentEnvironment
+  /** Explicit provider project/target binding; null = unbound. */
+  intendedScope: DeploymentScope | null
   observations: unknown[]
-  connection: 'connected' | 'disconnected' | 'unknown'
+  connection: DeploymentConnection
   now?: Date
   freshnessMs?: number
 }): DeploymentReconciliation {
@@ -364,29 +475,60 @@ export function reconcileDeployment(input: {
     if (isDeploymentObservation(candidate)) valid.push(candidate)
     else invalidObservations++
   }
+  // Scope first: only the explicitly bound provider project/target
+  // is evidence. Everything else is excluded and counted.
+  const inScope = input.intendedScope
+    ? valid.filter((o) => scopesMatch(o.scope, input.intendedScope!))
+    : []
+  const outOfScopeObservations = valid.length - inScope.length
+  // Then reduce to latest-per-deployment so a newer revocation
+  // (superseded/not-serving) beats a historical current claim.
+  const { reduced, conflicted } = reduceObservations(inScope)
   const byRecency = (a: DeploymentObservation, b: DeploymentObservation) =>
     Date.parse(b.observedAt) - Date.parse(a.observedAt)
-  const intended = valid.filter((o) =>
+  const intended = reduced.filter((o) =>
     environmentsMatch(o.environment, input.intendedEnvironment),
   )
+  // Unresolved multiple serving claims: distinct deployments tied as
+  // latest current-serving in the intended environment. A strictly
+  // newer current claim resolves older ones (the pointer moved);
+  // a tie does not resolve — that is unknown, not a coin flip.
+  const currentClaims = intended.filter((o) => o.serving === 'current')
+  const latestClaimAt = currentClaims.length
+    ? Math.max(...currentClaims.map((o) => Date.parse(o.observedAt)))
+    : null
+  const tiedClaims =
+    latestClaimAt === null
+      ? []
+      : currentClaims.filter(
+          (o) => Date.parse(o.observedAt) === latestClaimAt,
+        )
+  const servingConflict = tiedClaims.length > 1
   // Prefer the provider-established current-serving deployment in the
   // intended environment; then the freshest intended observation;
   // only then fall back to another environment (e.g. preview), which
   // is reported as exactly that — never as production.
   const observation =
-    intended
-      .filter((o) => o.serving === 'current')
-      .sort(byRecency)[0] ??
-    intended.sort(byRecency)[0] ??
-    valid.sort(byRecency)[0] ??
+    [...currentClaims].sort(byRecency)[0] ??
+    [...intended].sort(byRecency)[0] ??
+    [...reduced].sort(byRecency)[0] ??
     null
+  const observationConflicted =
+    observation !== null &&
+    (conflicted.has(scopedKey(observation)) ||
+      (servingConflict && tiedClaims.includes(observation)))
+  const conflictingObservations =
+    conflicted.size + (servingConflict ? tiedClaims.length : 0)
 
   const base = {
     readyToRelease: input.readyToRelease,
     releaseRecord: input.releaseRecord,
     acceptedRevisionSha: input.acceptedRevisionSha,
     intendedEnvironment: input.intendedEnvironment,
+    intendedScope: input.intendedScope,
     invalidObservations,
+    outOfScopeObservations,
+    conflictingObservations,
     applicationHealth: 'unknown' as const,
   }
   if (!observation) {
@@ -408,6 +550,13 @@ export function reconcileDeployment(input: {
           : 'Not ready to release, and no deployment has been observed either.',
         ...(invalidObservations
           ? [`${invalidObservations} malformed observation(s) were rejected, not used.`]
+          : []),
+        ...(outOfScopeObservations
+          ? [
+              input.intendedScope
+                ? `${outOfScopeObservations} observation(s) from another provider project/target were excluded — not evidence for the bound scope.`
+                : `${outOfScopeObservations} observation(s) ignored: no provider project/target is bound, so none of them is provenance.`,
+            ]
           : []),
       ],
     }
@@ -431,6 +580,7 @@ export function reconcileDeployment(input: {
     input.freshnessMs ?? DEPLOYMENT_FRESHNESS_MS,
   )
   const releaseObserved =
+    !observationConflicted &&
     observation.state === 'ready' &&
     environmentMatch === 'intended' &&
     observation.serving === 'current' &&
@@ -450,7 +600,7 @@ export function reconcileDeployment(input: {
     notes.push(
       'A merge/squash lineage is claimed without evidence; it does not make this an exact revision match.',
     )
-  const supersededExact = valid.find(
+  const supersededExact = reduced.find(
     (o) =>
       o !== observation &&
       o.serving === 'superseded' &&
@@ -466,11 +616,22 @@ export function reconcileDeployment(input: {
     notes.push(
       `${invalidObservations} malformed observation(s) were rejected, not used.`,
     )
+  if (outOfScopeObservations)
+    notes.push(
+      `${outOfScopeObservations} observation(s) from another provider project/target were excluded.`,
+    )
+  if (observationConflicted)
+    notes.push(
+      'Contradictory serving claims at the same observation time are unresolved — treated as unknown, never as delivery.',
+    )
 
   const envName = input.intendedEnvironment.name
   let verdict: DeploymentVerdict
   let headline: string
-  if (freshness === 'stale') {
+  if (observationConflicted) {
+    verdict = 'unknown'
+    headline = `${envName} serving state is contradictory in the latest observations — cannot establish what is serving.`
+  } else if (freshness === 'stale') {
     verdict = 'stale'
     headline = `Last ${observation.environment.name} observation is stale (${observation.observedAt}) — reconnect to re-observe before trusting it as current.`
   } else if (environmentMatch === 'different') {

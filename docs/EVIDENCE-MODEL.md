@@ -262,7 +262,10 @@ production deployment; the record shows who/what reported it.
 
 Provider-neutral architecture before any deployment connector
 (Vercel read-only observation is PR #23). `src/deployment-evidence.ts`
-defines a `DeploymentObservation` — provider label, deployment id,
+defines a `DeploymentObservation` — explicit scope (provider +
+project + target; the workspace binds an intended scope and
+out-of-scope observations are excluded, an environment label alone
+is not provenance), observing connection session, deployment id,
 environment (preview / staging / production / custom name),
 `DeploymentState` (queued / building / ready / failed / cancelled /
 unknown), provider-reported source revision (full SHA or explicitly
@@ -283,11 +286,17 @@ merge/squash commit is a different revision whose lineage is a
 separate evidence-requiring dimension, never silently exact),
 environment match (preview is never production), current serving
 (provider-established only; ready does not imply serving), freshness
-(disconnect or age makes an observation stale history, unknown
-connection establishes nothing), and application health (always
+(only the live connection session, observed at/after it connected,
+within TTL — prior-session/pre-reconnect records and disconnects are
+stale history, unknown connection establishes nothing), and
+application health (always
 unknown — ready is not health). `acceptedRevisionDelivered` is true
 only for a fresh, ready, currently-serving deployment in the
-intended environment whose revision correlates exact. The Deploy
+intended environment whose revision correlates exact. Observations
+reduce to the latest record per scoped deployment before selection,
+so a newer superseded/not-serving record revokes a historical
+current claim inside its TTL; equal-time contradictions and tied
+multiple serving claims are unknown, never delivery. The Deploy
 stage renders these as separate rows with no global verdict color.
 Regression fixtures for the eight scenarios (exact intended,
 different SHA, preview-as-production, missing revision, superseded

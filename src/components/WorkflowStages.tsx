@@ -87,7 +87,9 @@ import {
 import {
   environmentFromLabel,
   reconcileDeployment,
+  type DeploymentConnection,
   type DeploymentReconciliation,
+  type DeploymentScope,
 } from '../deployment-evidence'
 
 export type { Release }
@@ -1556,12 +1558,14 @@ function DeploymentEvidencePanel({
     {
       label: 'Deployment observed',
       value: obs
-        ? `${obs.provider} · ${obs.state} · ${obs.environment.name}`
+        ? `${obs.scope.provider}/${obs.scope.project} · ${obs.state} · ${obs.environment.name}`
         : 'Not observed',
       tone: obs ? 'purple' : 'amber',
       detail: obs
-        ? `Deployment ${obs.deploymentId}, observed ${obs.observedAt}.`
-        : 'No deployment provider is connected yet.',
+        ? `Deployment ${obs.deploymentId} in ${obs.scope.provider} project ${obs.scope.project} target ${obs.scope.target}, observed ${obs.observedAt}.`
+        : r.intendedScope
+          ? `Bound to ${r.intendedScope.provider} project ${r.intendedScope.project} target ${r.intendedScope.target}; nothing observed there yet.`
+          : 'No provider project/target is bound yet — an environment label alone is not provenance.',
     },
     {
       label: 'Revision correlation',
@@ -1618,7 +1622,7 @@ function DeploymentEvidencePanel({
         <ShieldCheck size={15} />
         <h2>Deployment evidence</h2>
         <span className="small-tag amber" title="Provider-neutral contract; no deployment provider connected yet">
-          {obs ? obs.provider : 'No provider'}
+          {obs ? obs.scope.provider : r.intendedScope ? r.intendedScope.provider : 'No provider'}
         </span>
       </div>
       <div className="deployment-dimensions">
@@ -1658,7 +1662,8 @@ export function DeployWorkspace({
   readyToRelease = false,
   acceptedRevisionSha = null,
   deploymentObservations = [],
-  deploymentConnection = 'unknown',
+  deploymentScope = null,
+  deploymentConnection = { state: 'unknown', sessionId: null, connectedAt: null },
   notify,
 }: Common & {
   evidence?: { repoMatchRequired: boolean; label: string; bindingNote?: string | null }
@@ -1677,7 +1682,9 @@ export function DeployWorkspace({
   acceptedRevisionSha?: string | null
   /** Provider observations (PR #23 connector); empty until then. */
   deploymentObservations?: unknown[]
-  deploymentConnection?: 'connected' | 'disconnected' | 'unknown'
+  /** Explicit provider project/target binding; null = unbound. */
+  deploymentScope?: DeploymentScope | null
+  deploymentConnection?: DeploymentConnection
 }) {
   const [kind, setKind] = useState<ScreenKind>('home')
   const isClinic = template === 'clinic'
@@ -1706,12 +1713,12 @@ export function DeployWorkspace({
             : null,
         }
       : { kind: 'none', version: null, environment: null, revisionSha: null },
-    acceptedRevisionSha:
-      acceptedRevisionSha ??
-      (latestRelease && isRecordedRelease(latestRelease)
-        ? latestRelease.metadata.commit?.sha ?? null
-        : null),
+    // Current accepted revision only (Dot PR #22 P2): never fall
+    // back to an old release record — that revision may no longer
+    // be accepted, and the record is a separate dimension.
+    acceptedRevisionSha,
     intendedEnvironment: environmentFromLabel(environment),
+    intendedScope: deploymentScope,
     observations: deploymentObservations,
     connection: deploymentConnection,
   })

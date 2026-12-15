@@ -9,6 +9,8 @@ import {
 } from '../src/deployment-evidence'
 import {
   ACCEPTED,
+  CONNECTION,
+  SCOPE,
   EARLIER,
   MERGE,
   NOW,
@@ -31,8 +33,9 @@ const reconcile = (
     },
     acceptedRevisionSha: ACCEPTED,
     intendedEnvironment: canonicalEnvironment('production'),
+    intendedScope: SCOPE,
     observations,
-    connection: 'connected',
+    connection: CONNECTION,
     now: NOW,
     ...over,
   })
@@ -121,7 +124,7 @@ describe('eight Astra PR #22 scenarios', () => {
 
   test('stale after disconnect: exact history, not current evidence', () => {
     const r = reconcile(scenarios.staleAfterDisconnect, {
-      connection: 'disconnected',
+      connection: { state: 'disconnected', sessionId: null, connectedAt: null },
     })
     expect(r.verdict).toBe('stale')
     expect(r.freshness).toBe('stale')
@@ -212,7 +215,9 @@ describe('state and serving honesty', () => {
     expect(unknown.releaseObserved).toBe(false)
   })
   test('unknown connection cannot establish current evidence', () => {
-    const r = reconcile(scenarios.exactIntended, { connection: 'unknown' })
+    const r = reconcile(scenarios.exactIntended, {
+      connection: { state: 'unknown', sessionId: null, connectedAt: null },
+    })
     expect(r.freshness).toBe('unknown')
     expect(r.releaseObserved).toBe(false)
     expect(r.acceptedRevisionDelivered).toBe(false)
@@ -289,6 +294,127 @@ describe('observation validation', () => {
   })
 })
 
+describe('Dot PR #22 P1: reduction, revocation, conflicts', () => {
+  const currentExact = observation({
+    observedAt: '2026-12-15T11:56:00.000Z',
+  })
+  const revoked = observation({
+    serving: 'superseded',
+    supersededByDeploymentId: 'dep-other',
+    observedAt: '2026-12-15T11:59:00.000Z',
+  })
+  test('newer revocation beats historical current inside TTL, any order', () => {
+    for (const list of [
+      [currentExact, revoked],
+      [revoked, currentExact],
+    ]) {
+      const r = reconcile(list)
+      expect(r.observation?.serving).toBe('superseded')
+      expect(r.verdict).toBe('superseded')
+      expect(r.releaseObserved).toBe(false)
+      expect(r.acceptedRevisionDelivered).toBe(false)
+    }
+    const notServing = reconcile([
+      currentExact,
+      observation({
+        serving: 'not-serving',
+        observedAt: '2026-12-15T11:59:00.000Z',
+      }),
+    ])
+    expect(notServing.verdict).toBe('not-serving')
+    expect(notServing.acceptedRevisionDelivered).toBe(false)
+  })
+  test('equal-time contradiction for one deployment is unknown', () => {
+    const r = reconcile([
+      observation({ observedAt: '2026-12-15T11:58:00.000Z' }),
+      observation({
+        serving: 'not-serving',
+        observedAt: '2026-12-15T11:58:00.000Z',
+      }),
+    ])
+    expect(r.verdict).toBe('unknown')
+    expect(r.conflictingObservations).toBeGreaterThan(0)
+    expect(r.releaseObserved).toBe(false)
+    expect(r.acceptedRevisionDelivered).toBe(false)
+  })
+  test('multiple tied serving claims are unknown; newer claim resolves', () => {
+    const tied = reconcile([
+      observation({ deploymentId: 'dep-a' }),
+      observation({
+        deploymentId: 'dep-b',
+        sourceRevision: { sha: OTHER, branch: 'main' },
+      }),
+    ])
+    expect(tied.verdict).toBe('unknown')
+    expect(tied.acceptedRevisionDelivered).toBe(false)
+    const resolved = reconcile([
+      observation({
+        deploymentId: 'dep-a',
+        observedAt: '2026-12-15T11:50:00.000Z',
+      }),
+      observation({
+        deploymentId: 'dep-b',
+        sourceRevision: { sha: OTHER, branch: 'main' },
+        observedAt: '2026-12-15T11:58:00.000Z',
+      }),
+    ])
+    expect(resolved.verdict).toBe('different-revision-serving')
+    expect(resolved.observation?.deploymentId).toBe('dep-b')
+  })
+})
+
+describe('Dot PR #22: scope + trusted freshness + P2', () => {
+  test('out-of-scope exact deployment is excluded, never delivered', () => {
+    const r = reconcile([
+      observation({
+        scope: { provider: 'fixture', project: 'other-project', target: 'fixture-target' },
+      }),
+    ])
+    expect(r.outOfScopeObservations).toBe(1)
+    expect(r.verdict).toBe('not-observed')
+    expect(r.acceptedRevisionDelivered).toBe(false)
+    const unbound = reconcile(scenarios.exactIntended, {
+      intendedScope: null,
+    })
+    expect(unbound.outOfScopeObservations).toBe(1)
+    expect(unbound.acceptedRevisionDelivered).toBe(false)
+  })
+  test('prior-session / pre-reconnect observation is stale inside TTL', () => {
+    const priorSession = reconcile([
+      observation({ sessionId: 'session-0' }),
+    ])
+    expect(priorSession.freshness).toBe('stale')
+    expect(priorSession.acceptedRevisionDelivered).toBe(false)
+    const preReconnect = reconcile(scenarios.exactIntended, {
+      connection: {
+        state: 'connected',
+        sessionId: 'session-1',
+        connectedAt: '2026-12-15T11:59:30.000Z',
+      },
+    })
+    expect(preReconnect.freshness).toBe('stale')
+    expect(preReconnect.acceptedRevisionDelivered).toBe(false)
+  })
+  test('P2: null accepted SHA + recorded release + matching evidence stays unknown', () => {
+    const r = reconcile(scenarios.exactIntended, {
+      acceptedRevisionSha: null,
+    })
+    expect(r.releaseRecord.kind).toBe('recorded')
+    expect(r.correlation).toBe('unknown')
+    expect(r.acceptedRevisionDelivered).toBe(false)
+  })
+  test('scope/session are required by validation', () => {
+    expect(
+      validateDeploymentObservation({ ...observation(), scope: undefined })
+        .length,
+    ).toBeGreaterThan(0)
+    expect(
+      validateDeploymentObservation({ ...observation(), sessionId: '' })
+        .length,
+    ).toBeGreaterThan(0)
+  })
+})
+
 describe('Deploy UI dimensions (source contract)', () => {
   test('panel shows dimensions separately, no global green verdict', async () => {
     const ui = await Bun.file(
@@ -309,5 +435,7 @@ describe('Deploy UI dimensions (source contract)', () => {
     // The delivered row must not reuse the green success tag styling
     // as a blanket verdict for the whole stage.
     expect(ui).not.toContain('deployment-verdict green')
+    // P2: accepted revision must not fall back to release metadata.
+    expect(ui).not.toContain('acceptedRevisionSha ??')
   })
 })
