@@ -1010,3 +1010,140 @@
     font-size: 11px;
   }
 }
+
+/* Optional BYOK spec assistant (PR #25) */
+.spec-assistant {
+  border-top: 1px solid #e9e4ef;
+  background: #fff;
+  min-width: 0;
+}
+.spec-assistant-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 9px 16px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4c3a63;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+.spec-assistant-hint {
+  margin-left: auto;
+  font-weight: 400;
+  font-size: 10px;
+  color: #aa9ab4;
+}
+.spec-assistant-body {
+  padding: 0 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.spec-assistant-copy,
+.spec-assistant-note {
+  font-size: 11px;
+  line-height: 1.55;
+  color: #6d5f7d;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.spec-assistant-note { font-size: 10px; color: #9787a8; }
+.spec-assistant-keyrow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.spec-assistant-keyrow label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4c3a63;
+}
+.spec-assistant-keyrow input {
+  flex: 1 1 180px;
+  min-width: 0;
+  padding: 6px 9px;
+  font-size: 11px;
+  border: 1px solid #ddd2ec;
+  border-radius: 8px;
+}
+.spec-assistant-keyrow .spec-assistant-note { flex-basis: 100%; }
+.spec-assistant-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+  color: #6d5f7d;
+}
+.spec-assistant-context {
+  max-height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: #faf8fd;
+  border: 1px solid #e9e4ef;
+  border-radius: 8px;
+  color: #4c3a63;
+}
+.spec-assistant-preview details summary {
+  font-size: 10px;
+  color: #9787a8;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.spec-assistant-error {
+  font-size: 11px;
+  color: #a03d3d;
+  margin: 0;
+}
+.spec-assistant-results h4 {
+  font-size: 11px;
+  margin: 6px 0 4px;
+  color: #4c3a63;
+}
+.spec-assistant-results ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.spec-assistant-results li {
+  border: 1px solid #e9e4ef;
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.spec-assistant-results li p {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #4c3a63;
+  margin: 0 0 4px;
+  overflow-wrap: anywhere;
+}
+.spec-assistant-criterion { font-weight: 600; }
+.spec-assistant-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.spec-assistant-status {
+  font-size: 10px;
+  text-transform: capitalize;
+  color: #9787a8;
+}
