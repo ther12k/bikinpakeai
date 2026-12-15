@@ -31,6 +31,8 @@ export type GithubObservation = {
    * bound repo has no parseable GitHub origin remote. */
   localRemoteMatched: boolean | null
   pullRequests: { number: number; state: string }[]
+  /** Branches whose head is exactly this commit on GitHub. */
+  branches: string[]
   ci: {
     state: GithubCiState
     total: number
@@ -40,6 +42,9 @@ export type GithubObservation = {
     cancelled: number
     unknown: number
     checks: GithubCheck[]
+    /** True when GitHub reported more check-runs than could be
+     * fetched: the summary is partial and can never read success. */
+    incomplete: boolean
   }
   observedAt: string
 }
@@ -71,7 +76,9 @@ export function parseGithubRemote(url: unknown): string | null {
 const CHECK_FAILURES = new Set([
   'failure', 'timed_out', 'action_required', 'startup_failure',
 ])
-const CHECK_PASSED = new Set(['success', 'neutral', 'skipped'])
+// Only an actual success passes: skipped/neutral checks did not
+// verify anything and classify as unknown, never passed (Dot P2).
+const CHECK_PASSED = new Set(['success'])
 
 /** Classify one GitHub check-run. Unfinished = pending; an
  * unrecognized conclusion = unknown, never passed. */
@@ -94,8 +101,9 @@ export function classifyCheckRun(run: {
 export function summarizeCi(
   checkRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[],
   combinedStatus?: { state?: unknown; total_count?: unknown } | null,
+  incomplete = false,
 ): GithubObservation['ci'] {
-  const checks: GithubCheck[] = checkRuns.slice(0, 100).map((run) => ({
+  const allChecks: GithubCheck[] = checkRuns.map((run) => ({
     name:
       typeof run.name === 'string' && run.name
         ? run.name.slice(0, 120)
@@ -109,7 +117,7 @@ export function summarizeCi(
       : 0
   if (legacyTotal > 0) {
     const state = combinedStatus?.state
-    checks.push({
+    allChecks.push({
       name: 'commit status (legacy)',
       state:
         state === 'success'
@@ -121,14 +129,15 @@ export function summarizeCi(
               : 'unknown',
     })
   }
-  const count = (s: GithubCiState) => checks.filter((c) => c.state === s).length
+  const checks = allChecks.slice(0, 100)
+  const count = (s: GithubCiState) => allChecks.filter((c) => c.state === s).length
   const passed = count('success')
   const failed = count('failure')
   const pending = count('pending')
   const cancelled = count('cancelled')
   const unknown = count('unknown')
   const state: GithubCiState =
-    checks.length === 0
+    allChecks.length === 0 && !incomplete
       ? 'missing'
       : failed > 0
         ? 'failure'
@@ -136,18 +145,19 @@ export function summarizeCi(
           ? 'pending'
           : cancelled > 0
             ? 'cancelled'
-            : unknown > 0
+            : unknown > 0 || incomplete
               ? 'unknown'
               : 'success'
   return {
     state,
-    total: checks.length,
+    total: allChecks.length,
     passed,
     failed,
     pending,
     cancelled,
     unknown,
     checks,
+    incomplete,
   }
 }
 
@@ -177,6 +187,12 @@ export function validateGithubObservation(
   if (o.localRemoteMatched !== null && typeof o.localRemoteMatched !== 'boolean')
     return null
   if (!Array.isArray(o.pullRequests) || o.pullRequests.length > 20) return null
+  if (
+    !Array.isArray(o.branches) ||
+    o.branches.length > 20 ||
+    !o.branches.every((b) => typeof b === 'string' && b.length <= 255)
+  )
+    return null
   for (const pr of o.pullRequests) {
     if (!pr || typeof pr !== 'object') return null
     const p = pr as Record<string, unknown>
@@ -199,12 +215,18 @@ export function validateGithubObservation(
   // Internal consistency: counts must agree with the check list, and
   // 'success' requires at least one check, all passed.
   const checks = ci.checks as GithubCheck[]
-  if (ci.total !== checks.length) return null
-  if (ci.passed !== checks.filter((c) => c.state === 'success').length)
+  if ((ci.total as number) < checks.length) return null
+  if (
+    (ci.passed as number) + (ci.failed as number) + (ci.pending as number) +
+      (ci.cancelled as number) + (ci.unknown as number) !==
+    ci.total
+  )
     return null
-  if (ci.state === 'success' && (checks.length === 0 || ci.passed !== checks.length))
+  if (ci.state === 'success' && (ci.total === 0 || ci.passed !== ci.total))
     return null
-  if (ci.state === 'missing' && checks.length !== 0) return null
+  if (ci.state === 'missing' && ci.total !== 0) return null
+  if (typeof ci.incomplete !== 'boolean') return null
+  if (ci.incomplete && ci.state === 'success') return null
   return o as unknown as GithubObservation
 }
 

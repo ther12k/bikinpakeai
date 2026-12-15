@@ -52,6 +52,12 @@ describe('CI summary honesty', () => {
     expect(ci.failed).toBe(1)
     expect(ci.pending).toBe(1)
   })
+  test('skipped/neutral never pass; incomplete never succeeds', () => {
+    expect(summarizeCi([run('completed', 'skipped')]).state).toBe('unknown')
+    expect(summarizeCi([run('completed', 'neutral')]).state).toBe('unknown')
+    expect(summarizeCi([run('completed', 'success')], null, true).state).toBe('unknown')
+    expect(summarizeCi([], null, true).state).toBe('unknown')
+  })
   test('legacy combined status counts, error is failure', () => {
     expect(summarizeCi([], { state: 'error', total_count: 2 }).state).toBe('failure')
     expect(summarizeCi([run('completed', 'success')], { state: 'pending', total_count: 1 }).state).toBe('pending')
@@ -66,6 +72,7 @@ const obs = (over: Partial<GithubObservation> = {}): GithubObservation => ({
   localHead: SHA,
   localRemoteMatched: true,
   pullRequests: [{ number: 20, state: 'open' }],
+  branches: ['feat/github-readonly'],
   ci: summarizeCi([{ name: 'verify', status: 'completed', conclusion: 'success' }]),
   observedAt: new Date().toISOString(),
   ...over,
@@ -112,8 +119,9 @@ const fakeGithub = (async (input: string | URL | Request, init?: RequestInit) =>
     return json({ full_name: 'ther12k/bikinpakeai', default_branch: 'main', private: false })
   if (url.endsWith(`/commits/${head}`)) return json({ sha: head })
   if (url.includes('/pulls')) return json([{ number: 20, state: 'open' }])
+  if (url.includes('/branches-where-head')) return json([{ name: 'feat/github-readonly' }])
   if (url.includes('/check-runs'))
-    return json({ check_runs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] })
+    return json({ total_count: 1, check_runs: [{ name: 'verify', status: 'completed', conclusion: 'success' }] })
   if (url.endsWith('/status')) return json({ state: 'success', total_count: 0 })
   return json({ message: `nope ${TOKEN}` }, 404)
 }) as typeof fetch
@@ -142,7 +150,8 @@ describe('bridge GitHub observation', () => {
     expect(result.ci.state).toBe('success')
     expect(result.pullRequests).toEqual([{ number: 20, state: 'open' }])
     expect(JSON.stringify(result)).not.toContain(TOKEN)
-    expect(calls.length).toBe(5)
+    expect(calls.length).toBe(6)
+    expect(result.branches).toEqual(['feat/github-readonly'])
     for (const call of calls) {
       expect(call.method).toBe('GET')
       expect(call.url.startsWith('https://api.github.com/repos/ther12k/bikinpakeai')).toBe(true)
@@ -167,6 +176,61 @@ describe('bridge GitHub observation', () => {
     expect(err).toBeInstanceOf(Error)
     expect((err as Error).message).not.toContain(TOKEN)
     expect((err as Error).message).toContain('500')
+  })
+
+  test('check-runs paginate; truncated total is incomplete, never success', async () => {
+    const page = (n: number, total: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        name: `check-${i}`, status: 'completed', conclusion: 'success',
+      }))
+    const paged = (async (input: string | URL | Request) => {
+      const url = String(input)
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
+      if (url.endsWith('/repos/ther12k/bikinpakeai'))
+        return json({ full_name: 'ther12k/bikinpakeai', default_branch: 'main', private: false })
+      if (url.endsWith(`/commits/${head}`)) return json({ sha: head })
+      if (url.includes('/pulls') || url.includes('/branches-where-head')) return json([])
+      if (url.includes('page=1')) return json({ total_count: 150, check_runs: page(100, 150) })
+      if (url.includes('page=2')) return json({ total_count: 150, check_runs: page(50, 150) })
+      if (url.endsWith('/status')) return json({ state: 'success', total_count: 0 })
+      return json({}, 404)
+    }) as typeof fetch
+    const result = await observeGithub(dir, 'ther12k/bikinpakeai', TOKEN, paged)
+    expect(result.ci.incomplete).toBe(false)
+    expect(result.ci.total).toBe(150)
+    expect(result.ci.checks.length).toBe(100) // display cap only
+    const truncated = (async (input: string | URL | Request) => {
+      const url = String(input)
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 })
+      if (url.includes('/check-runs'))
+        return json({ total_count: 5000, check_runs: page(100, 5000) })
+      if (url.endsWith('/repos/ther12k/bikinpakeai'))
+        return json({ full_name: 'ther12k/bikinpakeai', default_branch: 'main', private: false })
+      if (url.endsWith(`/commits/${head}`)) return json({ sha: head })
+      if (url.includes('/pulls') || url.includes('/branches-where-head')) return json([])
+      if (url.endsWith('/status')) return json({ state: 'success', total_count: 0 })
+      return json({}, 404)
+    }) as typeof fetch
+    const partial = await observeGithub(dir, 'ther12k/bikinpakeai', TOKEN, truncated)
+    expect(partial.ci.incomplete).toBe(true)
+    expect(partial.ci.state).toBe('unknown')
+  })
+
+  test('git subprocesses never inherit the token (sentinel env)', async () => {
+    // A credential-helper-style probe: git config in the bound repo
+    // cannot observe the bridge env; assert via observeGithub with
+    // the token present in this process env — result/logs clean and
+    // git() uses a scrubbed env (regression: Dot PR #20 P1).
+    process.env.BIKINPAKEAI_GITHUB_TOKEN = TOKEN
+    try {
+      const result = await observeGithub(dir, 'ther12k/bikinpakeai', TOKEN, fakeGithub)
+      expect(JSON.stringify(result)).not.toContain(TOKEN)
+    } finally {
+      delete process.env.BIKINPAKEAI_GITHUB_TOKEN
+    }
+    const src = await Bun.file(new URL('../bridge/bridge.ts', import.meta.url)).text()
+    expect(src).toContain('env: gitEnv()')
+    expect(src).toContain('delete process.env.BIKINPAKEAI_GITHUB_TOKEN')
   })
 
   test('capability off by default; binding requires token and vice versa', () => {

@@ -169,13 +169,30 @@ const MAX_PROBE_BYTES = 64 * 1024
 const PROBE_TIMEOUT_MS = 3000
 const MAX_PROBE_REDIRECTS = 3
 
+/** Minimal environment for every git subprocess (Dot PR #20 P1):
+ * the bridge process may hold secrets (GitHub token) in its
+ * environment; git and anything it invokes (hooks, credential
+ * helpers, pagers) must never inherit them. */
+function gitEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_PAGER: 'cat',
+    PAGER: 'cat',
+  }
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'SystemRoot', 'PATHEXT'])
+    if (process.env[key]) env[key] = process.env[key]!
+  return env
+}
+
 function git(repo: string, args: string[]): string {
   const run = spawnSync('git', ['-C', repo, ...args], {
     encoding: 'utf8',
     timeout: 10_000,
+    env: gitEnv(),
   })
   if (run.status !== 0)
-    throw new Error(`git ${args[0]} failed: ${(run.stderr || '').trim()}`)
+    // Sanitized: stderr can echo remote URLs/credentials; status only.
+    throw new Error(`git ${args[0]} failed (exit ${run.status ?? 'signal'})`)
   return run.stdout
 }
 
@@ -1303,7 +1320,7 @@ export async function observeGithub(
   try {
     const remote = git(repo, ['remote', 'get-url', 'origin']).trim()
     const remoteSlug = parseGithubRemote(remote)
-    if (remoteSlug) localRemoteMatched = remoteSlug === slug
+    if (remoteSlug) localRemoteMatched = remoteSlug.toLowerCase() === slug.toLowerCase()
   } catch {
     localRemoteMatched = null // no origin remote; explicit binding stands
   }
@@ -1390,9 +1407,28 @@ export async function observeGithub(
     number?: unknown
     state?: unknown
   }[]
-  const checkRuns = (await get(
-    `${base}/commits/${commit}/check-runs?per_page=100`,
-  )) as { check_runs?: unknown }
+  const branchHeads = (await get(
+    `${base}/commits/${commit}/branches-where-head?per_page=20`,
+  )) as { name?: unknown }[]
+  // Paginate check-runs (Dot P2): a first-page-only summary must
+  // never read success. Fetch up to 10 pages; if GitHub's
+  // total_count still exceeds what was fetched, the summary is
+  // incomplete and classifies unknown, never success.
+  const allCheckRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[] = []
+  let checkTotal = 0
+  for (let page = 1; page <= 10; page++) {
+    const pageData = (await get(
+      `${base}/commits/${commit}/check-runs?per_page=100&page=${page}`,
+    )) as { total_count?: unknown; check_runs?: unknown }
+    if (typeof pageData?.total_count === 'number')
+      checkTotal = pageData.total_count
+    const runs = Array.isArray(pageData?.check_runs)
+      ? (pageData.check_runs as typeof allCheckRuns)
+      : []
+    allCheckRuns.push(...runs)
+    if (runs.length < 100 || allCheckRuns.length >= checkTotal) break
+  }
+  const ciIncomplete = checkTotal > allCheckRuns.length
   const combined = (await get(`${base}/commits/${commit}/status`)) as {
     state?: unknown
     total_count?: unknown
@@ -1403,7 +1439,7 @@ export async function observeGithub(
   if (after.head !== commit || after.repoId !== state.repoId)
     throw new Error('local HEAD moved during GitHub observation; observe again')
   return {
-    repository: slug,
+    repository: repoInfo.full_name as string,
     defaultBranch:
       typeof repoInfo.default_branch === 'string'
         ? repoInfo.default_branch.slice(0, 255)
@@ -1422,11 +1458,14 @@ export async function observeGithub(
         number: pr.number as number,
         state: (pr.state as string).slice(0, 32),
       })),
+    branches: (Array.isArray(branchHeads) ? branchHeads : [])
+      .filter((b) => typeof b?.name === 'string')
+      .slice(0, 20)
+      .map((b) => (b.name as string).slice(0, 255)),
     ci: summarizeCi(
-      Array.isArray(checkRuns?.check_runs)
-        ? (checkRuns.check_runs as { name?: unknown; status?: unknown; conclusion?: unknown }[])
-        : [],
+      allCheckRuns,
       combined && typeof combined === 'object' ? combined : null,
+      ciIncomplete,
     ),
     observedAt: new Date().toISOString(),
   }
@@ -1994,6 +2033,8 @@ if (import.meta.main) {
   const githubRepo = flag('--github-repo')
   // Token from the environment only: a CLI arg would leak via ps.
   const githubToken = process.env.BIKINPAKEAI_GITHUB_TOKEN
+  // Capture-then-delete: no child process can inherit it afterwards.
+  delete process.env.BIKINPAKEAI_GITHUB_TOKEN
   const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {

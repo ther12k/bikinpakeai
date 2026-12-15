@@ -751,7 +751,7 @@ export function useBridgeConnection(
         throw new Error('Bridge returned a malformed GitHub observation — treated as no evidence.')
       // Must echo the operator binding + exact local HEAD requested.
       if (
-        observation.repository !== repo.capabilities?.githubRepo ||
+        observation.repository.toLowerCase() !== (repo.capabilities?.githubRepo ?? '').toLowerCase() ||
         observation.commit.toLowerCase() !== repo.head.toLowerCase() ||
         observation.localHead.toLowerCase() !== repo.head.toLowerCase()
       )
@@ -1180,6 +1180,10 @@ export function BridgePanel({
                         ` (${obs.ci.passed}/${obs.ci.total} passed)`}
                       {obs.ci.state === 'missing' &&
                         ' — no checks reported, not a pass'}
+                      {obs.branches.length > 0 &&
+                        ` · branch ${obs.branches.join(', ')}`}
+                      {obs.ci.incomplete &&
+                        ' · CI list incomplete (partial, not a pass)'}
                       {obs.pullRequests.length > 0 &&
                         ` · PR ${obs.pullRequests.map((pr) => `#${pr.number} ${pr.state}`).join(', ')}`}
                       {` · observed ${new Date(obs.observedAt).toLocaleTimeString()}`}
