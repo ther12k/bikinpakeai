@@ -93,6 +93,11 @@ export type RepoState = {
   /** Watched result file metadata (slice 2 bridges). */
   resultFile?: ResultFileMeta
   resultVersion?: number
+  /** Operator-authorized capabilities (PR #18). Absent on older
+   * bridges = read-only; pairing never grants handoff write. */
+  capabilities?: { handoffWrite: boolean }
+  /** Existing handoff files at the repo root, for write preview. */
+  handoffFiles?: ResultFileMeta[]
   observedAt: string
 }
 
