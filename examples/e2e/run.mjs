@@ -1,0 +1,274 @@
+// End-to-end scenario: Planning -> Tasks -> Design -> Development ->
+// Testing -> Deploy, against the shipped single-file artifact served by the
+// local bridge bound to a throwaway git repo. Fully offline: the worker
+// fixture below is inline (originally written by gpt-6-luna via CCS from a
+// gpt-6.2-sol design, 2026-12-15); no API key, no network beyond loopback.
+//
+// Usage: bun run build && bun run e2e
+// Overrides (env):
+//   E2E_REPO          repo root (default: two levels up from this file)
+//   E2E_OUTPUT_DIR    screenshots + report (default: examples/e2e/output)
+//   E2E_PORT          bridge port (default: an OS-assigned free port)
+//   E2E_CHROMIUM_PATH Chromium executable (default: playwright-core lookup,
+//                     then ~/.cache/ms-playwright chromium builds)
+//   E2E_SKIP_SHOTS=1  skip screenshots (assertions still run)
+// Exit code is nonzero if any stage assertion fails.
+import { chromium } from 'playwright-core'
+import { spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const repo = process.env.E2E_REPO ? path.resolve(process.env.E2E_REPO) : path.resolve(here, '..', '..')
+const outputDir = process.env.E2E_OUTPUT_DIR ? path.resolve(process.env.E2E_OUTPUT_DIR) : path.join(here, 'output')
+const skipShots = process.env.E2E_SKIP_SHOTS === '1'
+fs.mkdirSync(outputDir, { recursive: true })
+
+const artifact = path.join(repo, 'dist/index.html')
+if (!fs.existsSync(artifact)) {
+  console.error(`Missing ${artifact} — run "bun run build" first.`)
+  process.exit(2)
+}
+
+const stages = []
+const record = (stage, pass, note) => {
+  stages.push({ stage, pass, note })
+  console.log(pass ? 'PASS' : 'FAIL', stage, note)
+}
+
+async function freePort() {
+  if (process.env.E2E_PORT) return Number(process.env.E2E_PORT)
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.once('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const { port } = srv.address()
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+function chromiumPath() {
+  if (process.env.E2E_CHROMIUM_PATH) return process.env.E2E_CHROMIUM_PATH
+  try {
+    const p = chromium.executablePath()
+    if (p && fs.existsSync(p)) return p
+  } catch { /* fall through to cache scan */ }
+  const cache = path.join(os.homedir(), '.cache/ms-playwright')
+  if (fs.existsSync(cache)) {
+    for (const entry of fs.readdirSync(cache).sort().reverse()) {
+      for (const rel of ['chrome-linux64/chrome', 'chrome-linux/chrome', 'chrome-mac/Chromium.app/Contents/MacOS/Chromium']) {
+        const candidate = path.join(cache, entry, rel)
+        if (entry.startsWith('chromium') && fs.existsSync(candidate)) return candidate
+      }
+    }
+  }
+  return undefined // let playwright-core raise its own clear error
+}
+
+// Inline worker fixture (offline, no API key).
+const FIXTURE = {
+  'src/greet.mjs': `export function greet(name = '') {
+  const trimmedName = name.trim();
+  return trimmedName ? \`Hello, \${trimmedName}!\` : 'Hello, world!';
+}
+`,
+  'test/greet.test.mjs': `import test from 'node:test';
+import assert from 'node:assert/strict';
+import { greet } from '../src/greet.mjs';
+
+test('greets a name', () => {
+  assert.equal(greet('Ada'), 'Hello, Ada!');
+});
+
+test('trims whitespace around a name', () => {
+  assert.equal(greet('  Ada  '), 'Hello, Ada!');
+});
+
+test('uses the default greeting for omitted or blank names', () => {
+  assert.equal(greet(), 'Hello, world!');
+  assert.equal(greet(''), 'Hello, world!');
+  assert.equal(greet('   '), 'Hello, world!');
+});
+`,
+}
+
+const bound = fs.mkdtempSync(path.join(os.tmpdir(), 'bikinpakeai-e2e-'))
+const git = (...a) => {
+  const r = spawnSync('git', ['-C', bound, ...a], { encoding: 'utf8' })
+  if (r.status !== 0) throw new Error(`git ${a.join(' ')}: ${r.stderr}`)
+  return r.stdout.trim()
+}
+git('init', '-b', 'main')
+git('config', 'user.email', 'e2e@example.com')
+git('config', 'user.name', 'E2E')
+fs.writeFileSync(path.join(bound, 'README.md'), '# Greet sample\n')
+git('add', '.')
+git('commit', '-m', 'base')
+const baseHead = git('rev-parse', 'HEAD')
+const port = await freePort()
+console.log('bound', bound, 'base', baseHead, 'port', port)
+
+const bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', String(port),
+  '--workspace', artifact,
+  '--allow-handoff-write', '--allow-verify-trusted-repo',
+  '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
+let code = ''
+let browser
+try {
+  await new Promise((resolve, reject) => {
+    let out = ''
+    const timer = setTimeout(() => reject(new Error('no pairing code: ' + out)), 20000)
+    bridge.stdout.on('data', (d) => {
+      out += d
+      const m = out.match(/Pairing code: (\d{6})/)
+      if (m) { code = m[1]; clearTimeout(timer); resolve() }
+    })
+    bridge.stderr.on('data', (d) => process.stderr.write(d))
+    bridge.once('exit', (c) => { clearTimeout(timer); reject(new Error(`bridge exited ${c}: ${out}`)) })
+  })
+
+  browser = await chromium.launch({ executablePath: chromiumPath(), args: ['--no-sandbox'] })
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const page = await ctx.newPage()
+  page.on('pageerror', (e) => console.log('PAGEERROR', e.message))
+  const bodyText = () => page.locator('body').innerText()
+
+  async function shot(name) {
+    if (skipShots) return 0
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.waitForTimeout(500)
+    await page.screenshot({ path: path.join(outputDir, `${name}-desktop.png`), fullPage: true })
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.waitForTimeout(500)
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+    await page.screenshot({ path: path.join(outputDir, `${name}-mobile.png`), fullPage: true })
+    await page.setViewportSize({ width: 1440, height: 1000 })
+    await page.waitForTimeout(500)
+    console.log('shot', name, 'mobile overflow', overflow)
+    return overflow
+  }
+
+  await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await page.waitForTimeout(1000)
+  await page.fill('#new-project-name', 'Greet Feature E2E')
+  await page.evaluate(() => document.querySelector('input[value="blank"]').click())
+  await page.getByRole('button', { name: /create project/i }).click()
+  await page.waitForTimeout(1000)
+  let t = await bodyText()
+  record('Planning', /planning/i.test(t), 'blank project created, planning stage shown')
+  await shot('01-planning')
+
+  await page.getByRole('button', { name: /generate tasks & continue/i }).click()
+  // Task generation is simulated with a delay; wait for the approve CTA.
+  await page.getByRole('button', { name: /approve tasks & start design/i }).waitFor({ timeout: 30000 })
+  t = await bodyText()
+  record('Tasks', /approve tasks/i.test(t), 'tasks generated')
+  await shot('02-tasks')
+  await page.getByRole('button', { name: /approve tasks & start design/i }).click()
+  await page.waitForTimeout(1000)
+  t = await bodyText()
+  record('Design', /design/i.test(t), 'design stage shown')
+  await shot('03-design')
+  await page.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
+  await page.waitForTimeout(1000)
+
+  // Development: connect bridge, handoff write
+  await page.getByLabel('Bridge URL').fill(`http://127.0.0.1:${port}`)
+  await page.getByLabel('Pairing code').fill(code)
+  await page.getByRole('button', { name: /connect bridge/i }).click()
+  await page.waitForTimeout(1800)
+  let panel = await page.locator('.bridge-panel').innerText()
+  record('Development bridge', /clean tree|changed file/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 220))
+
+  await page.getByRole('button', { name: /write handoff to repository/i }).click()
+  await page.waitForTimeout(1200)
+  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
+  await page.waitForTimeout(1800)
+  const handoffPath = path.join(bound, 'bikinpakeai-handoff.v3.json')
+  const handoffExists = fs.existsSync(handoffPath)
+  record('Handoff write', handoffExists, handoffExists ? 'bikinpakeai-handoff.v3.json in bound repo root' : 'missing')
+  const handoff = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
+  fs.copyFileSync(handoffPath, path.join(outputDir, 'handoff.v3.json'))
+  console.log('ctx', handoff.ctxId, 'run', handoff.run?.runId, 'base', handoff.run?.baseCommit)
+  await shot('04-development-handoff')
+
+  // Worker fixture applied, committed, result v3 written
+  for (const [rel, content] of Object.entries(FIXTURE)) {
+    fs.mkdirSync(path.join(bound, path.dirname(rel)), { recursive: true })
+    fs.writeFileSync(path.join(bound, rel), content)
+  }
+  const testRun = spawnSync('node', ['--test', 'test/greet.test.mjs'], { cwd: bound, encoding: 'utf8' })
+  console.log('local test exit', testRun.status)
+  fs.writeFileSync(path.join(outputDir, 'local-test-output.txt'), (testRun.stdout || '') + (testRun.stderr || ''))
+  record('Worker fixture tests', testRun.status === 0, `node --test exit ${testRun.status}`)
+  git('add', 'src/greet.mjs', 'test/greet.test.mjs')
+  git('commit', '-m', 'feat: greet module (e2e fixture)')
+  const head = git('rev-parse', 'HEAD')
+  const result = {
+    kind: 'bikinpakeai-result', schemaVersion: 3, ctxId: handoff.ctxId,
+    run: { runId: handoff.run.runId, specDigest: handoff.run.specDigest, handoffDigest: handoff.run.handoffDigest, baseCommit: handoff.run.baseCommit, headCommit: head },
+    project: { name: handoff.project.name }, agent: { name: 'e2e-fixture (offline)' },
+    status: 'completed', summary: 'greet(name) module + node:test tests per design fixture',
+    tasks: [], changedFiles: [{ path: 'src/greet.mjs', change: 'added' }, { path: 'test/greet.test.mjs', change: 'added' }],
+    commit: { sha: head, branch: 'main' },
+    verification: [{ command: 'node --test test/greet.test.mjs', status: testRun.status === 0 ? 'passed' : 'failed' }],
+    artifacts: [], notes: ['examples/e2e offline scenario; fixture originally gpt-6-luna (CCS), design gpt-6.2-sol'],
+  }
+  fs.writeFileSync(path.join(bound, 'bikinpakeai-result.v3.json'), JSON.stringify(result, null, 2))
+  fs.writeFileSync(path.join(outputDir, 'result.v3.json'), JSON.stringify(result, null, 2))
+
+  await page.getByRole('button', { name: /refresh repo state/i }).click()
+  await page.waitForTimeout(2000)
+  await page.getByRole('button', { name: /accept result/i }).click()
+  await page.waitForTimeout(2200)
+  panel = await page.locator('.bridge-panel').innerText()
+  record('Result v3 accept + Repo matched', panel.includes('Repo matched'), panel.replace(/\n+/g, ' | ').slice(0, 300))
+  await shot('05-development-result')
+
+  // Locally verified runner
+  const verifyBtn = page.getByRole('button', { name: /run verification/i })
+  if (await verifyBtn.count()) {
+    await verifyBtn.first().click()
+    await page.waitForTimeout(4000)
+    panel = await page.locator('.bridge-panel').innerText()
+    record('Locally verified', /locally verified/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 300))
+  } else record('Locally verified', false, 'no run verification button')
+
+  // Testing stage (index 4)
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[4].click())
+  await page.waitForTimeout(1200)
+  t = await bodyText()
+  record('Testing', /verification|locally verified|agent reported/i.test(t), t.replace(/\n+/g, ' | ').slice(0, 400))
+  await shot('06-testing')
+
+  // Deploy stage (index 5), preflight only, no publish
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
+  await page.waitForTimeout(1200)
+  for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
+    const box = page.getByLabel(label)
+    if (await box.count() && !(await box.isChecked())) await box.check().catch(() => {})
+  }
+  await page.waitForTimeout(800)
+  t = await bodyText()
+  record('Deploy (no publish)', /ready to deploy|not ready to deploy|deployment evidence/i.test(t), t.replace(/\n+/g, ' | ').slice(0, 500))
+  await shot('07-deploy')
+
+  fs.writeFileSync(path.join(outputDir, 'report.json'),
+    JSON.stringify({ bound, baseHead, head, ctxId: handoff.ctxId, stages }, null, 2))
+  console.log('STAGES', JSON.stringify(stages, null, 2))
+} finally {
+  await browser?.close().catch(() => {})
+  bridge.kill()
+  fs.rmSync(bound, { recursive: true, force: true })
+}
+
+const failed = stages.filter((s) => !s.pass)
+if (failed.length) {
+  console.error(`E2E FAILED: ${failed.map((s) => s.stage).join(', ')}`)
+  process.exit(1)
+}
+console.log(`E2E PASS: ${stages.length}/${stages.length} stages`)
