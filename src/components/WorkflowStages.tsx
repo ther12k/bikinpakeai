@@ -592,12 +592,17 @@ export function DevelopmentWorkspace({
               <button
                 type="button"
                 className="secondary-btn full-width"
-                disabled={bridge.busy}
+                disabled={
+                  bridge.busy ||
+                  writePreview.existing.some((f) => f.refused)
+                }
                 onClick={() => void confirmWrite()}
               >
-                {writePreview.existing.some((f) => f.exists)
-                  ? 'Confirm overwrite'
-                  : 'Confirm write'}
+                {writePreview.existing.some((f) => f.refused)
+                  ? 'Resolve refused file first'
+                  : writePreview.existing.some((f) => f.exists)
+                    ? 'Confirm overwrite'
+                    : 'Confirm write'}
               </button>
               <button
                 type="button"

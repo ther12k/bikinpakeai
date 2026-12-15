@@ -480,9 +480,15 @@ function atomicExchange(a: string, b: string): boolean {
   }
   return exchangeFn ? exchangeFn(a, b) : false
 }
-export const conditionalReplaceAvailable = (): boolean =>
-  process.platform === 'linux' &&
-  ['x64', 'arm64', 'ia32'].includes(process.arch)
+export const conditionalReplaceAvailable = (): boolean => {
+  if (process.platform !== 'linux' || !['x64', 'arm64', 'ia32'].includes(process.arch))
+    return false
+  // Probe FFI/libc load now (musl etc. fail here, before staging),
+  // by exchanging a path with itself only if it exists — instead,
+  // initialize the function and check it loaded.
+  atomicExchange('', '')
+  return exchangeFn !== null && exchangeFn !== undefined
+}
 
 /**
  * Explicit handoff write (PR #18). Authority is narrow by
@@ -499,6 +505,7 @@ export const conditionalReplaceAvailable = (): boolean =>
 export function writeHandoffFiles(
   repo: string,
   body: HandoffWriteRequest | null,
+  hooks?: { beforeCommit?: (name: HandoffFilename) => void },
 ): HandoffWriteResult {
   const fail = (status: number, error: string): HandoffWriteResult => ({
     ok: false, status, error, handoffFiles: readHandoffFiles(repo),
@@ -615,45 +622,60 @@ export function writeHandoffFiles(
     !conditionalReplaceAvailable()
   )
     return fail(409, 'conditional overwrite is unavailable on this platform; download the handoff and replace the existing files manually')
-  const staged: { plan: Plan; tmp: string }[] = []
+  type Staged = { plan: Plan; tmp: string; identity: string; holdsDisplaced: boolean }
+  const staged: Staged[] = []
   type Landed = { plan: Plan; identity: string; sha: string }
   const landed: Landed[] = []
   const cleanupWarnings: string[] = []
-  // Commit boundary (Dot PR #18 84->89): creation is atomic
+  const preservedArtifacts: string[] = []
+  // Commit boundary (Dot/Gemini PR #18): staged identity is captured
+  // BEFORE the commit syscall and landed is recorded immediately
+  // after it, with no inspection in between. Creation is atomic
   // create-only (link); overwrite is atomic exchange, after which
-  // the displaced file must prove it is exactly the previewed one
-  // (identity + digest) or it is exchanged back untouched. A file
-  // is recorded landed the instant its commit syscall succeeds —
-  // temp cleanup is a separate, non-rolling-back operation.
-  // Rollback touches a destination only while it still carries this
-  // write's landed identity+digest; a later local change stops
-  // recovery for that file instead of being clobbered.
+  // the displaced file (now at tmp) must prove previewed identity+
+  // digest or it is exchanged back. Until that proof (or a verified
+  // exchange-back), tmp holds the user's displaced file and cleanup
+  // must NEVER unlink it — it is preserved as a recovery artifact.
+  // Rollback likewise exchanges/moves conditionally and verifies
+  // the displaced output is still this write's before touching it;
+  // a later local change stops recovery for that file.
   try {
     for (const plan of plans)
-      if (plan.written) staged.push({ plan, tmp: stageTempFile(repo, plan.content) })
-    for (const { plan, tmp } of staged) {
+      if (plan.written) {
+        const tmp = stageTempFile(repo, plan.content)
+        const lst = lstatSync(tmp)
+        staged.push({ plan, tmp, identity: `${lst.dev}:${lst.ino}`, holdsDisplaced: false })
+      }
+    for (const entry of staged) {
+      const { plan, tmp } = entry
+      hooks?.beforeCommit?.(plan.name)
       const dest = join(repo, plan.name)
       if (plan.priorIdentity === null) {
         linkSync(tmp, dest) // atomic create-only; EEXIST = conflict
-        const lst = lstatSync(dest)
-        landed.push({ plan, identity: `${lst.dev}:${lst.ino}`, sha: sha256Hex(plan.content) })
+        landed.push({ plan, identity: entry.identity, sha: sha256Hex(plan.content) })
         try { unlinkSync(tmp) } catch { cleanupWarnings.push(tmp) }
       } else {
         if (!atomicExchange(tmp, dest))
-          throw new Error(`${plan.name} conditional replace unavailable`)
-        const lst = lstatSync(dest)
-        landed.push({ plan, identity: `${lst.dev}:${lst.ino}`, sha: sha256Hex(plan.content) })
-        // tmp now holds the displaced file: prove it is the
-        // previewed one, else exchange back and abort.
+          throw new Error(`${plan.name} conditional replace failed (destination may have been removed)`)
+        entry.holdsDisplaced = true
+        landed.push({ plan, identity: entry.identity, sha: sha256Hex(plan.content) })
         const displacedLst = lstatSync(tmp)
         const displaced = readTransportFileNamed(repo, basename(tmp), 'handoff file')
         if (
           `${displacedLst.dev}:${displacedLst.ino}` !== plan.priorIdentity ||
           displaced.meta.sha256 !== plan.priorSha
         ) {
-          if (atomicExchange(tmp, dest)) landed.pop()
-          throw new Error(`${plan.name} changed during the write; local file restored`)
+          if (atomicExchange(tmp, dest)) {
+            entry.holdsDisplaced = false
+            landed.pop()
+            throw new Error(`${plan.name} changed during the write; local file restored`)
+          }
+          preservedArtifacts.push(basename(tmp))
+          throw new Error(
+            `${plan.name} changed during the write and was NOT restored; displaced local file preserved as ${basename(tmp)} for manual recovery`,
+          )
         }
+        entry.holdsDisplaced = false // verified previewed prior; safe to clean
         try { unlinkSync(tmp) } catch { cleanupWarnings.push(tmp) }
       }
       const after = readTransportFileNamed(repo, plan.name, 'handoff file')
@@ -662,19 +684,62 @@ export function writeHandoffFiles(
     }
   } catch (e) {
     const rolledBack: string[] = []
-    const needsRecovery: string[] = []
+    const needsRecovery: string[] = [...preservedArtifacts]
     for (const entry of [...landed].reverse()) {
       const { plan } = entry
+      const dest = join(repo, plan.name)
       try {
-        const lst = lstatSync(join(repo, plan.name))
-        const now = readTransportFileNamed(repo, plan.name, 'handoff file')
-        if (`${lst.dev}:${lst.ino}` !== entry.identity || now.meta.sha256 !== entry.sha) {
-          needsRecovery.push(plan.name) // local change after landing: hands off
-          continue
+        if (plan.prior === null) {
+          // Conditional remove: move dest aside atomically, verify
+          // it is this write's output, only then delete it. If it
+          // is a later local file, link it back create-only; if the
+          // name was retaken, preserve it as a recovery artifact.
+          const aside = join(repo, `.bikinpakeai-recovery-${randomBytes(8).toString('hex')}.tmp`)
+          renameSync(dest, aside)
+          const lst = lstatSync(aside)
+          const now = readTransportFileNamed(repo, basename(aside), 'handoff file')
+          if (`${lst.dev}:${lst.ino}` === entry.identity && now.meta.sha256 === entry.sha) {
+            unlinkSync(aside)
+            rolledBack.push(plan.name)
+          } else {
+            try {
+              linkSync(aside, dest)
+              unlinkSync(aside)
+            } catch {
+              needsRecovery.push(`${plan.name} (preserved as ${basename(aside)})`)
+            }
+            if (!needsRecovery.some((n) => n.startsWith(plan.name)))
+              needsRecovery.push(plan.name)
+          }
+        } else {
+          // Conditional restore via exchange, verifying displaced
+          // output ownership; never unlink the recovery artifact
+          // when exchange-back cannot be verified.
+          const rbTmp = stageTempFile(repo, plan.prior)
+          let holdsDisplaced = false
+          try {
+            if (!atomicExchange(rbTmp, dest))
+              throw new Error('rollback exchange failed')
+            holdsDisplaced = true
+            const lst = lstatSync(rbTmp)
+            const now = readTransportFileNamed(repo, basename(rbTmp), 'handoff file')
+            if (`${lst.dev}:${lst.ino}` !== entry.identity || now.meta.sha256 !== entry.sha) {
+              if (atomicExchange(rbTmp, dest)) {
+                holdsDisplaced = false
+                needsRecovery.push(plan.name)
+              } else {
+                needsRecovery.push(`${plan.name} (preserved as ${basename(rbTmp)})`)
+              }
+            } else {
+              holdsDisplaced = false
+              try { unlinkSync(rbTmp) } catch { cleanupWarnings.push(rbTmp) }
+              rolledBack.push(plan.name)
+            }
+          } finally {
+            if (!holdsDisplaced)
+              try { unlinkSync(rbTmp) } catch { /* already gone */ }
+          }
         }
-        if (plan.prior === null) unlinkSync(join(repo, plan.name))
-        else renameSync(stageTempFile(repo, plan.prior), join(repo, plan.name))
-        rolledBack.push(plan.name)
       } catch {
         needsRecovery.push(plan.name)
       }
@@ -696,8 +761,10 @@ export function writeHandoffFiles(
       },
     }
   } finally {
-    for (const { tmp } of staged)
-      try { unlinkSync(tmp) } catch { /* renamed/exchanged away already */ }
+    for (const entry of staged) {
+      if (entry.holdsDisplaced) continue // user's displaced file: preserve
+      try { unlinkSync(entry.tmp) } catch { /* renamed/exchanged away already */ }
+    }
   }
   return {
     ok: true,

@@ -267,6 +267,25 @@ describe('handoff write capability (PR #18)', () => {
         }),
       })
       expect(huge.status).toBe(413)
+      // Handoff exported for another baseCommit conflicts at the
+      // bridge even when expectedHead matches (Gemini P3).
+      const { buildHandoff: buildHandoff3 } = await import('../src/handoff-contract')
+      const wrongBase = buildHandoff3({
+        project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
+        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'] },
+        boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
+        screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
+        exportedAt: new Date('2026-12-15T02:00:00.000Z'),
+        baseCommit: '0'.repeat(40),
+      })
+      const wbRes = await write({
+        confirmed: true,
+        markdown: renderHandoffMarkdown(wrongBase),
+        json: JSON.stringify(wrongBase, null, 2),
+        expectedExisting: { 'handoff.md': sha(md2), 'bikinpakeai-handoff.v3.json': sha(json2) },
+      })
+      expect(wbRes.status).toBe(409)
+      expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(md2)
       // Symlink destination refused, target untouched.
       unlinkSync(join(dir, 'handoff.md'))
       symlinkSync(join(dir, 'a.txt'), join(dir, 'handoff.md'))
@@ -281,5 +300,57 @@ describe('handoff write capability (PR #18)', () => {
     } finally {
       wb.stop()
     }
+  }, 30_000)
+})
+
+describe('handoff write recovery (Gemini P3)', () => {
+  test('mid-write local change: pair rolled back, local file untouched', async () => {
+    const { writeHandoffFiles } = await import('../bridge/bridge')
+    const { buildHandoff, renderHandoffMarkdown } = await import('../src/handoff-contract')
+    const { createHash } = await import('node:crypto')
+    const { readFileSync, writeFileSync: writeFs } = await import('node:fs')
+    const sha = (s: string) => createHash('sha256').update(s).digest('hex')
+    // Current on-disk pair from the previous describe: md2/json2 may
+    // have been replaced by the symlink case cleanup; normalize.
+    const mk = (overview: string) => buildHandoff({
+      project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
+      stack: ['React + Vite'], plan: { overview, criteria: ['C'] },
+      boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
+      screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
+      exportedAt: new Date('2026-12-15T03:00:00.000Z'),
+    })
+    const prior = mk('prior')
+    writeFs(join(dir, 'handoff.md'), renderHandoffMarkdown(prior))
+    writeFs(join(dir, 'bikinpakeai-handoff.v3.json'), JSON.stringify(prior, null, 2))
+    const next = mk('next')
+    const head = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim()
+    const repoId = createHash('sha256').update(dir).digest('hex').slice(0, 16)
+    // Note: bridge repoId hashes the canonical root; dir is canonical here.
+    const result = writeHandoffFiles(dir, {
+      confirmed: true,
+      markdown: renderHandoffMarkdown(next),
+      json: JSON.stringify(next, null, 2),
+      expectedExisting: {
+        'handoff.md': sha(renderHandoffMarkdown(prior)),
+        'bikinpakeai-handoff.v3.json': sha(JSON.stringify(prior, null, 2)),
+      },
+      expectedRepoId: repoId,
+      expectedHead: head,
+    }, {
+      beforeCommit: (name) => {
+        // Local writer replaces the JSON after md landed.
+        if (name === 'bikinpakeai-handoff.v3.json')
+          writeFs(join(dir, name), '{"local":true}\n')
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.recovery?.landed).toContain('handoff.md')
+      expect(result.recovery?.rolledBack).toContain('handoff.md')
+      expect(result.recovery?.needsRecovery).toEqual([])
+    }
+    // md restored to prior, local JSON untouched.
+    expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(renderHandoffMarkdown(prior))
+    expect(readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8')).toBe('{"local":true}\n')
   }, 30_000)
 })
