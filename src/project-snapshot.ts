@@ -982,6 +982,22 @@ export function applyProjectSnapshot(
         )
       if ((key === canonical) === (pass === 'canonical')) state[canonical] = value
     }
+  // Freshness after restore (PR #21): a snapshot is historical state,
+  // not a live bridge observation. A restored evidence pin must not
+  // present as fresh/full session evidence — downgrade its stored
+  // claim to partial with no recorded path verification, exactly
+  // like a pre-PR#17 pin. It stays readable as history (and strict
+  // mode still gates release); only a live bridge recheck against
+  // the observed run diff re-earns 'complete'/full. Verification
+  // records and GitHub observations are session-only and are never
+  // in a snapshot at all, so they cannot resurrect either.
+  const pinKey = projectKey('evidence-pin', name)
+  const restoredPin = state[pinKey]
+  if (restoredPin && typeof restoredPin === 'object' && !Array.isArray(restoredPin)) {
+    const { pathVerification: _dropped, ...pinRest } =
+      restoredPin as Record<string, unknown>
+    state[pinKey] = { ...pinRest, binding: 'partial' }
+  }
   // Deletion markers (Dot P2-02): an omitted entry whose legacy copy is
   // retained for another colliding claimant would otherwise resurrect
   // through migration/fallback/collect. Record a tombstone for it

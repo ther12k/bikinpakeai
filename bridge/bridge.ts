@@ -608,10 +608,27 @@ export function readCommitDiff(repo: string, sha: string, base?: string) {
   if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error('invalid commit sha')
   const commit = git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).trim()
   if (base === undefined) {
+    // Merge-commit semantics (PR #21): `git show` suppresses the diff
+    // of a merge commit, so a legacy result reporting a merge commit
+    // with no changed files used to match an empty observed diff
+    // even when the merge brought in (or, in an evil merge, itself
+    // introduced) changes — false readiness. The single-commit diff
+    // of a merge is therefore the first-parent diff: exactly what
+    // the merge changed on the mainline it landed on. A root commit
+    // has no parent and keeps the show/empty-tree diff.
+    const parents = git(repo, ['rev-list', '--parents', '-n', '1', commit])
+      .trim()
+      .split(/\s+/)
+      .slice(1)
+    const raw =
+      parents.length >= 2
+        ? git(repo, [
+            'diff', '--numstat', '-z',
+            `${parents[0]}..${commit}`, ...excludeResult,
+          ])
+        : git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult])
     const diff = {
-      ...parseNumstat(
-        git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
-      ),
+      ...parseNumstat(raw),
       commit,
       baseCommit: null,
       baseKind: 'single-commit' as const,
@@ -1414,25 +1431,65 @@ export async function observeGithub(
   // never read success. Fetch up to 10 pages; if GitHub's
   // total_count still exceeds what was fetched, the summary is
   // incomplete and classifies unknown, never success.
+  // Malformed counts (PR #21) are incomplete too: a total_count that
+  // is missing, non-numeric, negative, fractional, changes between
+  // pages, or is smaller than the runs actually returned — or a
+  // check_runs payload that is not an array — must never be read as
+  // "everything fetched", or passing first-page checks would mint
+  // success over unobserved ones.
   const allCheckRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[] = []
-  let checkTotal = 0
+  let checkTotal: number | null = null
+  let countsMalformed = false
+  // Pagination instability (Dot PR #21 P3): check-runs created or
+  // removed mid-pagination can shift pages so the same run appears
+  // twice while another is never seen, with total_count unchanged.
+  // Duplicate run ids across the fetched set are therefore
+  // incomplete evidence, never success. (Residual limit: a shift
+  // that swaps in a different run with no duplicate and no total
+  // change is indistinguishable from a stable set — the observation
+  // is GitHub-reported state at observedAt, not a snapshot proof.)
+  const seenRunIds = new Set<string>()
   for (let page = 1; page <= 10; page++) {
     const pageData = (await get(
       `${base}/commits/${commit}/check-runs?per_page=100&page=${page}`,
-    )) as { total_count?: unknown; check_runs?: unknown }
-    if (typeof pageData?.total_count === 'number')
-      checkTotal = pageData.total_count
-    const runs = Array.isArray(pageData?.check_runs)
-      ? (pageData.check_runs as typeof allCheckRuns)
-      : []
+    )) as { total_count?: unknown; check_runs?: unknown } | null
+    const total = pageData?.total_count
+    if (
+      typeof total !== 'number' ||
+      !Number.isInteger(total) ||
+      total < 0 ||
+      (checkTotal !== null && total !== checkTotal)
+    )
+      countsMalformed = true
+    else checkTotal = total
+    if (!Array.isArray(pageData?.check_runs)) {
+      countsMalformed = true
+      break
+    }
+    const runs = pageData.check_runs as typeof allCheckRuns
+    if (runs.length > 100) countsMalformed = true
+    for (const run of runs) {
+      const id = (run as { id?: unknown } | null)?.id
+      if (typeof id === 'number' || typeof id === 'string') {
+        const key = String(id)
+        if (seenRunIds.has(key)) countsMalformed = true
+        seenRunIds.add(key)
+      }
+    }
     allCheckRuns.push(...runs)
-    if (runs.length < 100 || allCheckRuns.length >= checkTotal) break
+    if (checkTotal !== null && allCheckRuns.length > checkTotal)
+      countsMalformed = true
+    if (runs.length < 100) break
+    if (checkTotal !== null && allCheckRuns.length >= checkTotal) break
   }
-  const ciIncomplete = checkTotal > allCheckRuns.length
-  const combined = (await get(`${base}/commits/${commit}/status`)) as {
-    state?: unknown
-    total_count?: unknown
-  }
+  const ciIncomplete =
+    countsMalformed ||
+    checkTotal === null ||
+    allCheckRuns.length !== checkTotal
+  // Raw combined-status payload, validated at the summarizeCi
+  // boundary (Dot PR #21 P2): a non-object/null response is invalid
+  // evidence (incomplete/unknown), never normalized to "absent".
+  const combined: unknown = await get(`${base}/commits/${commit}/status`)
   // HEAD drift during the observation downgrades it: re-read local
   // state and refuse to mint evidence for a moved tree.
   const after = readRepoState(repo)
@@ -1462,11 +1519,7 @@ export async function observeGithub(
       .filter((b) => typeof b?.name === 'string')
       .slice(0, 20)
       .map((b) => (b.name as string).slice(0, 255)),
-    ci: summarizeCi(
-      allCheckRuns,
-      combined && typeof combined === 'object' ? combined : null,
-      ciIncomplete,
-    ),
+    ci: summarizeCi(allCheckRuns, combined, ciIncomplete),
     observedAt: new Date().toISOString(),
   }
 }

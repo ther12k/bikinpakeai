@@ -824,8 +824,15 @@ type PendingSync = {
   baseProjectId: string | null
   baseUpdatedAt: string | null
   baseDigest: string | null
-  /** Revisions this intent supersedes (edit chain during a sync). */
+  /** Revisions this intent supersedes (edit chain during a sync).
+   * Capped at the last 20 for size; chain identity does NOT depend
+   * on this list (see chainId) — a chain longer than the cap must
+   * still settle as one sequential edit, not a false conflict. */
   superseded: string[]
+  /** Stable identity of the whole edit chain, inherited by every
+   * revision in it (PR #21). Absent on intents written by older
+   * builds; those fall back to the superseded list. */
+  chainId?: string
   since: string
 }
 
@@ -887,8 +894,12 @@ let pendingCounter = 0
 export function markPendingSync(storage: StorageLike, name: string): PendingSync {
   const existing = readPendingSync(storage, name)
   const marker = readSyncMarker(storage, name)
+  const revision = `${Date.now()}-${++pendingCounter}-${Math.random().toString(36).slice(2, 8)}`
   const pending: PendingSync = {
-    revision: `${Date.now()}-${++pendingCounter}-${Math.random().toString(36).slice(2, 8)}`,
+    revision,
+    // Inherit the chain identity; a legacy intent without one roots
+    // the chain at its own revision so later revisions still match.
+    chainId: existing?.chainId ?? existing?.revision ?? revision,
     // An edit chain keeps the ORIGINAL base: that is the IDB revision
     // the whole chain diverged from, which conflict detection needs.
     baseProjectId: existing?.baseProjectId ?? marker?.projectId ?? null,
@@ -914,6 +925,7 @@ function settlePendingSync(
   storage: StorageLike,
   record: ProjectRecord,
   capturedRevision: string | null,
+  capturedChainId?: string | null,
 ): void {
   const current = readPendingSync(storage, record.name)
   if (!current) return
@@ -923,6 +935,13 @@ function settlePendingSync(
   }
   if (
     capturedRevision === null ||
+    // Same edit chain, however long: the superseded list is capped
+    // at 20, so list membership alone loses chains with >20 edits
+    // during one save and boot would misread the sequential edit
+    // as a conflict (PR #21).
+    (capturedChainId != null &&
+      current.chainId != null &&
+      capturedChainId === current.chainId) ||
     (current.superseded ?? []).includes(capturedRevision)
   ) {
     storage.setItem(
@@ -1257,7 +1276,7 @@ export async function reconcileStoreToCache(
         if (sameContent) {
           // Sync landed but bookkeeping did not; just settle it.
           writeSyncMarker(storage, record)
-          settlePendingSync(storage, record, pending.revision)
+          settlePendingSync(storage, record, pending.revision, pending.chainId)
           report.recovered.push(record.name)
           continue
         }
@@ -1367,7 +1386,8 @@ export async function syncProjectToStore(
 ): Promise<ProjectRecord> {
   // Capture the pending revision this sync covers; edits landing
   // during the async save write a newer revision and stay pending.
-  const pendingRevision = readPendingSync(storage, name)?.revision ?? null
+  const capturedPending = readPendingSync(storage, name)
+  const pendingRevision = capturedPending?.revision ?? null
   const registry = await store.registry()
   const snapshot = collectProjectSnapshot(storage, name, template)
   const existing = registry.byName[name]
@@ -1386,6 +1406,6 @@ export async function syncProjectToStore(
   // written the pending intent stays, so boot commits cache -> IDB
   // again instead of hydrating over the edit.
   writeSyncMarker(storage, record)
-  settlePendingSync(storage, record, pendingRevision)
+  settlePendingSync(storage, record, pendingRevision, capturedPending?.chainId)
   return record
 }

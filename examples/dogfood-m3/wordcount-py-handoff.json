@@ -1,0 +1,88 @@
+{
+  "kind": "bikinpakeai-handoff",
+  "schemaVersion": 3,
+  "ctxId": "ctx-cdde3f02",
+  "run": {
+    "runId": "run-901bfbb3-695e-4435-8d37-df3746215586",
+    "projectId": "wordcount-py-dogfood",
+    "repositoryId": "21db9bb3775c7ad4",
+    "specDigest": "sha256:4bbffe039d5c3abab0dc0974aed112b4fd72986e821dd787756cecee29f7580a",
+    "handoffDigest": "sha256:33d5c6ffe84714cd1a23cbde500121786d661d172e5331737caf9b77bfb0c69c",
+    "baseCommit": "90605ba9019dfe567f895d00bfbcbd4f9e09790b",
+    "createdAt": "2026-12-15T03:05:13.130Z"
+  },
+  "project": {
+    "id": "wordcount-py-dogfood",
+    "name": "Wordcount Py Dogfood",
+    "template": "blank"
+  },
+  "agent": {
+    "preferred": "Pi",
+    "supported": [
+      "Pi",
+      "Claude Code",
+      "Codex",
+      "OpenCode"
+    ]
+  },
+  "repository": {
+    "suggestedSlug": "studio/wordcount-py-dogfood",
+    "branch": "main",
+    "stack": {
+      "Frontend": "Python"
+    }
+  },
+  "plan": {
+    "overview": "Add a most-common-word helper to the wordcount-py library.",
+    "acceptanceCriteria": [
+      "most_common_word returns the most frequent lowercase word",
+      "python3 -m pytest passes or equivalent unittest run"
+    ]
+  },
+  "tasks": [
+    {
+      "id": "task-1",
+      "title": "Add most_common_word",
+      "description": "In wordcount.py add most_common_word(text) returning the most frequent lowercase alphabetic word, or None for empty text. Extend test_wordcount.py with cases. Run the tests. Commit the change (git add + git commit). Then write bikinpakeai-result.v3.json in the repo root exactly per the handoff instructions, echoing the run binding, with agent.name \"Pi\", changedFiles listing wordcount.py and test_wordcount.py, commit.sha = your new HEAD, run.headCommit the same, verification with the real test command and result.",
+      "status": "todo",
+      "priority": "high",
+      "area": "Development",
+      "assignee": "agent",
+      "acceptance": [
+        "tests pass"
+      ]
+    }
+  ],
+  "implementation": [
+    {
+      "id": "impl-01",
+      "title": "Add most_common_word + tests",
+      "description": "",
+      "status": "todo",
+      "acceptance": []
+    }
+  ],
+  "design": {
+    "settings": {
+      "accent": "#7250d5",
+      "typography": "Modern",
+      "headline": "Dogfood"
+    },
+    "screens": []
+  },
+  "instructions": [
+    "You are implementing \"Wordcount Py Dogfood\" from a bikinpakeai handoff (ctx-cdde3f02, run run-901bfbb3-695e-4435-8d37-df3746215586).",
+    "Read bikinpakeai-handoff.v3.json for the machine-readable task list; task ids are stable — report results against them.",
+    "Implement the tasks in order, keeping changes scoped to the approved plan and design screens.",
+    "Run the project verification (typecheck, tests, build) and record every command with its real result.",
+    "Write bikinpakeai-result.v3.json in the repository root with kind \"bikinpakeai-result\", schemaVersion 3, and ctxId \"ctx-cdde3f02\".",
+    "Echo the run binding exactly: run.runId \"run-901bfbb3-695e-4435-8d37-df3746215586\", run.specDigest \"sha256:4bbffe039d5c3abab0dc0974aed112b4fd72986e821dd787756cecee29f7580a\", run.handoffDigest copied from run.handoffDigest in bikinpakeai-handoff.v3.json, and run.baseCommit \"90605ba9019dfe567f895d00bfbcbd4f9e09790b\". Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).",
+    "In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.",
+    "Never claim a task or check passed without having run it; report partial/failed honestly."
+  ],
+  "result": {
+    "filename": "bikinpakeai-result.v3.json",
+    "contract": "docs/HANDOFF-CONTRACT.md (bikinpakeai-result v3)"
+  },
+  "exportedAt": "2026-12-15T03:05:13.130Z"
+}
