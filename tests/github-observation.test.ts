@@ -190,8 +190,8 @@ describe('bridge GitHub observation', () => {
         return json({ full_name: 'ther12k/bikinpakeai', default_branch: 'main', private: false })
       if (url.endsWith(`/commits/${head}`)) return json({ sha: head })
       if (url.includes('/pulls') || url.includes('/branches-where-head')) return json([])
-      if (url.includes('page=1')) return json({ total_count: 150, check_runs: page(100, 150) })
-      if (url.includes('page=2')) return json({ total_count: 150, check_runs: page(50, 150) })
+      if (url.includes('&page=1')) return json({ total_count: 150, check_runs: page(100, 150) })
+      if (url.includes('&page=2')) return json({ total_count: 150, check_runs: page(50, 150) })
       if (url.endsWith('/status')) return json({ state: 'success', total_count: 0 })
       return json({}, 404)
     }) as typeof fetch
