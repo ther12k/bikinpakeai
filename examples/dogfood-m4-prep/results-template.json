@@ -52,7 +52,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -61,7 +67,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -70,7 +82,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -79,7 +97,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -88,7 +112,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -97,7 +127,13 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         },
@@ -106,13 +142,21 @@
           "completed": null,
           "assistance": null,
           "hintCount": null,
-          "decisionScores": {},
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
           "unscorable": null,
           "verbatimConfusion": null
         }
       },
       "stoppedEarly": null,
-      "stopPoint": null
+      "stopPoint": null,
+      "sessionDate": null,
+      "rawNotesRetentionDate": null
     }
   ],
   "status": "PREP \u2014 template only, no external sessions run yet",
