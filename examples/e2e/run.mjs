@@ -238,23 +238,50 @@ try {
     record('Locally verified', /locally verified/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 300))
   } else record('Locally verified', false, 'no run verification button')
 
-  // Testing stage (index 4)
+  // Testing stage (index 4): stage-scoped, visible assertions — the exact
+  // verification row passed, locally verified at the accepted head, and the
+  // stage footer claims all test cases passed.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[4].click())
-  await page.waitForTimeout(1200)
-  t = await bodyText()
-  record('Testing', /verification|locally verified|agent reported/i.test(t), t.replace(/\n+/g, ' | ').slice(0, 400))
+  await page.getByRole('heading', { name: 'Testing' }).waitFor({ timeout: 10000 })
+  const testingChecks = {
+    heading: await page.getByRole('heading', { name: 'Testing' }).isVisible(),
+    allPassed: await page.getByText('All test cases passed').isVisible(),
+    rowPassed: await page.getByText('node --test test/greet.test.mjs').first().isVisible()
+      && await page.getByText('passed', { exact: true }).first().isVisible(),
+    locallyVerified: await page.getByText(/Locally verified.*exit 0/).isVisible(),
+    repoMatched: await page.getByText(/Evidence: Repo matched/).isVisible(),
+  }
+  record('Testing', Object.values(testingChecks).every(Boolean), JSON.stringify(testingChecks))
   await shot('06-testing')
 
-  // Deploy stage (index 5), preflight only, no publish
+  // Deploy stage (index 5), preflight only, no publish. Expected state is
+  // exact: production-build unchecked keeps the gate closed, so the footer
+  // must say Not ready, deployment must be Not observed, and no enabled
+  // publish/deploy action may exist.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
-  await page.waitForTimeout(1200)
+  await page.getByRole('heading', { name: 'Deploy' }).waitFor({ timeout: 10000 })
   for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
     const box = page.getByLabel(label)
-    if (await box.count() && !(await box.isChecked())) await box.check().catch(() => {})
+    if (!(await box.isChecked())) await box.check()
   }
   await page.waitForTimeout(800)
-  t = await bodyText()
-  record('Deploy (no publish)', /ready to deploy|not ready to deploy|deployment evidence/i.test(t), t.replace(/\n+/g, ' | ').slice(0, 500))
+  const publishButtons = page.getByRole('button', { name: /publish|deploy now|release now/i })
+  let enabledPublish = 0
+  for (let i = 0; i < await publishButtons.count(); i++) {
+    if (await publishButtons.nth(i).isEnabled()) enabledPublish++
+  }
+  const deployChecks = {
+    heading: await page.getByRole('heading', { name: 'Deploy' }).isVisible(),
+    notReady: await page.getByText('Not ready to deploy').isVisible(),
+    readyToReleaseNo: await page.getByText(/No — preflight gate/).isVisible(),
+    deploymentNotObserved: await page.getByText('Not observed', { exact: true }).isVisible(),
+    correlationUnknown: await page.getByText(/Accepted .* vs deployed unknown/).isVisible(),
+    prodBuildUnchecked: !(await page.getByLabel('Production build is ready').isChecked()),
+    uiTestsChecked: await page.getByLabel('UI test cases passed').isChecked(),
+    envChecked: await page.getByLabel('Environment configured').isChecked(),
+    noEnabledPublish: enabledPublish === 0,
+  }
+  record('Deploy (no publish)', Object.values(deployChecks).every(Boolean), JSON.stringify(deployChecks))
   await shot('07-deploy')
 
   fs.writeFileSync(path.join(outputDir, 'report.json'),
