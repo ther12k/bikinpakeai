@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import {
   createBridge,
   parseVerifyCommandFlag,
+  startVerification,
   validateVerifyCommands,
 } from '../bridge/bridge'
 import {
@@ -128,6 +129,8 @@ describe('verification runner endpoint', () => {
             { cwd: '/etc' },
             { env: { X: '1' } },
             { shell: true },
+            { args: ['--evil'] },
+            { timeoutMs: 999999 },
           ]) {
             const res = await run(base, token, {
               ...binding(repo), commandId: command.id, ...extra,
@@ -248,6 +251,56 @@ describe('verification runner endpoint', () => {
         const body = await (await pending).json()
         expect(body.verification.outcome).toBe('interrupted')
         expect(body.verification.cancelled).toBe(true)
+      },
+    )
+  }, 60_000)
+})
+
+describe('verification race + bounds (Gemini PR #19)', () => {
+  test('two same-tick runs: exactly one spawns, other 409; oversized body 413', async () => {
+    await withBridge(
+      { verifyCommands: [['bun', '-e', 'setTimeout(() => {}, 30000)']] },
+      async ({ base, token, repo }) => {
+        const [sleepCmd] = repo.capabilities.verifyCommands
+        const both = Promise.all([
+          run(base, token, { ...binding(repo), commandId: sleepCmd.id }),
+          run(base, token, { ...binding(repo), commandId: sleepCmd.id }),
+        ])
+        await new Promise((r) => setTimeout(r, 300))
+        await fetch(`${base}/api/verify/cancel`, {
+          method: 'POST',
+          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+        })
+        const statuses = (await both).map((r) => r.status).sort()
+        expect(statuses).toEqual([200, 409])
+        const big = await run(base, token, {
+          ...binding(repo), commandId: sleepCmd.id,
+          ctxId: 'x'.repeat(20_000),
+        })
+        expect(big.status).toBe(413)
+      },
+    )
+  }, 60_000)
+
+  test('pre-spawn drift is unknown with drift true, never failed', async () => {
+    await withBridge(
+      { verifyCommands: [['bun', '-e', 'console.log(1)']] },
+      async ({ repo, dir }) => {
+        const [command] = validateVerifyCommands([['bun', '-e', 'console.log(1)']])
+        const handle = startVerification(
+          dir,
+          command,
+          {
+            runId: RUN_ID, ctxId: 'ctx-test', specDigest: DIGEST,
+            handoffDigest: DIGEST2, expectedRepoId: repo.repoId,
+            expectedHead: 'f'.repeat(40),
+          },
+          { timeoutMs: 5000, outputBytes: 1024 },
+        )
+        const record = await handle.promise
+        expect(record.outcome).toBe('unknown')
+        expect(record.drift).toBe(true)
+        expect(record.exitCode).toBeNull()
       },
     )
   }, 60_000)

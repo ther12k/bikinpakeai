@@ -281,6 +281,7 @@ export function startVerification(
   let child: ChildProcess | null = null
   let cancelled = false
   let timedOut = false
+  let hardTimer: ReturnType<typeof setTimeout> | null = null
   const killTree = () => {
     if (!child || child.exitCode !== null || child.signalCode !== null) return
     try {
@@ -290,13 +291,18 @@ export function startVerification(
     } catch {
       try { child.kill('SIGTERM') } catch { /* already gone */ }
     }
-    const hard = setTimeout(() => {
+    if (hardTimer) clearTimeout(hardTimer)
+    hardTimer = setTimeout(() => {
+      // Recheck liveness: never SIGKILL a pid/pgid that may have
+      // been recycled after the child already exited.
+      if (!child || child.exitCode !== null || child.signalCode !== null)
+        return
       try {
-        if (child?.pid) process.kill(-child.pid, 'SIGKILL')
-        else child?.kill('SIGKILL')
+        if (child.pid) process.kill(-child.pid, 'SIGKILL')
+        else child.kill('SIGKILL')
       } catch { /* already gone */ }
     }, 2_000)
-    hard.unref?.()
+    hardTimer.unref?.()
   }
   const promise = new Promise<VerificationRecord>((resolvePromise) => {
     const finish = (
@@ -305,12 +311,15 @@ export function startVerification(
       output: string,
       truncated: boolean,
       spawnError: boolean,
+      preSpawnDrift = false,
     ) => {
       clearTimeout(timer)
-      let drift = false
+      if (hardTimer) clearTimeout(hardTimer)
+      let drift = preSpawnDrift
       try {
         const after = readRepoState(repo)
         drift =
+          preSpawnDrift ||
           after.repoId !== before.repoId ||
           after.head !== before.head ||
           after.branch !== before.branch ||
@@ -357,7 +366,7 @@ export function startVerification(
     ) {
       // Observation drifted between handler check and spawn: do not
       // run at all; unknown outcome bound to what was observed.
-      finish(null, null, '', false, false)
+      finish(null, null, '', false, false, true)
       return
     }
     const chunks: Buffer[] = []
@@ -1202,6 +1211,10 @@ export function createBridge(options: BridgeOptions) {
   // One verification at a time; handle kept so cancel/disconnect/
   // stop can kill the process group.
   let activeVerify: VerifyRunHandle | null = null
+  // Synchronous slot reservation (Gemini PR #19 P2): set before any
+  // await in /api/verify/run so concurrent requests cannot both
+  // pass the guard and spawn parallel processes.
+  let verifyInFlight = false
   const log = options.log ?? console.log
   let pairingCode =
     options.pairingCode ??
@@ -1467,83 +1480,129 @@ export function createBridge(options: BridgeOptions) {
             { error: 'verification runner is not enabled on this bridge (restart with --verify-command \'["bun","test","tests/"]\'); manual verification still works' },
             403, origin,
           )
-        if (activeVerify)
+        // Reserve the slot synchronously, before any await, so two
+        // concurrent requests cannot both pass and spawn parallel
+        // processes (the first would leak past cancel/disconnect).
+        if (verifyInFlight || activeVerify)
           return json({ error: 'a verification is already running' }, 409, origin)
-        const body = (await req.json().catch(() => null)) as
-          | Record<string, unknown>
-          | null
-        // The workspace selects by id only. Any attempt to supply a
-        // command/argv/cwd/env is refused outright, not ignored.
-        if (
-          !body ||
-          'argv' in body || 'command' in body || 'cwd' in body ||
-          'env' in body || 'shell' in body
-        )
-          return json(
-            { error: 'verification commands are allowlisted by the bridge operator; select one by commandId only' },
-            400, origin,
-          )
-        if (body.confirmed !== true)
-          return json(
-            { error: 'verification requires explicit user confirmation' },
-            400, origin,
-          )
-        const command = verifyCommands.find((c) => c.id === body.commandId)
-        if (!command)
-          return json({ error: 'unknown verification commandId' }, 400, origin)
-        const { runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead } =
-          body as Record<string, unknown>
-        if (
-          !isRunId(runId) ||
-          typeof ctxId !== 'string' || !ctxId || ctxId.length > 128 ||
-          !isDigest(specDigest) || !isDigest(handoffDigest) ||
-          typeof expectedRepoId !== 'string' ||
-          typeof expectedHead !== 'string'
-        )
-          return json(
-            { error: 'verification requires a valid run binding (runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead)' },
-            400, origin,
-          )
-        const state = readRepoState(repo)
-        if (state.repoId !== expectedRepoId || state.head !== expectedHead)
-          return json(
-            { error: 'repository observation drifted from the expected repo/head; refresh and re-confirm' },
-            409, origin,
-          )
-        if (state.dirty)
-          return json(
-            { error: 'working tree is dirty — locally verified requires a clean tree at the bound head' },
-            409, origin,
-          )
+        verifyInFlight = true
         const sessionToken = token
         const sessionOrigin = pairedOrigin
-        const handle = startVerification(
-          repo,
-          command,
-          {
-            runId, ctxId, specDigest, handoffDigest,
-            expectedRepoId, expectedHead,
-          },
-          verifyBounds,
-        )
-        activeVerify = handle
-        log(`Verification started: ${command.argv.join(' ')} (${runId})`)
         try {
-          const record = await handle.promise
-          // Session changed mid-run (disconnect cancels the run, but
-          // a record must never be handed to a different session).
+          // Bounded body read before parsing (binding is small).
+          const wireCap = 16 * 1024
+          let raw = ''
+          if (req.body) {
+            const reader = req.body.getReader()
+            const decoder = new TextDecoder()
+            let total = 0
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              total += value.byteLength
+              if (total > wireCap) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body too large' }, 413, origin)
+              }
+              raw += decoder.decode(value, { stream: true })
+            }
+            raw += decoder.decode()
+          }
+          // Revalidate the session after the await, before any
+          // spawn: a disconnect during the body read must not let
+          // this request start a process.
           if (
             !token || token !== sessionToken ||
-            pairedOrigin !== sessionOrigin || origin !== pairedOrigin
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
+            !safeEqual(auth, `Bearer ${token}`)
           )
             return json(
-              { error: 'session changed during verification; no record issued' },
+              { error: 'session changed during verification request; nothing run' },
               401, origin,
             )
-          log(`Verification ${record.outcome}: ${command.argv.join(' ')} exit=${record.exitCode} (${runId})`)
-          return json({ verification: record, repo: repoState() }, 200, origin)
+          let body: Record<string, unknown> | null = null
+          try {
+            body = JSON.parse(raw) as Record<string, unknown>
+          } catch {
+            return json({ error: 'verification requires a JSON body' }, 400, origin)
+          }
+          // Strict key allowlist: the workspace selects by id only.
+          // Any other field (argv/command/cwd/env/shell/args/...) is
+          // refused outright, not ignored.
+          const allowedKeys = new Set([
+            'confirmed', 'commandId', 'runId', 'ctxId', 'specDigest',
+            'handoffDigest', 'expectedRepoId', 'expectedHead',
+          ])
+          if (
+            !body || typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some((k) => !allowedKeys.has(k))
+          )
+            return json(
+              { error: 'verification commands are allowlisted by the bridge operator; select one by commandId only' },
+              400, origin,
+            )
+          if (body.confirmed !== true)
+            return json(
+              { error: 'verification requires explicit user confirmation' },
+              400, origin,
+            )
+          const command = verifyCommands.find((c) => c.id === body!.commandId)
+          if (!command)
+            return json({ error: 'unknown verification commandId' }, 400, origin)
+          const { runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead } =
+            body
+          if (
+            !isRunId(runId) ||
+            typeof ctxId !== 'string' || !ctxId || ctxId.length > 128 ||
+            !isDigest(specDigest) || !isDigest(handoffDigest) ||
+            typeof expectedRepoId !== 'string' ||
+            typeof expectedHead !== 'string'
+          )
+            return json(
+              { error: 'verification requires a valid run binding (runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead)' },
+              400, origin,
+            )
+          const state = readRepoState(repo)
+          if (state.repoId !== expectedRepoId || state.head !== expectedHead)
+            return json(
+              { error: 'repository observation drifted from the expected repo/head; refresh and re-confirm' },
+              409, origin,
+            )
+          if (state.dirty)
+            return json(
+              { error: 'working tree is dirty — locally verified requires a clean tree at the bound head' },
+              409, origin,
+            )
+          const handle = startVerification(
+            repo,
+            command,
+            {
+              runId, ctxId, specDigest, handoffDigest,
+              expectedRepoId, expectedHead,
+            },
+            verifyBounds,
+          )
+          activeVerify = handle
+          log(`Verification started: ${command.argv.join(' ')} (${runId})`)
+          try {
+            const record = await handle.promise
+            // Session changed mid-run (disconnect cancels the run,
+            // but a record must never go to a different session).
+            if (
+              !token || token !== sessionToken ||
+              pairedOrigin !== sessionOrigin || origin !== pairedOrigin
+            )
+              return json(
+                { error: 'session changed during verification; no record issued' },
+                401, origin,
+              )
+            log(`Verification ${record.outcome}: ${command.argv.join(' ')} exit=${record.exitCode} (${runId})`)
+            return json({ verification: record, repo: repoState() }, 200, origin)
+          } finally {
+            if (activeVerify === handle) activeVerify = null
+          }
         } finally {
-          if (activeVerify === handle) activeVerify = null
+          verifyInFlight = false
         }
       }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
