@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write (M3 PR #18), locally verified runner (M3 PR #19), and GitHub read-only observation (M3 PR #20) implemented** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write (`--allow-handoff-write`) and the verification runner (`--verify-command '<json argv>'`, repeatable) are separate operator-authorized capabilities, off by default; pairing grants neither. Written for M2
+Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write (M3 PR #18), locally verified runner (M3 PR #19), GitHub read-only observation (M3 PR #20), deployment evidence contract (M4 PR #22), and Vercel read-only deployment observation (M4 PR #23) implemented** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write (`--allow-handoff-write`) and the verification runner (`--verify-command '<json argv>'`, repeatable) are separate operator-authorized capabilities, off by default; pairing grants neither. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -179,6 +179,58 @@ Start bridge → pair → bind repo → show branch → show HEAD
   when local HEAD moves or it ages past 15 minutes. Disconnect =
   restart the bridge without the flags; revoke the token at
   GitHub. Manual/offline operation remains permanent.
+- Vercel read-only deployment observation (PR #23, separate
+  capability): the operator binds an explicit project at startup
+  (`--vercel-project <idOrName>`, plus `--vercel-team
+  <teamIdOrSlug>` for team projects; absent team means the token
+  owner's personal account, stated explicitly) and supplies a token
+  via the `BIKINPAKEAI_VERCEL_TOKEN` environment variable only —
+  capture-then-delete, never a CLI arg, never sent to the
+  workspace, never logged, never persisted in
+  snapshots/exports/IndexedDB, and scrubbed from every child
+  process (git + verification allowlist environments). The paired
+  workspace can only trigger an observation (`confirmed` only; any
+  project/team/token field is refused); it supplies no binding.
+  The bridge issues fixed GET-only requests to `api.vercel.com`
+  (`/v9/projects/<bound>` for identity + the
+  `targets.production` current-production pointer, and
+  `/v7/deployments?projectId=<resolved>&limit=20`, team-scoped
+  when bound), refuses redirects, caps responses at 1 MiB under
+  one 10 s deadline, and echoes only HTTP status on error (429
+  adds a bounded Retry-After; 401/403 reads as revoked/insufficient
+  and invalidates prior evidence to stale). Project/team identity
+  mismatch refuses to mint evidence. Mapping
+  (`src/vercel-observation.ts`) feeds the PR #22 contract: current
+  serving is ONLY the provider-established `targets.production`
+  pointer when ready/production — the latest ready deployment is
+  never inferred serving, and without a pointer serving is
+  unknown; non-pointer production is not-serving only when a
+  pointer was established; preview (target null/`preview`) is
+  never production; source revision counts only when the
+  deployment's provider `gitSource` matches the project's linked
+  Git repository identity (`project.link` type + repoId) with a
+  consistent full SHA — deployment `meta` is caller-settable, so a
+  meta-only SHA is unverified (correlation unknown, never exact
+  delivery), as are missing/short/conflicting values; ready is not
+  application health; pagination beyond the fetched page is
+  truncated *history* (current pointer unaffected), while missing
+  pointer/identity/revision provenance is incomplete *current*
+  evidence — neither ever reads as success. The Deploy stage
+  shows production-pointer vs latest-preview rows with per-row
+  revision correlation and flags preview-exact/production-different
+  discrepancies; the external link is the validated inspector or
+  deployment URL only. Observations are session-only: disconnect,
+  re-pair, revocation, or a failed re-observation makes them stale
+  history, and age past the PR #22 TTL downgrades them. There is
+  no deploy/promote/mutation path at all. **Real-project gate
+  unproven in this PR's environment** (no Vercel credentials were
+  available and none were requested or stored): acceptance was
+  demonstrated with mock/fixture payloads through the real bridge
+  endpoint; an operator with a user-controlled test project should
+  still run preview-exact → production-different →
+  production-exact → superseded/rollback → disconnect/revoke
+  against it before treating the connector as field-proven.
+  Manual/offline operation remains permanent.
 - Implementation notes (PR #11): the bridge watches the repo root
   (`fs.watch`, debounced, version counter on repo state) and every
   state poll recomputes result-file metadata (size/mtime/sha256), so

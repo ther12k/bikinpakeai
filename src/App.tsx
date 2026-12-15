@@ -1573,6 +1573,13 @@ function Workspace({
               evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
               readyToRelease={deploy.ready}
               acceptedRevisionSha={currentImportedResult?.commit?.sha ?? null}
+              deploymentObservations={bridge.vercelObservation?.observations ?? []}
+              deploymentScope={bridge.vercelObservation?.scope ?? null}
+              deploymentConnection={bridge.vercelConnection}
+              vercelObservation={bridge.vercelObservation}
+              canObserveVercel={Boolean(bridge.repo?.capabilities?.vercelReadonly)}
+              vercelRunning={bridge.vercelRunning}
+              onObserveVercel={() => void bridge.observeVercel()}
               setChecks={setChecks}
               notify={notify}
             />

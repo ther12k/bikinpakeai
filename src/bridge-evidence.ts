@@ -107,6 +107,12 @@ export type RepoState = {
      * repository; the token never reaches the workspace. */
     githubReadonly?: boolean
     githubRepo?: string | null
+    /** Vercel read-only deployment observation (PR #23):
+     * operator-bound project (+ team; null team = personal
+     * account); the token never reaches the workspace. */
+    vercelReadonly?: boolean
+    vercelProject?: string | null
+    vercelTeam?: string | null
   }
   /** Existing handoff files at the repo root, for write preview. */
   handoffFiles?: ResultFileMeta[]
