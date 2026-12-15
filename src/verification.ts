@@ -27,6 +27,9 @@ export type VerificationRecord = {
   cancelled: boolean
   /** Repository state changed while the command ran. */
   drift: boolean
+  /** Process-group cleanup could not be verified; the bridge
+   * refuses further verification runs until restarted. */
+  cleanupUnverified: boolean
   truncated: boolean
   durationMs: number
   startedAt: string
@@ -53,7 +56,7 @@ export function validateVerificationRecord(
   if (!isRecord(v)) return null
   const {
     commandId, argv, outcome, exitCode, signal, timedOut, cancelled,
-    drift, truncated, durationMs, startedAt, finishedAt, repoId,
+    drift, cleanupUnverified, truncated, durationMs, startedAt, finishedAt, repoId,
     branch, head, runId, ctxId, specDigest, handoffDigest, output,
   } = v
   if (typeof commandId !== 'string' || !/^[0-9a-f]{16}$/.test(commandId))
@@ -69,7 +72,7 @@ export function validateVerificationRecord(
     return null
   if (!(signal === null || (typeof signal === 'string' && signal.length <= 32)))
     return null
-  for (const flag of [timedOut, cancelled, drift, truncated])
+  for (const flag of [timedOut, cancelled, drift, cleanupUnverified, truncated])
     if (typeof flag !== 'boolean') return null
   if (typeof durationMs !== 'number' || !Number.isFinite(durationMs) || durationMs < 0)
     return null
@@ -88,7 +91,7 @@ export function validateVerificationRecord(
   // timeout/cancel/drift. A forged incoherent record is no evidence.
   if (
     outcome === 'passed' &&
-    (exitCode !== 0 || signal !== null || timedOut || cancelled || drift)
+    (exitCode !== 0 || signal !== null || timedOut || cancelled || drift || cleanupUnverified)
   )
     return null
   return v as unknown as VerificationRecord

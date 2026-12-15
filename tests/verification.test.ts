@@ -289,6 +289,34 @@ describe('trusted-code gate + descendant cleanup (Dot PR #19)', () => {
   }, 60_000)
 })
 
+describe('descendant pipe lifecycle (Dot PR #19 89)', () => {
+  test('descendant holding stdout open does not stall completion; group killed', async () => {
+    const childScript =
+      "const {spawn}=require('child_process');" +
+      "const c=spawn(process.execPath,['-e',\"setTimeout(()=>require('fs').writeFileSync('late2.txt','x'),1500)\"],{stdio:'inherit'});c.unref();" +
+      "console.log('leader done')"
+    await withBridge(
+      { verifyCommands: [['bun', '-e', childScript]] },
+      async ({ base, token, repo, dir }) => {
+        const [command] = repo.capabilities.verifyCommands
+        const started = Date.now()
+        const body = await (
+          await run(base, token, { ...binding(repo), commandId: command.id })
+        ).json()
+        // Completion driven by leader exit + bounded cleanup, not
+        // by the descendant closing the inherited pipe (~1.5s) —
+        // and the descendant is killed before its late write.
+        expect(Date.now() - started).toBeLessThan(10_000)
+        expect(body.verification.outcome).toBe('unknown')
+        expect(body.verification.cleanupUnverified).toBe(false)
+        await new Promise((r) => setTimeout(r, 2000))
+        const { existsSync } = await import('node:fs')
+        expect(existsSync(join(dir, 'late2.txt'))).toBe(false)
+      },
+    )
+  }, 60_000)
+})
+
 describe('verification race + bounds (Gemini PR #19)', () => {
   test('two same-tick runs: exactly one spawns, other 409; oversized body 413', async () => {
     await withBridge(
@@ -350,6 +378,7 @@ describe('locallyVerified binding', () => {
     timedOut: false,
     cancelled: false,
     drift: false,
+    cleanupUnverified: false,
     truncated: false,
     durationMs: 10,
     startedAt: '2026-12-15T00:00:00.000Z',

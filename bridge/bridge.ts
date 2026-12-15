@@ -294,24 +294,31 @@ export function startVerification(
   let cancelled = false
   let timedOut = false
   let hardTimer: ReturnType<typeof setTimeout> | null = null
-  const killTree = () => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) return
+  // Group liveness, independent of leader liveness (Dot PR #19
+  // P2): a dead leader can leave descendants holding the group
+  // (and inherited pipes) alive; timeout/cancel must still reach
+  // them. ESRCH = group gone; EPERM = exists.
+  const groupAlive = (): boolean => {
+    if (!child?.pid) return false
     try {
-      // Negative pid: the whole process group (detached spawn).
-      if (child.pid) process.kill(-child.pid, 'SIGTERM')
-      else child.kill('SIGTERM')
-    } catch {
-      try { child.kill('SIGTERM') } catch { /* already gone */ }
+      process.kill(-child.pid, 0)
+      return true
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'EPERM'
     }
+  }
+  const killTree = () => {
+    if (!child?.pid || !groupAlive()) return
+    try {
+      process.kill(-child.pid, 'SIGTERM')
+    } catch { /* already gone */ }
     if (hardTimer) clearTimeout(hardTimer)
     hardTimer = setTimeout(() => {
-      // Recheck liveness: never SIGKILL a pid/pgid that may have
-      // been recycled after the child already exited.
-      if (!child || child.exitCode !== null || child.signalCode !== null)
-        return
+      // Only escalate while the group verifiably still exists, so
+      // a recycled pgid is never signalled after verified cleanup.
+      if (!child?.pid || !groupAlive()) return
       try {
-        if (child.pid) process.kill(-child.pid, 'SIGKILL')
-        else child.kill('SIGKILL')
+        process.kill(-child.pid, 'SIGKILL')
       } catch { /* already gone */ }
     }, 2_000)
     hardTimer.unref?.()
@@ -324,7 +331,7 @@ export function startVerification(
       truncated: boolean,
       spawnError: boolean,
       preSpawnDrift = false,
-      descendantsKilled = false,
+      cleanup: 'none' | 'killed' | 'unverified' = 'none',
     ) => {
       clearTimeout(timer)
       if (hardTimer) clearTimeout(hardTimer)
@@ -343,7 +350,8 @@ export function startVerification(
         drift = true // cannot re-observe: unknown, never passed
       }
       const outcome: VerificationRecord['outcome'] =
-        drift || spawnError || (descendantsKilled && !cancelled && !timedOut)
+        drift || spawnError || cleanup === 'unverified' ||
+        (cleanup === 'killed' && !cancelled && !timedOut)
           ? 'unknown'
           : cancelled || timedOut || signal !== null
             ? 'interrupted'
@@ -359,6 +367,7 @@ export function startVerification(
         timedOut,
         cancelled,
         drift,
+        cleanupUnverified: cleanup === 'unverified',
         truncated,
         durationMs: Date.now() - startedAt.getTime(),
         startedAt: startedAt.toISOString(),
@@ -411,28 +420,22 @@ export function startVerification(
     child.stdout?.on('data', onData)
     child.stderr?.on('data', onData)
     const childPid = child.pid
-    // Job-level lifetime boundary (Dot PR #19 P2): leader exit does
-    // not prove descendants stopped. Before the record is minted
-    // (and the single slot released), verify the whole process
-    // group is dead, escalating TERM -> KILL with bounded waits.
-    const groupAlive = (): boolean => {
-      if (!childPid) return false
-      try {
-        process.kill(-childPid, 0)
-        return true
-      } catch (e) {
-        return (e as NodeJS.ErrnoException).code === 'EPERM'
-      }
-    }
-    const cleanupGroup = async (): Promise<boolean> => {
-      if (!groupAlive()) return false
+    // Job-level lifetime boundary (Dot PR #19 P2): cleanup is
+    // driven by leader EXIT, not stdio close — a descendant
+    // holding an inherited pipe open must not stall completion.
+    // Before the record is minted (and the single slot released),
+    // verify the whole process group is dead, escalating
+    // TERM -> KILL with bounded waits, and distinguish verified
+    // gone from cleanup unverified (poll expired, group alive).
+    const cleanupGroup = async (): Promise<'none' | 'killed' | 'unverified'> => {
+      if (!groupAlive()) return 'none'
       for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
         try { process.kill(-childPid!, signal) } catch { /* gone */ }
         for (let i = 0; i < 20 && groupAlive(); i++)
           await new Promise((r) => setTimeout(r, 50))
-        if (!groupAlive()) return true
+        if (!groupAlive()) return 'killed'
       }
-      return true
+      return 'unverified'
     }
     let settled = false
     const settle = (
@@ -442,16 +445,20 @@ export function startVerification(
     ) => {
       if (settled) return
       settled = true
-      void cleanupGroup().then((descendantsKilled) =>
+      void (async () => {
+        const cleanup = await cleanupGroup()
+        // Brief bounded drain for output flushed around exit;
+        // cleanup already killed any pipe-holding descendant.
+        await new Promise((r) => setTimeout(r, 100))
         finish(
           code, signal,
           Buffer.concat(chunks).toString('utf8'),
-          truncated, spawnError, false, descendantsKilled,
-        ),
-      )
+          truncated, spawnError, false, cleanup,
+        )
+      })()
     }
     child.on('error', () => settle(null, null, true))
-    child.on('close', (code, signal) => settle(code, signal, false))
+    child.on('exit', (code, signal) => settle(code, signal, false))
     var timer = setTimeout(() => {
       timedOut = true
       killTree()
@@ -1264,6 +1271,10 @@ export function createBridge(options: BridgeOptions) {
   // await in /api/verify/run so concurrent requests cannot both
   // pass the guard and spawn parallel processes.
   let verifyInFlight = false
+  // Set when a run's process-group cleanup could not be verified:
+  // the runner stays unavailable until bridge restart rather than
+  // releasing the slot over a possibly-live job.
+  let verifyBlocked = false
   const log = options.log ?? console.log
   let pairingCode =
     options.pairingCode ??
@@ -1533,6 +1544,11 @@ export function createBridge(options: BridgeOptions) {
         // Reserve the slot synchronously, before any await, so two
         // concurrent requests cannot both pass and spawn parallel
         // processes (the first would leak past cancel/disconnect).
+        if (verifyBlocked)
+          return json(
+            { error: 'verification runner unavailable: a previous run cleanup could not be verified; restart the bridge' },
+            503, origin,
+          )
         if (verifyInFlight || activeVerify)
           return json({ error: 'a verification is already running' }, 409, origin)
         verifyInFlight = true
@@ -1553,12 +1569,14 @@ export function createBridge(options: BridgeOptions) {
                 await reader.cancel().catch(() => {})
                 return json({ error: 'verification request body read timed out' }, 408, origin)
               }
+              let raceTimer: ReturnType<typeof setTimeout> | undefined
               const read = await Promise.race([
                 reader.read(),
-                new Promise<null>((resolveRace) =>
-                  setTimeout(() => resolveRace(null), remaining),
-                ),
+                new Promise<null>((resolveRace) => {
+                  raceTimer = setTimeout(() => resolveRace(null), remaining)
+                }),
               ])
+              if (raceTimer) clearTimeout(raceTimer)
               if (read === null) {
                 await reader.cancel().catch(() => {})
                 return json({ error: 'verification request body read timed out' }, 408, origin)
@@ -1662,6 +1680,7 @@ export function createBridge(options: BridgeOptions) {
                 { error: 'session changed during verification; no record issued' },
                 401, origin,
               )
+            if (record.cleanupUnverified) verifyBlocked = true
             log(`Verification ${record.outcome}: ${command.argv.join(' ')} exit=${record.exitCode} (${runId})`)
             return json({ verification: record, repo: repoState() }, 200, origin)
           } finally {
