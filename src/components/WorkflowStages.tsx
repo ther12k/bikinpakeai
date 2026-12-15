@@ -1566,7 +1566,15 @@ function DeploymentEvidencePanel({
             ? `Simulated ${r.releaseRecord.version ?? ''}`.trim()
             : 'None recorded',
       tone: r.releaseRecord.kind === 'recorded' ? 'purple' : 'amber',
-      detail: 'Local metadata recorded by you — not provider evidence.',
+      // A simulated record must not read as user-recorded (PR #24
+      // internal rehearsal finding): the value said "Simulated"
+      // while this detail claimed "recorded by you".
+      detail:
+        r.releaseRecord.kind === 'simulated'
+          ? 'Simulated sample metadata — not recorded by you, and not provider evidence.'
+          : r.releaseRecord.kind === 'recorded'
+            ? 'Local metadata recorded by you — not provider evidence.'
+            : 'No release recorded yet — a record would be local metadata, not provider evidence.',
     },
     {
       label: 'Deployment observed',

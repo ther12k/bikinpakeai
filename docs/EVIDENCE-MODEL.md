@@ -333,3 +333,19 @@ verified with mock/fixture payloads only — no real Vercel project
 credentials were available, requested, or stored — so the
 real-project acceptance sequence remains an explicitly unproven
 operator gate, not a claimed result.
+
+### External dogfood prep (M4 PR #24) — gate OPEN
+
+Whether an unfamiliar engineer reads the dimensions above correctly
+is unproven. PR #24 ships the participant kit, facilitator guide,
+decision-accuracy rubric, and results template
+(`docs/dogfood/M4-EXTERNAL-VALIDATION.md`,
+`examples/dogfood-m4-prep/`) with the target fixed in advance
+(5 independent engineers / 5 repositories / 3 agent families,
+≥4/5 unassisted, 0 false-positive critical decisions), plus an
+internal rehearsal of the eight scenarios against the shipped
+evidence functions and a desktop+mobile readability check. The
+rehearsal found and fixed one misleading surface (a simulated
+release record whose detail claimed "recorded by you"). **This is
+prep, not external validation: the M4 G8 gate stays OPEN until real
+independent sessions are run and recorded.**

@@ -1,0 +1,96 @@
+{
+  "cohort": {
+    "agentFamiliesRepresented": 0,
+    "falsePositiveCriticalDecisions": null,
+    "gateVerdict": "OPEN — no external sessions yet",
+    "interfaceFixesMade": [],
+    "participantsRun": 0,
+    "repeatedMisunderstandings": [],
+    "repositoriesRepresented": 0,
+    "unassistedCoreCompletions": "0/0"
+  },
+  "externalGate": "OPEN / unproven",
+  "kit": "docs/dogfood/M4-EXTERNAL-VALIDATION.md",
+  "note": "Copy to examples/dogfood-m4/results.json for the real round. Internal rehearsal, author walkthroughs, and AI-agent walkthroughs never count toward the five participants. Record no secrets, no source code, no identifying details; participants are P1..P5.",
+  "participants": [
+    {
+      "agentFamily": null,
+      "closingVerbatim": {
+        "wouldStillCheckElsewhere": null,
+        "wouldTrustFor": null,
+        "wouldUseNextRelease": null
+      },
+      "consentRecorded": null,
+      "id": "P1",
+      "independenceNote": "not author/contributor; has not seen the evidence model before",
+      "independent": null,
+      "repositoryStackDomain": null,
+      "scenarios": {
+        "S1-success": {
+          "assistance": "none|hint|explanation|takeover",
+          "completed": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive",
+            "deployedRevision": null,
+            "independentlyObserved": null,
+            "ranLocally": null,
+            "remainsUnknown": null
+          },
+          "verbatimConfusion": null
+        },
+        "S2-failed-then-corrected": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S3-interrupted-verification": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S4-repository-drift": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S5-github-success-deployment-failure": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S6-wrong-revision-deployment": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S7-superseded-production": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        },
+        "S8-bridge-unavailable": {
+          "assistance": null,
+          "completed": null,
+          "decisionScores": {},
+          "verbatimConfusion": null
+        }
+      }
+    }
+  ],
+  "status": "PREP — template only, no external sessions run yet",
+  "target": {
+    "cliAgentFamilies": 3,
+    "falsePositiveCriticalDecisionsMax": 0,
+    "freshnessMismatchRecovery": "demonstrated (S4, S7)",
+    "independentSoloEngineers": 5,
+    "manualOfflineCompletion": "demonstrated (S8)",
+    "materiallyDifferentRepositories": 5,
+    "unassistedCoreCompletionsMin": "4/5"
+  }
+}
