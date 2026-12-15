@@ -35,6 +35,11 @@ import {
 import { useStored } from '../model'
 import type { PreviewProbe } from '../preview-probe'
 import { projectKey } from '../storage-keys'
+import {
+  githubEvidence,
+  validateGithubObservation,
+  type GithubObservation,
+} from '../github-observation'
 
 export type BridgeConnection = {
   repo: RepoState | null
@@ -94,6 +99,12 @@ export type BridgeConnection = {
   localVerification: LocalVerification
   verificationRunning: boolean
   runVerification: (commandId: string) => Promise<void>
+  /** GitHub read-only observation (PR #20): session-only, minted by
+   * the bridge; never persisted. Current only while the exact
+   * commit/remote/freshness binding holds. */
+  githubObservation: GithubObservation | null
+  githubRunning: boolean
+  observeGithub: () => Promise<void>
   cancelVerification: () => Promise<void>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
@@ -186,6 +197,10 @@ export function useBridgeConnection(
     useState<VerificationRecord | null>(null)
   const [verificationRunning, setVerificationRunning] = useState(false)
   const verifySeq = useRef(0)
+  const [githubObservation, setGithubObservation] =
+    useState<GithubObservation | null>(null)
+  const [githubRunning, setGithubRunning] = useState(false)
+  const githubSeq = useRef(0)
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
   const dismissed = useRef(new Set<string>())
@@ -259,6 +274,9 @@ export function useBridgeConnection(
       verifySeq.current++
       setVerification(null)
       setVerificationRunning(false)
+      githubSeq.current++
+      setGithubObservation(null)
+      setGithubRunning(false)
       fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
       return null
@@ -377,6 +395,9 @@ export function useBridgeConnection(
     verifySeq.current++
     setVerification(null)
     setVerificationRunning(false)
+    githubSeq.current++
+    setGithubObservation(null)
+    setGithubRunning(false)
     fetchedKey.current = ''
     setError('')
     if (active)
@@ -700,6 +721,52 @@ export function useBridgeConnection(
     }).catch(() => {})
   }, [])
 
+  const observeGithub = useCallback(async () => {
+    const active = session.current
+    if (!active || !repo) {
+      setError('Connect the bridge before observing GitHub.')
+      return
+    }
+    const seq = ++githubSeq.current
+    setGithubObservation(null)
+    setGithubRunning(true)
+    setError('')
+    try {
+      const res = await fetch(`${active.baseUrl}/api/github/observe`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${active.token}`,
+          'content-type': 'application/json',
+        },
+        // Explicit click; the workspace supplies no repo/commit/token.
+        body: JSON.stringify({ confirmed: true }),
+      })
+      const body = await res.json().catch(() => null)
+      if (session.current?.gen !== active.gen || githubSeq.current !== seq)
+        return
+      if (!res.ok)
+        throw new Error(body?.error ?? `GitHub observation failed (${res.status})`)
+      const observation = validateGithubObservation(body?.observation)
+      if (!observation)
+        throw new Error('Bridge returned a malformed GitHub observation — treated as no evidence.')
+      // Must echo the operator binding + exact local HEAD requested.
+      if (
+        observation.repository.toLowerCase() !== (repo.capabilities?.githubRepo ?? '').toLowerCase() ||
+        observation.commit.toLowerCase() !== repo.head.toLowerCase() ||
+        observation.localHead.toLowerCase() !== repo.head.toLowerCase()
+      )
+        throw new Error('GitHub observation binding did not match the bound repo/HEAD — treated as no evidence.')
+      setGithubObservation(observation)
+      if (body?.repo) observe(body.repo as RepoState)
+    } catch (e) {
+      if (session.current?.gen === active.gen && githubSeq.current === seq)
+        setError(e instanceof Error ? e.message : 'GitHub observation failed.')
+    } finally {
+      if (session.current?.gen === active.gen && githubSeq.current === seq)
+        setGithubRunning(false)
+    }
+  }, [repo, observe])
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -799,6 +866,9 @@ export function useBridgeConnection(
     }),
     verificationRunning,
     runVerification,
+    githubObservation,
+    githubRunning,
+    observeGithub,
     cancelVerification,
     writeHandoff,
     connect,
@@ -843,6 +913,7 @@ export function BridgePanel({
         'READ-ONLY',
         repo?.capabilities?.handoffWrite ? 'HANDOFF WRITE' : null,
         repo?.capabilities?.verify ? 'VERIFICATION RUNNER' : null,
+        repo?.capabilities?.githubReadonly ? 'GITHUB READ-ONLY' : null,
       ].filter(Boolean).join(' + ')} · RESULT WATCHING)</div>
       {!repo ? (
         <>
@@ -856,8 +927,13 @@ export function BridgePanel({
             to allowlist exact verification commands (argv, no shell)
             for Locally verified evidence. Trusted repository code
             only: commands run with your user privileges, not
-            sandboxed. Manual export/import and
-            manual verification keep working without either.
+            sandboxed. Add{' '}
+            <code>--github-repo owner/name</code> with{' '}
+            <code>BIKINPAKEAI_GITHUB_TOKEN</code> set in the bridge
+            environment for read-only GitHub commit/PR/CI observation
+            (token stays in the bridge, never in this workspace).
+            Manual export/import and
+            manual verification keep working without any of these.
           </p>
           <label className="bridge-field">
             Bridge URL
@@ -1084,6 +1160,51 @@ export function BridgePanel({
                   {bridge.verification.output.slice(-1200)}
                 </pre>
               )}
+            </>
+          )}
+          {repo.capabilities?.githubReadonly && (
+            <>
+              <p className="handoff-note" role="status">
+                GitHub (read-only, operator-bound{' '}
+                {repo.capabilities.githubRepo}):{' '}
+                {(() => {
+                  const ev = githubEvidence(bridge.githubObservation, repo.head)
+                  const obs = bridge.githubObservation
+                  if (!obs) return 'not observed yet'
+                  return (
+                    <>
+                      <strong>{ev.label}</strong>
+                      {ev.reason ? ` — ${ev.reason}` : ''} · commit{' '}
+                      {obs.commit.slice(0, 7)} · CI {obs.ci.state}
+                      {obs.ci.total > 0 &&
+                        ` (${obs.ci.passed}/${obs.ci.total} passed)`}
+                      {obs.ci.state === 'missing' &&
+                        ' — no checks reported, not a pass'}
+                      {obs.branches.length > 0 &&
+                        ` · branch ${obs.branches.join(', ')}`}
+                      {obs.ci.incomplete &&
+                        ' · CI list incomplete (partial, not a pass)'}
+                      {obs.pullRequests.length > 0 &&
+                        ` · PR ${obs.pullRequests.map((pr) => `#${pr.number} ${pr.state}`).join(', ')}`}
+                      {` · observed ${new Date(obs.observedAt).toLocaleTimeString()}`}
+                      {' — remote provenance only, not locally verified or deployment proof'}
+                    </>
+                  )
+                })()}
+              </p>
+              {bridge.githubObservation?.ci.checks.slice(0, 8).map((check) => (
+                <p className="handoff-note bridge-file" key={check.name}>
+                  {check.state} {check.name}
+                </p>
+              ))}
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                disabled={bridge.githubRunning}
+                onClick={() => void bridge.observeGithub()}
+              >
+                {bridge.githubRunning ? 'Observing GitHub…' : 'Observe GitHub (read-only)'}
+              </button>
             </>
           )}
           <button

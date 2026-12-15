@@ -103,6 +103,10 @@ export type RepoState = {
     /** Runner is trusted-code-only: host privileges, not sandboxed. */
     verifyTrustedCodeOnly?: boolean
     verifyCommands?: { id: string; argv: string[] }[]
+    /** GitHub read-only observation (PR #20): operator-bound
+     * repository; the token never reaches the workspace. */
+    githubReadonly?: boolean
+    githubRepo?: string | null
   }
   /** Existing handoff files at the repo root, for write preview. */
   handoffFiles?: ResultFileMeta[]

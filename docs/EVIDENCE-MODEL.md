@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16), and locally verified runner (PR #19) implemented** — Simulated / Agent reported / Repo matched / Locally verified (PR #12 preview probe remains transport-only, below). Companion docs:
+Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16), locally verified runner (PR #19), and GitHub read-only observation (PR #20) implemented** — Simulated / Agent reported / Repo matched / Locally verified (PR #12 preview probe remains transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -190,6 +190,17 @@ single imported-result slot migrates as one historical run.
   evidence only (never persisted/imported/exported); drift or
   disconnect downgrades it, and failed/interrupted/unknown outcomes
   are shown as such, never as verified.
+- **GitHub observed** (PR #20) is remote provenance, an independent
+  dimension — not a rung above Locally verified and not deployment
+  proof. It states only that GitHub reported the operator-bound
+  repository, the exact local HEAD commit, its PRs, and CI state
+  (pending/success/failure/cancelled/unknown/missing) at the
+  observation time. Missing checks never count as passed; a
+  different commit, a mismatched local remote, or an observation
+  older than 15 minutes is stale/wrong-repository, never current
+  evidence. The GitHub token lives only in the bridge process
+  environment/memory and never enters snapshots, exports,
+  IndexedDB, logs, or the workspace.
 
 ## Privacy: snapshots and environment data
 

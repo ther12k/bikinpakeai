@@ -5,11 +5,16 @@
 // M3 PR #19 adds a second, separate opt-in capability, also off by
 // default: the locally verified runner (operator-allowlisted argv
 // commands only, no shell — see below).
+// M3 PR #20 adds a third, separate opt-in capability, also off by
+// default: GitHub read-only observation (fixed GET endpoints on
+// api.github.com; the token lives only in this process — see below).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
 //                        [--allow-verify-trusted-repo
 //                         --verify-command '["bun","test","tests/"]']...
+//                        [--github-repo owner/name]   (token via env
+//                         BIKINPAKEAI_GITHUB_TOKEN, never a CLI arg)
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -48,6 +53,15 @@
 //   binds runId/ctx/digests + observed repo/head; repository drift
 //   during the run makes the outcome unknown, never passed. Manual
 //   verification remains the permanent path.
+// - GitHub observation: none unless the operator bound an explicit
+//   owner/name with --github-repo AND supplied a token via the
+//   BIKINPAKEAI_GITHUB_TOKEN environment variable (never a CLI arg,
+//   never sent to the workspace, never logged, never persisted).
+//   Fixed GET-only endpoints on api.github.com for the bound repo
+//   and the exact local HEAD commit; no writes, no other hosts, no
+//   redirects. "GitHub observed" is remote provenance only — not
+//   locally verified, not deployment proof, missing CI never
+//   counts as passed. Manual/offline operation is permanent.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -75,6 +89,12 @@ import type {
   VerificationRecord,
   VerifyCommand,
 } from '../src/verification'
+import {
+  parseGithubRemote,
+  parseGithubRepoSlug,
+  summarizeCi,
+  type GithubObservation,
+} from '../src/github-observation'
 
 export type BridgeOptions = {
   repo: string
@@ -102,6 +122,17 @@ export type BridgeOptions = {
   /** Test seam only: simulate cleanup outcomes (e.g. unverified)
    * that cannot be produced with killable processes. */
   startVerificationOverride?: typeof startVerification
+  /** GitHub read-only binding (PR #20): explicit "owner/name".
+   * Absent = no connector; pairing never enables it and the
+   * workspace can never choose or change the repository. */
+  githubRepo?: string
+  /** GitHub token, supplied by the operator via environment only.
+   * Held in this process's memory; never returned, logged, or
+   * persisted. Required iff githubRepo is set. */
+  githubToken?: string
+  /** Test seam only: stand in for api.github.com fetch. Production
+   * always uses the fixed https://api.github.com host. */
+  githubFetch?: typeof fetch
   log?: (line: string) => void
 }
 
@@ -138,13 +169,30 @@ const MAX_PROBE_BYTES = 64 * 1024
 const PROBE_TIMEOUT_MS = 3000
 const MAX_PROBE_REDIRECTS = 3
 
+/** Minimal environment for every git subprocess (Dot PR #20 P1):
+ * the bridge process may hold secrets (GitHub token) in its
+ * environment; git and anything it invokes (hooks, credential
+ * helpers, pagers) must never inherit them. */
+function gitEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_PAGER: 'cat',
+    PAGER: 'cat',
+  }
+  for (const key of ['PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'SystemRoot', 'PATHEXT'])
+    if (process.env[key]) env[key] = process.env[key]!
+  return env
+}
+
 function git(repo: string, args: string[]): string {
   const run = spawnSync('git', ['-C', repo, ...args], {
     encoding: 'utf8',
     timeout: 10_000,
+    env: gitEnv(),
   })
   if (run.status !== 0)
-    throw new Error(`git ${args[0]} failed: ${(run.stderr || '').trim()}`)
+    // Sanitized: stderr can echo remote URLs/credentials; status only.
+    throw new Error(`git ${args[0]} failed (exit ${run.status ?? 'signal'})`)
   return run.stdout
 }
 
@@ -1250,6 +1298,179 @@ export function isAllowedOrigin(origin: string | null): boolean {
 const safeEqual = (a: string, b: string) =>
   a.length === b.length && timingSafeEqual(Buffer.from(a), Buffer.from(b))
 
+
+/** GitHub read-only observation (PR #20). Fixed GET endpoints on
+ * api.github.com for the operator-bound repository and the exact
+ * local HEAD commit. The token is used only in the Authorization
+ * header of these requests; error bodies are never echoed (status
+ * only), redirects are refused, responses are size-capped, and the
+ * whole observation has one deadline. Throws sanitized errors. */
+export async function observeGithub(
+  repo: string,
+  slug: string,
+  token: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<GithubObservation> {
+  const state = readRepoState(repo)
+  const commit = state.head
+  // Local remote binding: a parseable GitHub origin that names a
+  // different repository refuses the observation outright — remote
+  // evidence for another repo must never satisfy this one.
+  let localRemoteMatched: boolean | null = null
+  try {
+    const remote = git(repo, ['remote', 'get-url', 'origin']).trim()
+    const remoteSlug = parseGithubRemote(remote)
+    if (remoteSlug) localRemoteMatched = remoteSlug.toLowerCase() === slug.toLowerCase()
+  } catch {
+    localRemoteMatched = null // no origin remote; explicit binding stands
+  }
+  if (localRemoteMatched === false)
+    throw new Error(
+      'local origin remote does not match the bound GitHub repository; refusing to observe',
+    )
+  const deadline = Date.now() + 10_000
+  const get = async (path: string): Promise<unknown> => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('GitHub observation timed out')
+    let res: Response
+    try {
+      res = await fetchImpl(`https://api.github.com${path}`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(remaining),
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'user-agent': 'bikinpakeai-bridge',
+        },
+      })
+    } catch {
+      throw new Error('GitHub unreachable (network error or timeout)')
+    }
+    if (!res.ok) {
+      // Status only: never echo the body, never leak the token.
+      await res.body?.cancel().catch(() => {})
+      throw new Error(
+        res.status === 401 || res.status === 403
+          ? `GitHub refused the token (${res.status}) — check its read-only scopes`
+          : res.status === 404
+            ? 'GitHub repository or commit not found (404) — is the commit pushed?'
+            : `GitHub observation failed (${res.status})`,
+      )
+    }
+    // Bounded read: a hostile/huge body cannot exhaust memory.
+    const cap = 1024 * 1024
+    let text = ''
+    let total = 0
+    if (res.body) {
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > cap) {
+          await reader.cancel().catch(() => {})
+          throw new Error('GitHub response too large')
+        }
+        text += decoder.decode(value, { stream: true })
+      }
+      text += decoder.decode()
+    }
+    try {
+      return JSON.parse(text)
+    } catch {
+      throw new Error('GitHub returned malformed JSON')
+    }
+  }
+  const base = `/repos/${slug}`
+  const repoInfo = (await get(base)) as {
+    full_name?: unknown
+    default_branch?: unknown
+    private?: unknown
+  }
+  if (
+    typeof repoInfo?.full_name !== 'string' ||
+    repoInfo.full_name.toLowerCase() !== slug.toLowerCase()
+  )
+    throw new Error('GitHub repository identity did not match the binding')
+  const commitInfo = (await get(`${base}/commits/${commit}`)) as {
+    sha?: unknown
+  }
+  if (
+    typeof commitInfo?.sha !== 'string' ||
+    commitInfo.sha.toLowerCase() !== commit.toLowerCase()
+  )
+    throw new Error('GitHub commit identity did not match local HEAD')
+  const pulls = (await get(`${base}/commits/${commit}/pulls?per_page=20`)) as {
+    number?: unknown
+    state?: unknown
+  }[]
+  const branchHeads = (await get(
+    `${base}/commits/${commit}/branches-where-head?per_page=20`,
+  )) as { name?: unknown }[]
+  // Paginate check-runs (Dot P2): a first-page-only summary must
+  // never read success. Fetch up to 10 pages; if GitHub's
+  // total_count still exceeds what was fetched, the summary is
+  // incomplete and classifies unknown, never success.
+  const allCheckRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[] = []
+  let checkTotal = 0
+  for (let page = 1; page <= 10; page++) {
+    const pageData = (await get(
+      `${base}/commits/${commit}/check-runs?per_page=100&page=${page}`,
+    )) as { total_count?: unknown; check_runs?: unknown }
+    if (typeof pageData?.total_count === 'number')
+      checkTotal = pageData.total_count
+    const runs = Array.isArray(pageData?.check_runs)
+      ? (pageData.check_runs as typeof allCheckRuns)
+      : []
+    allCheckRuns.push(...runs)
+    if (runs.length < 100 || allCheckRuns.length >= checkTotal) break
+  }
+  const ciIncomplete = checkTotal > allCheckRuns.length
+  const combined = (await get(`${base}/commits/${commit}/status`)) as {
+    state?: unknown
+    total_count?: unknown
+  }
+  // HEAD drift during the observation downgrades it: re-read local
+  // state and refuse to mint evidence for a moved tree.
+  const after = readRepoState(repo)
+  if (after.head !== commit || after.repoId !== state.repoId)
+    throw new Error('local HEAD moved during GitHub observation; observe again')
+  return {
+    repository: repoInfo.full_name as string,
+    defaultBranch:
+      typeof repoInfo.default_branch === 'string'
+        ? repoInfo.default_branch.slice(0, 255)
+        : null,
+    isPrivate: typeof repoInfo.private === 'boolean' ? repoInfo.private : null,
+    commit,
+    localHead: commit,
+    localRemoteMatched,
+    pullRequests: (Array.isArray(pulls) ? pulls : [])
+      .filter(
+        (pr) =>
+          Number.isInteger(pr?.number) && typeof pr?.state === 'string',
+      )
+      .slice(0, 20)
+      .map((pr) => ({
+        number: pr.number as number,
+        state: (pr.state as string).slice(0, 32),
+      })),
+    branches: (Array.isArray(branchHeads) ? branchHeads : [])
+      .filter((b) => typeof b?.name === 'string')
+      .slice(0, 20)
+      .map((b) => (b.name as string).slice(0, 255)),
+    ci: summarizeCi(
+      allCheckRuns,
+      combined && typeof combined === 'object' ? combined : null,
+      ciIncomplete,
+    ),
+    observedAt: new Date().toISOString(),
+  }
+}
+
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
   const verifyCommands = validateVerifyCommands(options.verifyCommands)
@@ -1257,6 +1478,18 @@ export function createBridge(options: BridgeOptions) {
     throw new Error(
       'verification commands require --allow-verify-trusted-repo: they run trusted repository code with your user privileges (not sandboxed)',
     )
+  const githubRepo = options.githubRepo
+    ? parseGithubRepoSlug(options.githubRepo)
+    : null
+  if (options.githubRepo && !githubRepo)
+    throw new Error('--github-repo must be an explicit owner/name binding')
+  const githubToken = options.githubToken ?? ''
+  if (githubRepo && (!githubToken || /\s/.test(githubToken) || githubToken.length > 512))
+    throw new Error(
+      'GitHub observation requires a token via the BIKINPAKEAI_GITHUB_TOKEN environment variable (never a CLI arg)',
+    )
+  if (!githubRepo && githubToken)
+    throw new Error('GitHub token supplied without --github-repo owner/name binding')
   const verifyBounds = {
     timeoutMs: Math.min(
       Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
@@ -1317,6 +1550,8 @@ export function createBridge(options: BridgeOptions) {
       verify: verifyCommands.length > 0,
       verifyTrustedCodeOnly: verifyCommands.length > 0,
       verifyCommands,
+      githubReadonly: githubRepo !== null,
+      githubRepo,
     },
     handoffFiles: readHandoffFiles(repo),
   })
@@ -1709,6 +1944,46 @@ export function createBridge(options: BridgeOptions) {
           verifyInFlight = false
         }
       }
+      if (req.method === 'POST' && url.pathname === '/api/github/observe') {
+        // Separate capability: pairing/token/origin are necessary
+        // but never sufficient — the operator must have bound a
+        // GitHub repository + token at startup. The workspace
+        // supplies nothing: no repo, no commit, no token.
+        if (!githubRepo)
+          return json(
+            { error: 'GitHub observation is not enabled on this bridge (restart with --github-repo owner/name and BIKINPAKEAI_GITHUB_TOKEN set); manual operation still works' },
+            403, origin,
+          )
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        try {
+          const observation = await observeGithub(
+            repo,
+            githubRepo,
+            githubToken,
+            options.githubFetch ?? fetch,
+          )
+          // Session changed mid-observation: no evidence to a
+          // different session.
+          if (
+            !token || token !== sessionToken ||
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin
+          )
+            return json(
+              { error: 'session changed during GitHub observation; no evidence issued' },
+              401, origin,
+            )
+          log(
+            `GitHub observed ${githubRepo}@${observation.commit.slice(0, 7)} CI=${observation.ci.state}`,
+          )
+          return json({ observation, repo: repoState() }, 200, origin)
+        } catch (e) {
+          return json(
+            { error: e instanceof Error ? e.message : 'GitHub observation failed' },
+            502, origin,
+          )
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         activeVerify?.cancel()
         token = null
@@ -1755,6 +2030,11 @@ if (import.meta.main) {
     }
   }
   const allowHandoffWrite = args.includes('--allow-handoff-write')
+  const githubRepo = flag('--github-repo')
+  // Token from the environment only: a CLI arg would leak via ps.
+  const githubToken = process.env.BIKINPAKEAI_GITHUB_TOKEN
+  // Capture-then-delete: no child process can inherit it afterwards.
+  delete process.env.BIKINPAKEAI_GITHUB_TOKEN
   const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {
@@ -1770,7 +2050,7 @@ if (import.meta.main) {
   try {
     bridge = createBridge({
       repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
-      allowVerifyTrustedRepo,
+      allowVerifyTrustedRepo, githubRepo, githubToken,
     })
   } catch (e) {
     console.error(e instanceof Error ? e.message : 'invalid bridge options')
@@ -1779,12 +2059,15 @@ if (import.meta.main) {
   const caps = [
     allowHandoffWrite ? 'explicit handoff write' : null,
     verifyCommands.length ? 'locally verified runner' : null,
+    githubRepo ? 'GitHub read-only observation' : null,
   ].filter(Boolean)
   console.log(`bikinpakeai bridge (${caps.length ? `read-only + ${caps.join(' + ')}` : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   if (allowHandoffWrite)
     console.log(`Handoff write ENABLED: paired workspace may write ${HANDOFF_FILENAMES.join(' + ')} at the repository root, only on explicit confirmed request.`)
   if (verifyCommands.length)
     console.log(`Verification runner ENABLED (trusted repository code only — commands run with your user privileges, NOT sandboxed): paired workspace may run only these operator-allowlisted commands (no shell) in the bound repo: ${verifyCommands.map((c) => JSON.stringify(c)).join(' ')}`)
+  if (githubRepo)
+    console.log(`GitHub observation ENABLED (read-only): paired workspace may observe ${githubRepo} commit/PR/CI state for the exact local HEAD. Token stays in this process; nothing is written to GitHub.`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

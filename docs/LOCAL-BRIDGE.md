@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write (M3 PR #18) and locally verified runner (M3 PR #19) implemented** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write (`--allow-handoff-write`) and the verification runner (`--verify-command '<json argv>'`, repeatable) are separate operator-authorized capabilities, off by default; pairing grants neither. Written for M2
+Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write (M3 PR #18), locally verified runner (M3 PR #19), and GitHub read-only observation (M3 PR #20) implemented** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write (`--allow-handoff-write`) and the verification runner (`--verify-command '<json argv>'`, repeatable) are separate operator-authorized capabilities, off by default; pairing grants neither. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -161,6 +161,24 @@ Start bridge → pair → bind repo → show branch → show HEAD
   holds only while the accepted v3 result, active export, and current
   clean repo observation all still match; any drift or disconnect
   downgrades it. Manual verification remains permanent.
+- GitHub read-only observation (PR #20, separate capability): the
+  operator binds an explicit repository at startup
+  (`--github-repo owner/name`) and supplies a read-only token via
+  the `BIKINPAKEAI_GITHUB_TOKEN` environment variable only — never
+  a CLI arg (ps-visible), never sent to the workspace, never
+  logged, never persisted in snapshots/exports/IndexedDB. The
+  paired workspace can only trigger an observation; it supplies no
+  repository, commit, or token. The bridge issues fixed GET-only
+  requests to `api.github.com` (repository, exact local HEAD
+  commit, its pull requests, check-runs, combined status),
+  refuses redirects, caps responses at 1 MiB under one 10 s
+  deadline, and echoes only HTTP status on error. A parseable
+  local `origin` remote naming a different repository refuses the
+  observation before any request; HEAD drift during it refuses to
+  mint evidence. The observation is session-only and downgrades
+  when local HEAD moves or it ages past 15 minutes. Disconnect =
+  restart the bridge without the flags; revoke the token at
+  GitHub. Manual/offline operation remains permanent.
 - Implementation notes (PR #11): the bridge watches the repo root
   (`fs.watch`, debounced, version counter on repo state) and every
   state poll recomputes result-file metadata (size/mtime/sha256), so
