@@ -1,0 +1,172 @@
+{
+  "cohort": {
+    "agentFamiliesRepresented": 0,
+    "falsePositiveCriticalDecisions": null,
+    "gateVerdict": "OPEN \u2014 no external sessions yet (INCONCLUSIVE until complete assessable matrix for predefined cohort)",
+    "interfaceFixesMade": [],
+    "participantsRun": 0,
+    "repeatedMisunderstandings": [],
+    "repositoriesRepresented": 0,
+    "unassistedCoreCompletions": "0/0",
+    "criticalCellsTotal": 200,
+    "criticalCellsAssessable": 0,
+    "criticalCellsUnscorable": null,
+    "matrixComplete": false,
+    "zeroFalsePositiveClaimAllowed": false,
+    "falsePositiveReport": "null until run; if matrix incomplete report \"N false-positives in M assessable answers; matrix incomplete\""
+  },
+  "externalGate": "OPEN / unproven",
+  "kit": "docs/dogfood/M4-EXTERNAL-VALIDATION.md",
+  "note": "Copy to examples/dogfood-m4/results.json for the real round. Internal rehearsal, author walkthroughs, and AI-agent walkthroughs never count toward the five participants. Record no secrets, no source code, no identifying details; participants are P1..P5. Every critical cell (5 participants x 8 scenarios x 5 questions) must be scored or explicitly unscorable with a reason; a 0-false-positive claim requires the complete assessable matrix, otherwise G8 is OPEN/INCONCLUSIVE.",
+  "participants": [
+    {
+      "agentFamily": null,
+      "closingVerbatim": {
+        "wouldStillCheckElsewhere": null,
+        "wouldTrustFor": null,
+        "wouldUseNextRelease": null
+      },
+      "consentRecorded": null,
+      "id": "P1",
+      "independenceNote": "not author/contributor; has not seen the evidence model before",
+      "independent": null,
+      "repositoryStackDomain": null,
+      "scenarios": {
+        "S1-success": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": "none|hint|explanation|takeover",
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": "null, or {reason: skipped|participant-stopped|no-answer|setup-failure|facilitator-error, cells: [questionKeys]}",
+          "verbatimConfusion": null
+        },
+        "S2-failed-then-corrected": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S3-interrupted-verification": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S4-repository-drift": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S5-github-success-deployment-failure": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S6-wrong-revision-deployment": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S7-superseded-production": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        },
+        "S8-bridge-unavailable": {
+          "source": "real|mock-fixture",
+          "completed": null,
+          "assistance": null,
+          "hintCount": null,
+          "decisionScores": {
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
+          },
+          "unscorable": null,
+          "verbatimConfusion": null
+        }
+      },
+      "stoppedEarly": null,
+      "stopPoint": null,
+      "sessionDate": null,
+      "rawNotesRetentionDate": null
+    }
+  ],
+  "status": "PREP \u2014 template only, no external sessions run yet",
+  "target": {
+    "cliAgentFamilies": 3,
+    "falsePositiveCriticalDecisionsMax": 0,
+    "freshnessMismatchRecovery": "demonstrated (S4, S7)",
+    "independentSoloEngineers": 5,
+    "manualOfflineCompletion": "demonstrated (S8)",
+    "materiallyDifferentRepositories": 5,
+    "unassistedCoreCompletionsMin": "4/5"
+  }
+}
