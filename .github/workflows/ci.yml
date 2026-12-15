@@ -1,5 +1,6 @@
 name: CI
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -15,3 +16,22 @@ jobs:
       - run: bun run check
       - run: bun test tests/
       - run: bun run build
+  e2e:
+    # Optional/manual: browser scenario is slower than verify; run on demand.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile
+      - run: bunx playwright-core install --with-deps chromium
+      - run: bun run build
+      - run: bun run e2e
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-output
+          path: examples/e2e/output
+          if-no-files-found: ignore
