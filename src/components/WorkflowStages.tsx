@@ -1719,10 +1719,17 @@ function DeploymentEvidencePanel({
               production is not observed serving it.
             </p>
           )}
-          {vercel.incomplete && (
+          {vercel.currentEvidenceIncomplete && (
             <p className="handoff-note deployment-note" role="status">
-              Observation incomplete — missing, malformed, or
-              unpaged provider data is unknown, never success.
+              Current deployment evidence incomplete — pointer,
+              identity, or revision provenance not established is
+              unknown, never success.
+            </p>
+          )}
+          {vercel.historyTruncated && !vercel.currentEvidenceIncomplete && (
+            <p className="handoff-note deployment-note" role="status">
+              Deployment history truncated — older deployments were
+              not observed; the current pointer above is unaffected.
             </p>
           )}
           {vercel.notes.map((note) => (

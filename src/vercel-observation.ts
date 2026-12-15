@@ -12,10 +12,15 @@
 //   pointer was established; otherwise its serving is unknown.
 // - Preview deployments (target null/'preview') are preview evidence,
 //   never production. Custom/staging targets keep their own name.
-// - Source revision comes only from provider git metadata
-//   (github/gitlab/bitbucket commit SHA) and only as a full SHA;
-//   missing/short/conflicting metadata is null (correlation unknown),
-//   never guessed from branch or timing.
+// - Source revision is verified ONLY when the deployment carries a
+//   provider git source (gitSource) whose type and repository id
+//   match the project's linked Git repository (project.link), with
+//   a full SHA consistent with any commit metadata. Deployment
+//   `meta` is caller-settable (vercel deploy --meta), so a
+//   SHA-shaped meta value alone is unverified: sha stays null
+//   (correlation unknown) and can never establish exact delivery.
+//   Missing/short/conflicting values are likewise null, never
+//   guessed from branch or timing.
 // - READY is provider-reported readiness, not application health and
 //   not serving. No mutations, no promotion, no health claim.
 // - Incomplete data (pagination beyond the fetched page, malformed or
@@ -60,8 +65,14 @@ export type VercelObservationBundle = {
   currentProductionDeploymentId: string | null
   productionPointer: 'provider-established' | 'unknown'
   /** True when anything needed for a complete picture was missing,
-   * malformed, out of scope, or beyond the fetched page. */
+   * malformed, out of scope, or beyond the fetched page. The two
+   * kinds below distinguish truncated deployment *history* (older
+   * deployments unobserved; the current pointer can still be
+   * established) from incomplete *current* evidence (pointer,
+   * identity, or revision provenance not established). */
   incomplete: boolean
+  historyTruncated: boolean
+  currentEvidenceIncomplete: boolean
   notes: string[]
   observedAt: string
 }
@@ -143,25 +154,96 @@ const REF_KEYS = [
   'gitCommitRef',
 ] as const
 
-/** Source revision from provider git metadata only. A full SHA from
- * exactly one consistent value; short/missing/conflicting = null. */
-export function vercelSourceRevision(meta: unknown): {
+export type VercelGitLink = {
+  type: string
+  repoId: string | null
+  org: string | null
+  repo: string | null
+}
+
+/** The project's linked Git repository identity (project.link), or
+ * null when the project is not Git-linked. This is the independent
+ * repository identity a deployment git source must match. */
+export function vercelGitLink(project: unknown): VercelGitLink | null {
+  if (!isRecord(project) || !isRecord(project.link)) return null
+  const link = project.link
+  const type = str(link.type)?.toLowerCase()
+  if (!type || !['github', 'gitlab', 'bitbucket'].includes(type)) return null
+  const repoId =
+    typeof link.repoId === 'number' || typeof link.repoId === 'string'
+      ? String(link.repoId)
+      : null
+  const org = str(link.org)
+  const repo = str(link.repo)
+  if (!repoId && !(org && repo)) return null
+  return { type, repoId, org, repo }
+}
+
+/**
+ * Verified source revision for one deployment (Dot PR #23 P1).
+ * Deployment `meta` is caller-settable, so a meta SHA alone proves
+ * nothing. The SHA counts only when the deployment's provider
+ * `gitSource` matches the project's linked repository (same type;
+ * same repoId when both are present; org/repo identity present on
+ * the link) and its full SHA agrees with any meta SHA. Otherwise
+ * sha is null and `unverifiedMetaSha` reports what was claimed.
+ */
+export function vercelSourceRevision(
+  deployment: Record<string, unknown>,
+  link: VercelGitLink | null,
+): {
   sha: string | null
   branch: string | null
   conflict: boolean
+  unverifiedMetaSha: string | null
 } {
-  if (!isRecord(meta)) return { sha: null, branch: null, conflict: false }
-  const shas = new Set<string>()
-  for (const key of SHA_KEYS) {
-    const value = meta[key]
-    if (isFullSha(value)) shas.add(value.toLowerCase())
-  }
-  const branch =
-    REF_KEYS.map((key) => str(meta[key])).find(Boolean)?.slice(0, 255) ?? null
+  const meta = isRecord(deployment.meta) ? deployment.meta : null
+  const metaShas = new Set<string>()
+  if (meta)
+    for (const key of SHA_KEYS) {
+      const value = meta[key]
+      if (isFullSha(value)) metaShas.add(value.toLowerCase())
+    }
+  const metaBranch = meta
+    ? REF_KEYS.map((key) => str(meta[key])).find(Boolean)?.slice(0, 255) ?? null
+    : null
+  const gitSource = isRecord(deployment.gitSource)
+    ? deployment.gitSource
+    : null
+  const gitSha = gitSource && isFullSha(gitSource.sha)
+    ? gitSource.sha.toLowerCase()
+    : null
+  const gitBranch = gitSource ? str(gitSource.ref)?.slice(0, 255) ?? null : null
+  const branch = gitBranch ?? metaBranch
+  const conflict =
+    metaShas.size > 1 ||
+    (gitSha !== null && metaShas.size === 1 && !metaShas.has(gitSha))
+  if (conflict)
+    return { sha: null, branch, conflict: true, unverifiedMetaSha: null }
+  const gitRepoId =
+    gitSource &&
+    (typeof gitSource.repoId === 'number' ||
+      typeof gitSource.repoId === 'string')
+      ? String(gitSource.repoId)
+      : null
+  const gitType = gitSource ? str(gitSource.type)?.toLowerCase() : null
+  const verified =
+    link !== null &&
+    gitSource !== null &&
+    gitSha !== null &&
+    gitType === link.type &&
+    // Repository identity must actually match: a git source for a
+    // different repository (or with no repo identity to check
+    // against a repoId-bearing link) is not provenance here.
+    (link.repoId === null || gitRepoId === link.repoId) &&
+    gitRepoId !== null
+  if (verified)
+    return { sha: gitSha, branch, conflict: false, unverifiedMetaSha: null }
   return {
-    sha: shas.size === 1 ? [...shas][0] : null,
+    sha: null,
     branch,
-    conflict: shas.size > 1,
+    conflict: false,
+    unverifiedMetaSha: metaShas.size === 1 ? [...metaShas][0] : gitSha,
   }
 }
 
@@ -243,8 +325,14 @@ export function mapVercelObservation(input: {
     throw new Error('Vercel project account did not match the bound team')
 
   const notes: string[] = []
-  let incomplete = false
+  let historyTruncated = false
+  let currentEvidenceIncomplete = false
   const scope = vercelScope(binding, projectId)
+  const gitLink = vercelGitLink(project)
+  if (!gitLink)
+    notes.push(
+      'Project has no linked Git repository identity — deployment revision metadata is unverified and cannot establish exact delivery.',
+    )
 
   // Provider-established current production pointer. Only a record
   // with a deployment identity counts; null/absent/malformed means
@@ -255,7 +343,7 @@ export function mapVercelObservation(input: {
     isRecord(pointerRaw) && deploymentIdOf(pointerRaw) ? pointerRaw : null
   const pointerId = pointer ? deploymentIdOf(pointer) : null
   if (!pointerId) {
-    incomplete = true
+    currentEvidenceIncomplete = true
     notes.push(
       'Vercel did not establish a current production deployment (no targets.production pointer) — serving is unknown, not inferred from the latest ready deployment.',
     )
@@ -274,13 +362,13 @@ export function mapVercelObservation(input: {
       ? input.deploymentsPayload.pagination
       : null
     if (pagination && pagination.next !== null && pagination.next !== undefined) {
-      incomplete = true
+      historyTruncated = true
       notes.push(
         'More deployments exist beyond the fetched page — the list is incomplete; older deployments were not observed.',
       )
     }
   } else {
-    incomplete = true
+    currentEvidenceIncomplete = true
     notes.push('Vercel deployments list was malformed — treated as incomplete, not as zero deployments.')
   }
 
@@ -291,17 +379,23 @@ export function mapVercelObservation(input: {
     if (!deploymentId) return null
     const environment = mapVercelEnvironment(d.target, 'target' in d)
     const state = mapVercelState(d.readyState ?? d.state)
-    const revision = vercelSourceRevision(d.meta)
+    const revision = vercelSourceRevision(d, gitLink)
     if (revision.conflict) {
-      incomplete = true
+      currentEvidenceIncomplete = true
       notes.push(
         `Deployment ${deploymentId} carries conflicting source-revision metadata — correlation unknown.`,
       )
-    }
-    if (!revision.sha && !revision.conflict)
+    } else if (!revision.sha && revision.unverifiedMetaSha) {
+      currentEvidenceIncomplete = true
       notes.push(
-        `Deployment ${deploymentId} has no full source-revision metadata — correlation unknown.`,
+        `Deployment ${deploymentId} claims revision ${revision.unverifiedMetaSha.slice(0, 7)} in caller-settable metadata without a verified Git source matching the linked repository — unverified, correlation unknown, never exact delivery.`,
       )
+    } else if (!revision.sha) {
+      currentEvidenceIncomplete = true
+      notes.push(
+        `Deployment ${deploymentId} has no verified full source revision — correlation unknown.`,
+      )
+    }
     const isPointer = pointerId !== null && deploymentId === pointerId
     // Serving: pointer + ready + production = current. A pointer
     // that is not ready cannot be claimed serving (contract), and
@@ -314,7 +408,7 @@ export function mapVercelObservation(input: {
           ? 'not-serving'
           : 'unknown'
     if (isPointer && serving !== 'current') {
-      incomplete = true
+      currentEvidenceIncomplete = true
       notes.push(
         `Current production pointer ${deploymentId} is not a ready production deployment in this payload — serving unknown.`,
       )
@@ -343,7 +437,7 @@ export function mapVercelObservation(input: {
   const seen = new Set<string>()
   for (const entry of rawList.slice(0, 20)) {
     if (!isRecord(entry)) {
-      incomplete = true
+      currentEvidenceIncomplete = true
       notes.push('A malformed deployment entry was skipped — list incomplete.')
       continue
     }
@@ -351,13 +445,13 @@ export function mapVercelObservation(input: {
     // via the incomplete flag, never used as evidence here.
     const entryProject = str(entry.projectId)
     if (entryProject && entryProject !== projectId) {
-      incomplete = true
+      currentEvidenceIncomplete = true
       notes.push('A deployment from another project was excluded — not evidence for the bound project.')
       continue
     }
     const observation = toObservation(entry)
     if (!observation) {
-      incomplete = true
+      currentEvidenceIncomplete = true
       notes.push('A deployment without identity was skipped — list incomplete.')
       continue
     }
@@ -367,7 +461,7 @@ export function mapVercelObservation(input: {
     observations.push(observation)
   }
   if (rawList.length > 20) {
-    incomplete = true
+    historyTruncated = true
     notes.push('Deployment list exceeded the observation cap — list incomplete.')
   }
   // The pointer deployment may fall outside the fetched page; the
@@ -376,7 +470,7 @@ export function mapVercelObservation(input: {
   if (pointer && pointerId && !observations.some((o) => o.deploymentId === pointerId)) {
     const observation = toObservation({ target: 'production', ...pointer })
     if (observation) observations.push(observation)
-    else incomplete = true
+    else currentEvidenceIncomplete = true
   }
   if (observations.length === 0)
     notes.push('No deployments were observed for the bound project.')
@@ -398,7 +492,9 @@ export function mapVercelObservation(input: {
     observations,
     currentProductionDeploymentId: pointerId,
     productionPointer: pointerId ? 'provider-established' : 'unknown',
-    incomplete,
+    incomplete: historyTruncated || currentEvidenceIncomplete,
+    historyTruncated,
+    currentEvidenceIncomplete,
     notes: [...new Set(notes)].slice(0, 12),
     observedAt,
   }
@@ -480,7 +576,14 @@ export function validateVercelBundle(
   if (current.some((o) => o.deploymentId !== pointerId)) return null
   if (current.length > 1) return null
   if (!pointerId && current.length > 0) return null
-  if (typeof value.incomplete !== 'boolean') return null
+  if (
+    typeof value.incomplete !== 'boolean' ||
+    typeof value.historyTruncated !== 'boolean' ||
+    typeof value.currentEvidenceIncomplete !== 'boolean' ||
+    value.incomplete !==
+      (value.historyTruncated || value.currentEvidenceIncomplete)
+  )
+    return null
   if (
     !Array.isArray(value.notes) ||
     value.notes.length > 12 ||
@@ -488,4 +591,33 @@ export function validateVercelBundle(
   )
     return null
   return value as unknown as VercelObservationBundle
+}
+
+/** Disconnect/revocation/failed refresh transition (Dot PR #23 P2):
+ * a connected bundle becomes stale history; anything else is
+ * unchanged. Pure so the workspace failure paths are testable. */
+export function markVercelStale(
+  connection: DeploymentConnection,
+): DeploymentConnection {
+  return connection.state === 'connected'
+    ? { ...connection, state: 'disconnected' }
+    : connection
+}
+
+/** Milliseconds until a connected bundle's observations leave the
+ * PR #22 freshness TTL, or null when no expiry timer is needed
+ * (not connected / already stale). The workspace arms a timer for
+ * this delay so the verdict re-renders at expiry even when idle,
+ * instead of waiting for an incidental render (Dot PR #23 P2). */
+export function vercelExpiryDelayMs(
+  bundle: VercelObservationBundle | null,
+  connection: DeploymentConnection,
+  nowMs: number,
+  freshnessMs: number,
+): number | null {
+  if (!bundle || connection.state !== 'connected') return null
+  const observed = Date.parse(bundle.observedAt)
+  if (Number.isNaN(observed)) return null
+  const delay = observed + freshnessMs - nowMs
+  return delay > 0 ? delay + 1 : 0
 }

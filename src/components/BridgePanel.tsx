@@ -41,10 +41,15 @@ import {
   type GithubObservation,
 } from '../github-observation'
 import {
+  markVercelStale,
   validateVercelBundle,
+  vercelExpiryDelayMs,
   type VercelObservationBundle,
 } from '../vercel-observation'
-import type { DeploymentConnection } from '../deployment-evidence'
+import {
+  DEPLOYMENT_FRESHNESS_MS,
+  type DeploymentConnection,
+} from '../deployment-evidence'
 
 export type BridgeConnection = {
   repo: RepoState | null
@@ -229,12 +234,24 @@ export function useBridgeConnection(
   const invalidateVercel = useCallback(() => {
     vercelSeq.current++
     setVercelRunning(false)
-    setVercelConnection((prev) =>
-      prev.state === 'connected'
-        ? { ...prev, state: 'disconnected' }
-        : prev,
-    )
+    setVercelConnection((prev) => markVercelStale(prev))
   }, [])
+  // Idle expiry (Dot PR #23 P2): arm a timer so the deployment
+  // verdict re-renders as stale when the freshness TTL passes,
+  // even with no other interaction.
+  useEffect(() => {
+    const delay = vercelExpiryDelayMs(
+      vercelObservation,
+      vercelConnection,
+      Date.now(),
+      DEPLOYMENT_FRESHNESS_MS,
+    )
+    if (delay === null) return
+    const timer = setTimeout(() => {
+      setVercelConnection((prev) => markVercelStale(prev))
+    }, delay)
+    return () => clearTimeout(timer)
+  }, [vercelObservation, vercelConnection])
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
   const dismissed = useRef(new Set<string>())
@@ -847,13 +864,8 @@ export function useBridgeConnection(
       const body = await res.json().catch(() => null)
       if (session.current?.gen !== active.gen || vercelSeq.current !== seq)
         return
-      if (!res.ok) {
-        // Revocation/rate-limit/provider failure: prior evidence is
-        // no longer current — invalidate to stale, never keep a
-        // green-looking bundle over a failed re-observation.
-        invalidateVercel()
+      if (!res.ok)
         throw new Error(body?.error ?? `Vercel observation failed (${res.status})`)
-      }
       const bundle = validateVercelBundle(body?.observation)
       if (!bundle)
         throw new Error('Bridge returned a malformed Vercel observation — treated as no evidence.')
@@ -867,13 +879,21 @@ export function useBridgeConnection(
       setVercelConnection(bundle.connection)
       if (body?.repo) observe(body.repo as RepoState)
     } catch (e) {
-      if (session.current?.gen === active.gen && vercelSeq.current === seq)
+      // Every failed current-generation refresh — network rejection,
+      // HTTP error (revocation/rate limit), malformed success, or
+      // binding mismatch — invalidates prior evidence to stale
+      // while preserving the error (Dot PR #23 P2). Stale-marking
+      // must not bump the sequence, or this very error would be
+      // suppressed as superseded.
+      if (session.current?.gen === active.gen && vercelSeq.current === seq) {
+        setVercelConnection((prev) => markVercelStale(prev))
         setError(e instanceof Error ? e.message : 'Vercel observation failed.')
+      }
     } finally {
       if (session.current?.gen === active.gen && vercelSeq.current === seq)
         setVercelRunning(false)
     }
-  }, [repo, observe, invalidateVercel])
+  }, [repo, observe])
 
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {

@@ -2237,10 +2237,25 @@ export function createBridge(options: BridgeOptions) {
         const activeSessionId = sessionId
         const activeConnectedAt = connectedAt
         try {
-          // Bounded body; strict key allowlist — confirmed only.
-          const raw = await req.text().catch(() => '')
-          if (raw.length > 4096)
-            return json({ error: 'Vercel observation body too large' }, 413, origin)
+          // Bounded body read BEFORE parsing; strict key allowlist
+          // — confirmed only, no binding/token fields.
+          let raw = ''
+          if (req.body) {
+            const reader = req.body.getReader()
+            const decoder = new TextDecoder()
+            let total = 0
+            for (;;) {
+              const { done, value } = await reader.read()
+              if (done) break
+              total += value.byteLength
+              if (total > 4096) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'Vercel observation body too large' }, 413, origin)
+              }
+              raw += decoder.decode(value, { stream: true })
+            }
+            raw += decoder.decode()
+          }
           let body: Record<string, unknown> | null = null
           try {
             body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null

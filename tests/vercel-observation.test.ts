@@ -16,9 +16,12 @@ import {
 } from '../src/deployment-evidence'
 import {
   mapVercelObservation,
+  markVercelStale,
   parseVercelBinding,
   safeVercelUrl,
   validateVercelBundle,
+  vercelExpiryDelayMs,
+  vercelGitLink,
   vercelSourceRevision,
   type VercelBinding,
 } from '../src/vercel-observation'
@@ -43,15 +46,27 @@ const deployment = (over: Record<string, unknown> = {}) => ({
   target: 'production',
   createdAt: Date.parse('2026-12-15T11:50:00.000Z'),
   meta: { githubCommitSha: ACCEPTED, githubCommitRef: 'main' },
+  gitSource: { type: 'github', repoId: 12345, ref: 'main', sha: ACCEPTED },
   ...over,
 })
 const project = (over: Record<string, unknown> = {}) => ({
   id: 'prj_123',
   name: 'my-app',
   accountId: 'team_123',
+  link: {
+    type: 'github', org: 'ther12k', repo: 'my-app', repoId: 12345,
+    productionBranch: 'main',
+  },
   targets: { production: deployment() },
   ...over,
 })
+/** Deployment whose verified git source (and meta) carry `sha`. */
+const deploymentAt = (sha: string, over: Record<string, unknown> = {}) =>
+  deployment({
+    meta: { githubCommitSha: sha, githubCommitRef: 'main' },
+    gitSource: { type: 'github', repoId: 12345, ref: 'main', sha },
+    ...over,
+  })
 const payload = (deployments: unknown[], over: Record<string, unknown> = {}) => ({
   deployments,
   pagination: { count: deployments.length, next: null, prev: null },
@@ -110,9 +125,7 @@ describe('mapping: pointer, correlation, environments', () => {
   })
 
   test('different revision serving production is a discrepancy, not delivery', () => {
-    const other = deployment({
-      meta: { githubCommitSha: OTHER, githubCommitRef: 'main' },
-    })
+    const other = deploymentAt(OTHER)
     const bundle = map({
       project: project({ targets: { production: other } }),
       deploymentsPayload: payload([other]),
@@ -125,10 +138,7 @@ describe('mapping: pointer, correlation, environments', () => {
   })
 
   test('preview exact + production different: preview never counts as production', () => {
-    const prod = deployment({
-      uid: 'dpl_prod_other',
-      meta: { githubCommitSha: OTHER, githubCommitRef: 'main' },
-    })
+    const prod = deploymentAt(OTHER, { uid: 'dpl_prod_other' })
     const preview = deployment({
       uid: 'dpl_preview_exact',
       target: null,
@@ -194,7 +204,7 @@ describe('mapping: pointer, correlation, environments', () => {
       { githubCommitSha: ACCEPTED, gitlabCommitSha: OTHER },
       { githubCommitRef: 'main' },
     ]) {
-      const d = deployment({ meta })
+      const d = deployment({ meta, gitSource: undefined })
       const bundle = map({
         project: project({ targets: { production: d } }),
         deploymentsPayload: payload([d]),
@@ -205,7 +215,9 @@ describe('mapping: pointer, correlation, environments', () => {
       expect(r.verdict).toBe('missing-revision-metadata')
       expect(r.acceptedRevisionDelivered).toBe(false)
     }
-    expect(vercelSourceRevision({ githubCommitSha: ACCEPTED }).sha).toBe(ACCEPTED)
+    expect(
+      vercelSourceRevision(deployment(), vercelGitLink(project())).sha,
+    ).toBe(ACCEPTED)
   })
 
   test('states and targets map honestly; unknown never ready/production', () => {
@@ -306,6 +318,89 @@ describe('mapping: pointer, correlation, environments', () => {
     const wrongSession = structuredClone(bundle)
     wrongSession.observations[0].sessionId = 'session-other'
     expect(validateVercelBundle(wrongSession)).toBeNull()
+  })
+
+  test('P1: caller-settable meta SHA without verified Git source never exact', () => {
+    // Meta-only deployment (e.g. CLI deploy --meta): pointer +
+    // ready + accepted SHA in meta still cannot deliver.
+    const metaOnly = deployment({ gitSource: undefined })
+    const bundle = map({
+      project: project({ targets: { production: metaOnly } }),
+      deploymentsPayload: payload([metaOnly]),
+    })
+    expect(bundle.observations[0].sourceRevision.sha).toBeNull()
+    expect(bundle.currentEvidenceIncomplete).toBe(true)
+    expect(bundle.notes.join(' ')).toContain('caller-settable')
+    const r = reconcile(bundle)
+    expect(r.correlation).toBe('unknown')
+    expect(r.acceptedRevisionDelivered).toBe(false)
+    // Git source for a DIFFERENT repository is not provenance.
+    const wrongRepo = deployment({
+      gitSource: { type: 'github', repoId: 99999, ref: 'main', sha: ACCEPTED },
+    })
+    const wrong = map({
+      project: project({ targets: { production: wrongRepo } }),
+      deploymentsPayload: payload([wrongRepo]),
+    })
+    expect(wrong.observations[0].sourceRevision.sha).toBeNull()
+    expect(reconcile(wrong).acceptedRevisionDelivered).toBe(false)
+    // No linked repository identity at all: also unverified.
+    const unlinked = map({
+      project: project({ link: undefined }),
+    })
+    expect(unlinked.observations[0].sourceRevision.sha).toBeNull()
+    expect(reconcile(unlinked).acceptedRevisionDelivered).toBe(false)
+    // gitSource/meta disagreement is a conflict, never exact.
+    const conflict = deploymentAt(OTHER)
+    conflict.meta = { githubCommitSha: ACCEPTED, githubCommitRef: 'main' }
+    const conflicted = map({
+      project: project({ targets: { production: conflict } }),
+      deploymentsPayload: payload([conflict]),
+    })
+    expect(conflicted.observations[0].sourceRevision.sha).toBeNull()
+    expect(reconcile(conflicted).acceptedRevisionDelivered).toBe(false)
+  })
+
+  test('incomplete kinds: truncated history vs incomplete current evidence', () => {
+    const paged = map({
+      deploymentsPayload: payload([deployment()], {
+        pagination: { count: 1, next: 12345, prev: null },
+      }),
+    })
+    expect(paged.historyTruncated).toBe(true)
+    expect(paged.currentEvidenceIncomplete).toBe(false)
+    expect(paged.incomplete).toBe(true)
+    // Pointer still established despite truncated history.
+    expect(reconcile(paged).verdict).toBe('delivered-exact')
+    const noPointer = map({ project: project({ targets: { production: null } }) })
+    expect(noPointer.currentEvidenceIncomplete).toBe(true)
+    expect(noPointer.historyTruncated).toBe(false)
+  })
+
+  test('P2 helpers: failed refresh stale-marking and idle expiry delay', () => {
+    const bundle = map()
+    // Refresh failure after a verified bundle: connected -> stale,
+    // and the transition is idempotent (error preserved by caller).
+    const stale = markVercelStale(bundle.connection)
+    expect(stale.state).toBe('disconnected')
+    expect(markVercelStale(stale)).toBe(stale)
+    expect(
+      reconcile(bundle, { connection: stale }).acceptedRevisionDelivered,
+    ).toBe(false)
+    // Idle expiry: timer delay reaches exactly the TTL boundary.
+    const observed = Date.parse(bundle.observedAt)
+    expect(
+      vercelExpiryDelayMs(bundle, bundle.connection, observed, 15 * 60_000),
+    ).toBe(15 * 60_000 + 1)
+    expect(
+      vercelExpiryDelayMs(
+        bundle, bundle.connection, observed + 15 * 60_000, 15 * 60_000,
+      ),
+    ).toBe(0)
+    expect(vercelExpiryDelayMs(bundle, stale, observed, 15 * 60_000)).toBeNull()
+    expect(
+      vercelExpiryDelayMs(null, bundle.connection, observed, 15 * 60_000),
+    ).toBeNull()
   })
 
   test('stale: disconnect and prior session invalidate current evidence', () => {

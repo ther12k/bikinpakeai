@@ -318,7 +318,10 @@ The first deployment connector maps Vercel into the contract above
 (`src/vercel-observation.ts`, bridge-side capability off by default;
 see LOCAL-BRIDGE.md). The current-production pointer is only the
 provider's `targets.production`; without it serving is unknown and
-the latest ready deployment proves nothing about serving. Preview
+the latest ready deployment proves nothing about serving. Revision
+provenance requires a deployment `gitSource` matching the project's
+linked repository identity; caller-settable `meta` SHA alone is
+unverified and never establishes exact delivery. Preview
 and production are shown side by side with independent revision
 correlation (exact/different/unknown), so "accepted revision in
 preview, another revision in production" is a visible discrepancy,

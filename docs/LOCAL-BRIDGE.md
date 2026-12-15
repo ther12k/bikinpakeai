@@ -206,11 +206,16 @@ Start bridge → pair → bind repo → show branch → show HEAD
   never inferred serving, and without a pointer serving is
   unknown; non-pointer production is not-serving only when a
   pointer was established; preview (target null/`preview`) is
-  never production; source revision is the provider git-metadata
-  full SHA or explicitly unknown (missing/short/conflicting never
-  guessed); ready is not application health; pagination beyond
-  the fetched page, malformed entries, and other-project entries
-  make the bundle `incomplete`, never success. The Deploy stage
+  never production; source revision counts only when the
+  deployment's provider `gitSource` matches the project's linked
+  Git repository identity (`project.link` type + repoId) with a
+  consistent full SHA — deployment `meta` is caller-settable, so a
+  meta-only SHA is unverified (correlation unknown, never exact
+  delivery), as are missing/short/conflicting values; ready is not
+  application health; pagination beyond the fetched page is
+  truncated *history* (current pointer unaffected), while missing
+  pointer/identity/revision provenance is incomplete *current*
+  evidence — neither ever reads as success. The Deploy stage
   shows production-pointer vs latest-preview rows with per-row
   revision correlation and flags preview-exact/production-different
   discrepancies; the external link is the validated inspector or
