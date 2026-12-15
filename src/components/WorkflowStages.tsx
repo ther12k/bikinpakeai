@@ -1270,6 +1270,17 @@ export function TestingWorkspace({
                     : ''}
                 </p>
               )}
+              {bridge?.verification && (
+                <p className="handoff-note" role="status">
+                  Local verification:{' '}
+                  <strong>
+                    {bridge.localVerification.verified
+                      ? 'Locally verified'
+                      : `not verified — ${bridge.localVerification.reason ?? bridge.verification.outcome}`}
+                  </strong>
+                  {` · ${bridge.verification.argv.join(' ')} · exit ${bridge.verification.exitCode ?? '—'} at ${bridge.verification.head.slice(0, 7)} (bridge-run, bound to this run)`}
+                </p>
+              )}
               <div className="test-list">
                 {importedResult
                   ? realRows.map((v, i) => (

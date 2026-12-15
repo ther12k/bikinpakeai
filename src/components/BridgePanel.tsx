@@ -26,6 +26,12 @@ import {
   sameResultContent,
   type PendingResult,
 } from '../result-watch'
+import {
+  locallyVerified,
+  validateVerificationRecord,
+  type LocalVerification,
+  type VerificationRecord,
+} from '../verification'
 import { useStored } from '../model'
 import type { PreviewProbe } from '../preview-probe'
 import { projectKey } from '../storage-keys'
@@ -81,6 +87,14 @@ export type BridgeConnection = {
     expectedRepoId: string
     expectedHead: string
   }) => Promise<{ ok: boolean; error?: string }>
+  /** Locally verified runner (PR #19): session-only record minted
+   * by the bridge; never persisted/imported. verified only while
+   * run/head/digest/repo bindings all still hold. */
+  verification: VerificationRecord | null
+  localVerification: LocalVerification
+  verificationRunning: boolean
+  runVerification: (commandId: string) => Promise<void>
+  cancelVerification: () => Promise<void>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<RepoState | null>
@@ -168,6 +182,10 @@ export function useBridgeConnection(
     base: string | null | undefined
   } | null>(null)
   const [previewProbe, setPreviewProbe] = useState<PreviewProbe | null>(null)
+  const [verification, setVerification] =
+    useState<VerificationRecord | null>(null)
+  const [verificationRunning, setVerificationRunning] = useState(false)
+  const verifySeq = useRef(0)
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
   const dismissed = useRef(new Set<string>())
@@ -238,6 +256,9 @@ export function useBridgeConnection(
       setPendingResult(null)
       setCommitDiff(null)
       setPreviewProbe(null)
+      verifySeq.current++
+      setVerification(null)
+      setVerificationRunning(false)
       fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
       return null
@@ -353,6 +374,9 @@ export function useBridgeConnection(
     setPendingResult(null)
     setCommitDiff(null)
     setPreviewProbe(null)
+    verifySeq.current++
+    setVerification(null)
+    setVerificationRunning(false)
     fetchedKey.current = ''
     setError('')
     if (active)
@@ -590,6 +614,92 @@ export function useBridgeConnection(
     [observe],
   )
 
+  const runVerification = useCallback(
+    async (commandId: string) => {
+      const active = session.current
+      const result = importedRef.current
+      const activeRun = callbacks.current?.activeRun ?? null
+      if (!active || !repo) {
+        setError('Connect the bridge before running verification.')
+        return
+      }
+      // Locally verified binds the accepted v3 run: no result, a
+      // legacy result, or a superseded run cannot earn it.
+      if (!result || result.schemaVersion !== 3 || !activeRun ||
+          activeRun.runId !== result.run.runId) {
+        setError('Local verification requires the accepted result of the active exported run.')
+        return
+      }
+      if (repo.dirty) {
+        setError('Working tree is dirty — locally verified requires a clean tree at the bound head.')
+        return
+      }
+      const seq = ++verifySeq.current
+      setVerification(null)
+      setVerificationRunning(true)
+      setError('')
+      try {
+        const res = await fetch(`${active.baseUrl}/api/verify/run`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          // Explicit click confirms this allowlisted command; the
+          // workspace sends only its id plus the run binding.
+          body: JSON.stringify({
+            confirmed: true,
+            commandId,
+            runId: result.run.runId,
+            ctxId: result.ctxId,
+            specDigest: result.run.specDigest,
+            handoffDigest: result.run.handoffDigest,
+            expectedRepoId: repo.repoId,
+            expectedHead: repo.head,
+          }),
+        })
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen || verifySeq.current !== seq)
+          return
+        if (!res.ok)
+          throw new Error(body?.error ?? `verification failed (${res.status})`)
+        const record = validateVerificationRecord(body?.verification)
+        if (!record)
+          throw new Error('Bridge returned a malformed verification record — treated as no evidence.')
+        // The record must echo exactly what was requested; anything
+        // else is not evidence for this run.
+        if (
+          record.commandId !== commandId ||
+          record.runId !== result.run.runId ||
+          record.ctxId !== result.ctxId ||
+          record.specDigest !== result.run.specDigest ||
+          record.handoffDigest !== result.run.handoffDigest ||
+          record.repoId !== repo.repoId ||
+          record.head !== repo.head
+        )
+          throw new Error('Verification record binding did not match the request — treated as no evidence.')
+        setVerification(record)
+        if (body?.repo) observe(body.repo as RepoState)
+      } catch (e) {
+        if (session.current?.gen === active.gen && verifySeq.current === seq)
+          setError(e instanceof Error ? e.message : 'Verification failed.')
+      } finally {
+        if (session.current?.gen === active.gen && verifySeq.current === seq)
+          setVerificationRunning(false)
+      }
+    },
+    [repo, observe],
+  )
+
+  const cancelVerification = useCallback(async () => {
+    const active = session.current
+    if (!active) return
+    await fetch(`${active.baseUrl}/api/verify/cancel`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${active.token}` },
+    }).catch(() => {})
+  }, [])
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -679,6 +789,17 @@ export function useBridgeConnection(
     fetchStrictSnapshot,
     previewProbe,
     probePreview,
+    verification,
+    localVerification: locallyVerified({
+      record: verification,
+      repo,
+      result: importedResult,
+      activeRun: options?.activeRun ?? null,
+      currentCtxId: options?.currentCtxId,
+    }),
+    verificationRunning,
+    runVerification,
+    cancelVerification,
     writeHandoff,
     connect,
     disconnect,
@@ -718,7 +839,11 @@ export function BridgePanel({
       : null
   return (
     <div className="bridge-panel">
-      <div className="section-eyebrow section-gap">LOCAL BRIDGE ({repo?.capabilities?.handoffWrite ? 'READ-ONLY + HANDOFF WRITE' : 'READ-ONLY'} · RESULT WATCHING)</div>
+      <div className="section-eyebrow section-gap">LOCAL BRIDGE ({[
+        'READ-ONLY',
+        repo?.capabilities?.handoffWrite ? 'HANDOFF WRITE' : null,
+        repo?.capabilities?.verify ? 'VERIFICATION RUNNER' : null,
+      ].filter(Boolean).join(' + ')} · RESULT WATCHING)</div>
       {!repo ? (
         <>
           <p className="handoff-note">
@@ -726,8 +851,11 @@ export function BridgePanel({
             repository, then pair with the code it prints. Add{' '}
             <code>--allow-handoff-write</code> only if the workspace may
             write the handoff files into the repository root on your
-            explicit confirmation. Manual export/import keeps working
-            without it.
+            explicit confirmation. Add{' '}
+            <code>--verify-command '[&quot;bun&quot;,&quot;test&quot;,&quot;tests/&quot;]'</code>{' '}
+            to allowlist exact verification commands (argv, no shell)
+            for Locally verified evidence. Manual export/import and
+            manual verification keep working without either.
           </p>
           <label className="bridge-field">
             Bridge URL
@@ -915,6 +1043,45 @@ export function BridgePanel({
             <p className="handoff-note import-error" role="alert">
               {bridge.commitDiffError}
             </p>
+          )}
+          {repo.capabilities?.verify && (
+            <>
+              <p className="handoff-note" role="status">
+                Local verification (operator-allowlisted, no shell):{' '}
+                {bridge.localVerification.verified
+                  ? <strong>Locally verified</strong>
+                  : bridge.verification
+                    ? `not verified — ${bridge.localVerification.reason ?? bridge.verification.outcome}`
+                    : 'not run yet'}
+                {bridge.verification &&
+                  ` · ${bridge.verification.argv.join(' ')} · exit ${bridge.verification.exitCode ?? '—'} · ${(bridge.verification.durationMs / 1000).toFixed(1)}s${bridge.verification.truncated ? ' · output truncated' : ''}`}
+              </p>
+              {(repo.capabilities.verifyCommands ?? []).map((command) => (
+                <button
+                  key={command.id}
+                  type="button"
+                  className="secondary-btn full-width"
+                  disabled={bridge.verificationRunning || repo.dirty || !importedResult}
+                  onClick={() => void bridge.runVerification(command.id)}
+                >
+                  Run verification: {command.argv.join(' ')}
+                </button>
+              ))}
+              {bridge.verificationRunning && (
+                <button
+                  type="button"
+                  className="secondary-btn full-width"
+                  onClick={() => void bridge.cancelVerification()}
+                >
+                  Cancel verification
+                </button>
+              )}
+              {bridge.verification?.output && (
+                <pre className="handoff-note bridge-file" aria-label="Verification output tail">
+                  {bridge.verification.output.slice(-1200)}
+                </pre>
+              )}
+            </>
           )}
           <button
             type="button"

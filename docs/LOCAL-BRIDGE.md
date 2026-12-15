@@ -1,6 +1,6 @@
 # Local bridge RFC (M2)
 
-Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write implemented (M3 PR #18)** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write is a separate operator-authorized capability (`--allow-handoff-write`, off by default). Written for M2
+Status: **Slices 1–3 implemented (PR #9, PR #11, PR #12); explicit handoff write (M3 PR #18) and locally verified runner (M3 PR #19) implemented** — `bridge/bridge.ts` (bun, loopback HTTP, pairing code, read-only git state, result-file watching, observed diff, optional `--workspace <dist/index.html>` serving). Handoff write (`--allow-handoff-write`) and the verification runner (`--verify-command '<json argv>'`, repeatable) are separate operator-authorized capabilities, off by default; pairing grants neither. Written for M2
 "Repository-Connected Single-Player Workspace" after the M1 baseline was
 frozen (PR #7). Companion docs: [EVIDENCE-MODEL.md](EVIDENCE-MODEL.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md).
@@ -133,6 +133,25 @@ Start bridge → pair → bind repo → show branch → show HEAD
   Handoff files are transport, like the result file: excluded from
   dirty/changed-files/diff so writing one cannot dirty the evidence
   pin.
+- Locally verified runner (PR #19, separate capability): the operator
+  allowlists exact argv commands at startup
+  (`--verify-command '["bun","test","tests/"]'`, repeatable, max 8).
+  The paired workspace selects one by id only — it can never supply a
+  command, argv, shell string, cwd, or environment, and commands from
+  handoff/result/task files are never executed. Runs spawn argv
+  directly (no shell) in the bound repo, stdin closed, scrubbed
+  environment (no inherited secrets), 120 s timeout, 64 KiB output
+  cap, process-group kill on timeout/cancel/disconnect, one at a
+  time. The repo must be clean at the expected head before the run;
+  drift during the run makes the outcome unknown, never passed.
+  Outcomes distinguish passed / failed / interrupted (cancel, timeout,
+  signal) / unknown (drift, spawn failure). The bridge-minted record
+  binds command + runId/ctxId/spec+handoff digests + repo/head and is
+  session evidence only: never persisted, imported, or exported, so
+  an agent-written result cannot earn Locally verified. The label
+  holds only while the accepted v3 result, active export, and current
+  clean repo observation all still match; any drift or disconnect
+  downgrades it. Manual verification remains permanent.
 - Implementation notes (PR #11): the bridge watches the repo root
   (`fs.watch`, debounced, version counter on repo state) and every
   state poll recomputes result-file metadata (size/mtime/sha256), so
