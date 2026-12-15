@@ -317,6 +317,59 @@ describe('descendant pipe lifecycle (Dot PR #19 89)', () => {
   }, 60_000)
 })
 
+describe('cleanup-unverified latch (Dot PR #19 89)', () => {
+  test('unverified cleanup + disconnect mid-run: record withheld, runner latched 503', async () => {
+    await withBridge(
+      {
+        verifyCommands: [['bun', '-e', 'console.log(1)']],
+        startVerificationOverride: (_repo, command, bind) => ({
+          promise: new Promise((resolve) =>
+            setTimeout(
+              () =>
+                resolve({
+                  commandId: command.id, argv: command.argv,
+                  outcome: 'unknown', exitCode: null, signal: null,
+                  timedOut: false, cancelled: true, drift: false,
+                  cleanupUnverified: true, truncated: false,
+                  durationMs: 300,
+                  startedAt: new Date().toISOString(),
+                  finishedAt: new Date().toISOString(),
+                  repoId: bind.expectedRepoId, branch: 'main',
+                  head: bind.expectedHead, runId: bind.runId,
+                  ctxId: bind.ctxId, specDigest: bind.specDigest,
+                  handoffDigest: bind.handoffDigest, output: '',
+                }),
+              300,
+            ),
+          ),
+          cancel: () => {},
+        }),
+      },
+      async ({ base, token, repo }) => {
+        const [command] = repo.capabilities.verifyCommands
+        const pending = run(base, token, {
+          ...binding(repo), commandId: command.id,
+        })
+        await new Promise((r) => setTimeout(r, 100))
+        await fetch(`${base}/api/disconnect`, {
+          method: 'POST',
+          headers: { origin: ORIGIN, authorization: `Bearer ${token}` },
+        })
+        const old = await pending
+        // Evidence withheld from the changed session...
+        expect(old.status).toBe(401)
+        expect((await old.json()).verification).toBeUndefined()
+        // ...but the bridge-wide latch still blocks any new run.
+        const next = await run(base, token, {
+          ...binding(repo), commandId: command.id,
+        })
+        expect(next.status).toBe(503)
+        expect((await next.json()).error).toContain('confirm the previous job stopped')
+      },
+    )
+  }, 60_000)
+})
+
 describe('verification race + bounds (Gemini PR #19)', () => {
   test('two same-tick runs: exactly one spawns, other 409; oversized body 413', async () => {
     await withBridge(

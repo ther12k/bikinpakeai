@@ -99,6 +99,9 @@ export type BridgeOptions = {
   /** Test/operator bounds; clamped to hard caps. */
   verifyTimeoutMs?: number
   verifyOutputBytes?: number
+  /** Test seam only: simulate cleanup outcomes (e.g. unverified)
+   * that cannot be produced with killable processes. */
+  startVerificationOverride?: typeof startVerification
   log?: (line: string) => void
 }
 
@@ -1379,6 +1382,18 @@ export function createBridge(options: BridgeOptions) {
           403,
           origin,
         )
+      // Fail-closed latch is bridge-wide: even a changed/new
+      // session gets 503, never a fresh run over a possibly-live
+      // previous job.
+      if (
+        req.method === 'POST' &&
+        url.pathname === '/api/verify/run' &&
+        verifyBlocked
+      )
+        return json(
+          { error: 'verification runner unavailable: a previous run cleanup could not be verified; confirm the previous job stopped, then restart the bridge' },
+          503, origin,
+        )
       if (req.method === 'POST' && url.pathname === '/api/pair') {
         // Reserve the attempt synchronously, before any await, so
         // concurrent requests cannot slip past the attempt limit.
@@ -1546,7 +1561,7 @@ export function createBridge(options: BridgeOptions) {
         // processes (the first would leak past cancel/disconnect).
         if (verifyBlocked)
           return json(
-            { error: 'verification runner unavailable: a previous run cleanup could not be verified; restart the bridge' },
+            { error: 'verification runner unavailable: a previous run cleanup could not be verified; confirm the previous job stopped, then restart the bridge' },
             503, origin,
           )
         if (verifyInFlight || activeVerify)
@@ -1657,7 +1672,7 @@ export function createBridge(options: BridgeOptions) {
               { error: 'working tree is dirty — locally verified requires a clean tree at the bound head' },
               409, origin,
             )
-          const handle = startVerification(
+          const handle = (options.startVerificationOverride ?? startVerification)(
             repo,
             command,
             {
@@ -1670,6 +1685,11 @@ export function createBridge(options: BridgeOptions) {
           log(`Verification started: ${command.argv.join(' ')} (${runId})`)
           try {
             const record = await handle.promise
+            // Latch the fail-closed block immediately on the
+            // internal cleanup result, before any session-specific
+            // response (Dot PR #19 P2): a disconnect/re-pair during
+            // an unverified-cleanup run must not release the runner.
+            if (record.cleanupUnverified) verifyBlocked = true
             // Session changed mid-run (disconnect cancels the run,
             // but a record must never go to a different session).
             if (
@@ -1680,7 +1700,6 @@ export function createBridge(options: BridgeOptions) {
                 { error: 'session changed during verification; no record issued' },
                 401, origin,
               )
-            if (record.cleanupUnverified) verifyBlocked = true
             log(`Verification ${record.outcome}: ${command.argv.join(' ')} exit=${record.exitCode} (${runId})`)
             return json({ verification: record, repo: repoState() }, 200, origin)
           } finally {
