@@ -4,6 +4,7 @@ import {
   MAX_CONTEXT_BYTES,
   SPEC_ASSISTANT_ENDPOINT,
   SPEC_ASSISTANT_MODEL,
+  SPEC_ASSISTANT_REAL_KEYS_ENABLED,
   SpecAssistantSession,
   appendCriterion,
   buildSpecContext,
@@ -248,16 +249,43 @@ test('accept appends exactly one criterion, siblings stay actionable, double-acc
   expect(appendCriterion(next2!, 'Stock count never goes below zero.')).toBeNull()
 })
 
-test('accepted append goes through the normal onChange/updatePlan wiring', () => {
-  // No DOM harness in this repo: assert the wiring seams in source.
-  // App passes updatePlan as PlanningWorkspace onChange; the panel
-  // routes an accepted append through that same onChange.
+test('real keys are disabled/deferred in the UI; manual path remains (Dot P2)', () => {
+  expect(SPEC_ASSISTANT_REAL_KEYS_ENABLED).toBe(false)
+  const panel = readFileSync('src/components/planning/SpecAssistant.tsx', 'utf8')
+  // No key field, no send path, no session wiring in the shipped UI.
+  expect(panel).not.toContain('type="password"')
+  expect(panel).not.toContain('Send this context')
+  expect(panel).not.toContain('SpecAssistantSession')
+  expect(panel).toContain('not available for real API keys yet')
+  expect(panel).toContain('no add-key option in this app')
+  expect(panel).toContain('bridge/server-side custody')
+  expect(panel).toContain('5112595-best-practices-for-api-key-safety')
+  const planning = readFileSync('src/components/PlanningWorkspace.tsx', 'utf8')
+  expect(planning).toContain('<SpecAssistant />')
+  // The normal invalidation path accepted criteria will use once an
+  // approved non-browser custody exists remains App updatePlan.
   const app = readFileSync('src/App.tsx', 'utf8')
   expect(app).toContain('onChange={updatePlan}')
-  const panel = readFileSync('src/components/planning/SpecAssistant.tsx', 'utf8')
-  expect(panel).toContain('onChange(next)')
-  const planning = readFileSync('src/components/PlanningWorkspace.tsx', 'utf8')
-  expect(planning).toContain('<SpecAssistant plan={plan} onChange={onChange}')
+})
+
+test('accept checks plan fingerprint at the mutation boundary (Dot non-blocking)', async () => {
+  const session = readySession()
+  session.review(plan)
+  await session.send(plan, okFetch().fetchFn)
+  expect(session.state.phase).toBe('results')
+  // Draft changed WITHOUT planChanged()/React effect running first:
+  // acceptance must refuse and discard the stale batch.
+  const changed: ProjectPlan = { ...plan, overview: 'edited elsewhere' }
+  const before = JSON.stringify(changed)
+  expect(session.accept('gap-0', changed)).toBeNull()
+  expect(session.state).toEqual({ phase: 'error', error: 'stale' })
+  expect(JSON.stringify(changed)).toBe(before)
+  // Advisory acknowledgment against a changed draft is refused too.
+  const session2 = readySession()
+  session2.review(plan)
+  await session2.send(plan, okFetch().fetchFn)
+  expect(session2.accept('gap-1', changed)).toBeNull()
+  expect(session2.state).toEqual({ phase: 'error', error: 'stale' })
 })
 
 test('failure preserves state: HTTP errors, network, invalid output, cancel, timeout', async () => {

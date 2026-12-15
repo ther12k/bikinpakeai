@@ -9,15 +9,50 @@ Adaptation during implementation: ProjectPlan flow `steps` is a single string in
 codebase, so the context projection carries that exact string instead of a step array.
 Real-key provider smoke test (CORS from dev/deployed origins) was NOT run: no disposable
 key was available. CI uses mock fetch only. This remains a ship-condition check for Rizky.
+
+UPDATE after Dot review 88/100 @ be12a07 (P2, blocking for the enabled feature):
+browser custody of a normal OpenAI key conflicts with OpenAI's API-key safety guidance
+(https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety), and a
+CORS smoke test would not resolve credential custody. Resolution: real-key use is
+DISABLED/DEFERRED in the shipped UI (no key field, no send path;
+SPEC_ASSISTANT_REAL_KEYS_ENABLED=false). The consent/preview/validation/proposal logic
+below remains as the tested foundation for future bridge/server-side custody only
+(Rizky decision, superseding: specific account, operator's own server, NO add-key
+option/UI; not enabled without operator server config — see section 0).
+Manual planning is the supported path meanwhile. Dot's non-blocking point is also
+fixed: accept() checks the plan fingerprint at the mutation boundary.
 -->
 
 # PR #25 — Optional BYOK specification assistant
 
 **Author:** gpt-6.2-sol, effort high (see header comment for routing/attribution)  
 **Target:** `ther12k/bikinpakeai`, `main` at `203a2fe`  
-**Status:** Proposed · Astra M4 conditional P1 · not an M4 exit gate
+**Status:** Deferred for real keys (Dot P2 @ be12a07) · logic built/tested, UI disabled · Astra M4 conditional P1 · not an M4 exit gate
 
 PR24 is merged (Dot 94, Gemini 97, 351 tests). External dogfood gate G8 remains **OPEN**; this PR does not close it.
+
+
+## 0. Custody decision (Rizky, superseding — bridge/server-side only)
+
+Browser key entry is removed entirely: **there is no add-key option or UI**, now or
+as a fallback. The only approved future custody is **bridge/server-side**:
+
+- The provider key lives only on the operator's own server, bound to a specific
+  provider account, configured by the operator out-of-band (server environment /
+  secret store). It is never entered into, sent to, or visible from the browser,
+  and never appears in snapshots, exports, IndexedDB, handoffs, logs, or diagnostics.
+- The bridge exposes a narrow, authenticated spec-review endpoint; the browser
+  sends only the user-previewed, explicitly consented context to that endpoint,
+  and the bridge alone attaches the key when calling the provider.
+- **Not enabled without operator server config:** with no bridge configured, the
+  assistant stays deferred and manual planning is the default and fully supported
+  path. Enabling requires explicit operator configuration plus its own design
+  review (bridge auth, account binding, rate/cost limits, no key/context logging,
+  failure semantics) — none of that is implemented or enabled in PR #25.
+- Everything below (consent, exact preview, validation, per-change accept/reject,
+  normal invalidation, failure preservation) remains the contract for that future
+  bridge-backed flow; only the transport/custody layer changes (browser-direct
+  provider call with a user key is superseded and must not be reintroduced).
 
 ## 1. Product contract
 

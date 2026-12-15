@@ -393,7 +393,7 @@ export function PlanningWorkspace({
               <ArrowRight size={10} />
             </button>
           </div>
-          <SpecAssistant plan={plan} onChange={onChange} notify={notify} />
+          <SpecAssistant />
         </section>
         {editor && (
           <PlanningEditor

@@ -23,6 +23,17 @@ export const SPEC_ASSISTANT_ENDPOINT =
 export const SPEC_ASSISTANT_MODEL = 'gpt-4.1-mini-2025-04-14'
 export const SPEC_ASSISTANT_PROVIDER = 'OpenAI'
 
+/**
+ * Real-key use is DISABLED (Dot P2, PR #25 @ be12a07): a normal
+ * OpenAI key in browser JavaScript conflicts with OpenAI's API-key
+ * safety guidance, however careful the custody. The logic below is
+ * the tested foundation for future bridge/server-side custody only
+ * (specific account, operator's own server, no add-key UI; not
+ * enabled without operator server config). The UI exposes no key
+ * field and no send path while this is false.
+ */
+export const SPEC_ASSISTANT_REAL_KEYS_ENABLED = false
+
 export const MAX_CONTEXT_BYTES = 12 * 1024
 export const MAX_REQUEST_BYTES = 32 * 1024
 export const MAX_RESPONSE_BYTES = 64 * 1024
@@ -549,6 +560,13 @@ export class SpecAssistantSession {
    */
   accept(itemId: string, plan: ProjectPlan): ProjectPlan | null {
     if (this.state.phase !== 'results') return null
+    // Mutation-boundary freshness (Dot non-blocking, PR #25): do not
+    // rely on the panel effect having cleared stale results first.
+    if (JSON.stringify(plan) !== this.#expectedFingerprint) {
+      this.#discardTransient()
+      this.state = { phase: 'error', error: 'stale' }
+      return null
+    }
     const item = this.state.items.find((i) => i.id === itemId)
     if (!item || item.status !== 'pending') return null
     if (item.criterion === null) {
