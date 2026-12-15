@@ -363,6 +363,91 @@ describe('Dot PR #22 P1: reduction, revocation, conflicts', () => {
   })
 })
 
+describe('Dot PR #22 round 2: serving watermark', () => {
+  const aCurrent = observation({
+    deploymentId: 'dep-a',
+    observedAt: '2026-12-15T11:50:00.000Z',
+  })
+  const bCurrent = observation({
+    deploymentId: 'dep-b',
+    sourceRevision: { sha: OTHER, branch: 'main' },
+    observedAt: '2026-12-15T11:55:00.000Z',
+  })
+  const bNotServing = observation({
+    deploymentId: 'dep-b',
+    sourceRevision: { sha: OTHER, branch: 'main' },
+    serving: 'not-serving',
+    observedAt: '2026-12-15T11:58:00.000Z',
+  })
+  test('displaced A does not resurrect when B stops serving (TTL)', () => {
+    for (const list of [
+      [aCurrent, bCurrent, bNotServing],
+      [bNotServing, aCurrent, bCurrent],
+    ]) {
+      const r = reconcile(list)
+      expect(r.servingDisplaced).toBe(true)
+      expect(r.releaseObserved).toBe(false)
+      expect(r.acceptedRevisionDelivered).toBe(false)
+      expect(r.verdict).not.toBe('delivered-exact')
+      expect(r.notes.join(' ')).toContain('does not resurrect')
+    }
+    // Same when B is superseded with no replacement observed.
+    const superseded = reconcile([
+      aCurrent,
+      bCurrent,
+      observation({
+        deploymentId: 'dep-b',
+        sourceRevision: { sha: OTHER, branch: 'main' },
+        serving: 'superseded',
+        supersededByDeploymentId: 'dep-c',
+        observedAt: '2026-12-15T11:58:00.000Z',
+      }),
+    ])
+    expect(superseded.acceptedRevisionDelivered).toBe(false)
+    expect(superseded.servingDisplaced).toBe(true)
+  })
+  test('explicitly observed rollback back to A delivers again', () => {
+    const r = reconcile([
+      aCurrent,
+      bCurrent,
+      bNotServing,
+      observation({
+        deploymentId: 'dep-a',
+        servingReason: 'rollback',
+        observedAt: '2026-12-15T11:59:00.000Z',
+      }),
+    ])
+    expect(r.servingDisplaced).toBe(false)
+    expect(r.verdict).toBe('delivered-exact')
+    expect(r.acceptedRevisionDelivered).toBe(true)
+  })
+  test('later non-serving deployment never displaces current A', () => {
+    const r = reconcile([
+      aCurrent,
+      observation({
+        deploymentId: 'dep-b',
+        sourceRevision: { sha: OTHER, branch: 'main' },
+        state: 'failed',
+        serving: 'not-serving',
+        observedAt: '2026-12-15T11:58:00.000Z',
+      }),
+    ])
+    expect(r.servingDisplaced).toBe(false)
+    expect(r.acceptedRevisionDelivered).toBe(true)
+  })
+  test('preview serving move does not displace production A', () => {
+    const r = reconcile([
+      aCurrent,
+      observation({
+        deploymentId: 'dep-preview',
+        environment: canonicalEnvironment('preview'),
+        observedAt: '2026-12-15T11:58:00.000Z',
+      }),
+    ])
+    expect(r.acceptedRevisionDelivered).toBe(true)
+  })
+})
+
 describe('Dot PR #22: scope + trusted freshness + P2', () => {
   test('out-of-scope exact deployment is excluded, never delivered', () => {
     const r = reconcile([
@@ -437,5 +522,6 @@ describe('Deploy UI dimensions (source contract)', () => {
     expect(ui).not.toContain('deployment-verdict green')
     // P2: accepted revision must not fall back to release metadata.
     expect(ui).not.toContain('acceptedRevisionSha ??')
+    expect(ui).toContain('Unknown — last reported')
   })
 })

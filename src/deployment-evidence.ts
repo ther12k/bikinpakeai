@@ -32,7 +32,13 @@
 //   deployment before any selection — a newer superseded/not-serving
 //   record revokes an earlier current claim inside its TTL.
 //   Equal-time contradictions and unresolved multiple serving
-//   claims are unknown, never a coin-flip delivery.
+//   claims are unknown, never a coin-flip delivery. A target-level
+//   serving watermark (latest current-claim time per scope +
+//   environment, from full history) displaces older current claims:
+//   once serving was observed to move to another deployment, the
+//   displaced claim stays non-delivering even if the successor later
+//   stops serving — it must be explicitly re-observed as current
+//   (e.g. an observed rollback) to count again.
 // - Ready to release (the preflight gate) is an input, never derived
 //   from deployment evidence: requiring "release observed" before
 //   authorizing the first release would be circular. Conversely,
@@ -356,6 +362,10 @@ export type DeploymentReconciliation = {
   outOfScopeObservations: number
   /** Deployments/claims in unresolved contradiction — unknown. */
   conflictingObservations: number
+  /** Selected observation is in unresolved contradiction. */
+  observationConflicted: boolean
+  /** A current claim displaced by a later serving-pointer move. */
+  servingDisplaced: boolean
   environmentMatch: 'intended' | 'different' | 'unknown'
   correlation: RevisionCorrelation
   lineage: LineageStatus
@@ -489,11 +499,33 @@ export function reconcileDeployment(input: {
   const intended = reduced.filter((o) =>
     environmentsMatch(o.environment, input.intendedEnvironment),
   )
+  // Target-level serving watermark (Dot PR #22 round 2 P1): from the
+  // FULL in-scope history for this environment, the latest time any
+  // deployment was observed current. A reduced current claim older
+  // than the watermark was displaced by that later pointer move and
+  // stays non-delivering — even if the successor later becomes
+  // not-serving/superseded with no replacement observed. Only an
+  // explicit newer current re-observation (e.g. rollback) revives it.
+  const claimHistory = inScope.filter(
+    (o) =>
+      o.serving === 'current' &&
+      environmentsMatch(o.environment, input.intendedEnvironment),
+  )
+  const servingWatermark = claimHistory.length
+    ? Math.max(...claimHistory.map((o) => Date.parse(o.observedAt)))
+    : null
+  const isDisplaced = (o: DeploymentObservation) =>
+    o.serving === 'current' &&
+    servingWatermark !== null &&
+    Date.parse(o.observedAt) < servingWatermark
+  const displacedClaims = intended.filter(isDisplaced)
   // Unresolved multiple serving claims: distinct deployments tied as
   // latest current-serving in the intended environment. A strictly
   // newer current claim resolves older ones (the pointer moved);
   // a tie does not resolve — that is unknown, not a coin flip.
-  const currentClaims = intended.filter((o) => o.serving === 'current')
+  const currentClaims = intended.filter(
+    (o) => o.serving === 'current' && !isDisplaced(o),
+  )
   const latestClaimAt = currentClaims.length
     ? Math.max(...currentClaims.map((o) => Date.parse(o.observedAt)))
     : null
@@ -519,6 +551,11 @@ export function reconcileDeployment(input: {
       (servingConflict && tiedClaims.includes(observation)))
   const conflictingObservations =
     conflicted.size + (servingConflict ? tiedClaims.length : 0)
+  const servingDisplaced =
+    displacedClaims.length > 0 &&
+    // Only relevant when no live (non-displaced) current claim in the
+    // intended environment establishes what serves now.
+    currentClaims.length === 0
 
   const base = {
     readyToRelease: input.readyToRelease,
@@ -529,6 +566,8 @@ export function reconcileDeployment(input: {
     invalidObservations,
     outOfScopeObservations,
     conflictingObservations,
+    observationConflicted,
+    servingDisplaced,
     applicationHealth: 'unknown' as const,
   }
   if (!observation) {
@@ -581,6 +620,7 @@ export function reconcileDeployment(input: {
   )
   const releaseObserved =
     !observationConflicted &&
+    !isDisplaced(observation) &&
     observation.state === 'ready' &&
     environmentMatch === 'intended' &&
     observation.serving === 'current' &&
@@ -624,6 +664,10 @@ export function reconcileDeployment(input: {
     notes.push(
       'Contradictory serving claims at the same observation time are unresolved — treated as unknown, never as delivery.',
     )
+  if (servingDisplaced)
+    notes.push(
+      `Serving was later observed to move away from ${displacedClaims.map((o) => o.deploymentId).join(', ')}; that older current claim does not resurrect — current serving must be re-observed.`,
+    )
 
   const envName = input.intendedEnvironment.name
   let verdict: DeploymentVerdict
@@ -631,6 +675,9 @@ export function reconcileDeployment(input: {
   if (observationConflicted) {
     verdict = 'unknown'
     headline = `${envName} serving state is contradictory in the latest observations — cannot establish what is serving.`
+  } else if (isDisplaced(observation)) {
+    verdict = 'unknown'
+    headline = `${envName} serving moved after this deployment was last reported current — what serves now is unknown until re-observed.`
   } else if (freshness === 'stale') {
     verdict = 'stale'
     headline = `Last ${observation.environment.name} observation is stale (${observation.observedAt}) — reconnect to re-observe before trusting it as current.`

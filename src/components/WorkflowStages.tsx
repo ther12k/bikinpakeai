@@ -1593,8 +1593,20 @@ function DeploymentEvidencePanel({
     },
     {
       label: 'Currently serving',
-      value: obs ? obs.serving : 'Unknown',
-      tone: obs?.serving === 'current' ? 'purple' : 'amber',
+      // Stale/conflicted/displaced rows must not display raw
+      // "current" affirmatively (Dot PR #22 round 2).
+      value: !obs
+        ? 'Unknown'
+        : r.observationConflicted || r.servingDisplaced || r.freshness !== 'current'
+          ? `Unknown — last reported ${obs.serving}`
+          : obs.serving,
+      tone:
+        obs?.serving === 'current' &&
+        !r.observationConflicted &&
+        !r.servingDisplaced &&
+        r.freshness === 'current'
+          ? 'purple'
+          : 'amber',
       detail: 'Only what the provider establishes; ready alone does not prove serving.',
     },
     {

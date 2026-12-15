@@ -296,7 +296,13 @@ intended environment whose revision correlates exact. Observations
 reduce to the latest record per scoped deployment before selection,
 so a newer superseded/not-serving record revokes a historical
 current claim inside its TTL; equal-time contradictions and tied
-multiple serving claims are unknown, never delivery. The Deploy
+multiple serving claims are unknown, never delivery. A target-level
+serving watermark (latest current-claim time per scope+environment
+from full history) displaces older current claims: once serving was
+observed to move, the displaced claim stays non-delivering even if
+the successor stops serving, until explicitly re-observed current
+(e.g. observed rollback). Stale/conflicted/displaced serving rows
+read "Unknown — last reported …", never raw current. The Deploy
 stage renders these as separate rows with no global verdict color.
 Regression fixtures for the eight scenarios (exact intended,
 different SHA, preview-as-production, missing revision, superseded
