@@ -100,7 +100,12 @@ export function classifyCheckRun(run: {
  * passed and at least one exists. */
 export function summarizeCi(
   checkRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[],
-  combinedStatus?: { state?: unknown; total_count?: unknown } | null,
+  // `undefined` = absent (caller did not fetch legacy status).
+  // Anything else must be the combined-status object GitHub
+  // returned: null/scalar/array is INVALID, not absent (Dot PR #21
+  // P2) — normalizing it to "no legacy statuses" would mint success
+  // from check-runs alone over an unobserved legacy state.
+  combinedStatus?: unknown,
   incomplete = false,
 ): GithubObservation['ci'] {
   const allChecks: GithubCheck[] = checkRuns.map((run) => ({
@@ -118,20 +123,36 @@ export function summarizeCi(
   // treating a malformed count as "no legacy statuses" would let
   // passing check-runs mint success over unobserved legacy failures.
   let malformed = incomplete
-  const legacyTotal = combinedStatus?.total_count
-  const legacyState = combinedStatus?.state
-  if (combinedStatus != null) {
+  const legacy =
+    combinedStatus !== undefined &&
+    combinedStatus !== null &&
+    typeof combinedStatus === 'object' &&
+    !Array.isArray(combinedStatus)
+      ? (combinedStatus as {
+          state?: unknown
+          total_count?: unknown
+          statuses?: unknown
+        })
+      : null
+  if (combinedStatus !== undefined && legacy === null)
+    malformed = true // present but not an object: invalid, not absent
+  const legacyTotal = legacy?.total_count
+  const legacyState = legacy?.state
+  if (legacy !== null) {
     if (
       typeof legacyTotal !== 'number' ||
       !Number.isInteger(legacyTotal) ||
-      legacyTotal < 0
+      legacyTotal < 0 ||
+      typeof legacyState !== 'string' ||
+      (legacy.statuses !== undefined &&
+        (!Array.isArray(legacy.statuses) ||
+          legacy.statuses.length > (legacyTotal as number)))
     )
       malformed = true
     else if (
       legacyTotal === 0 &&
       legacyState !== 'success' &&
-      legacyState !== 'pending' &&
-      legacyState !== undefined
+      legacyState !== 'pending'
     )
       // GitHub reports state "pending" with zero statuses when no
       // legacy status exists; a failure/error with zero statuses is
@@ -139,7 +160,7 @@ export function summarizeCi(
       malformed = true
   }
   if (typeof legacyTotal === 'number' && legacyTotal > 0) {
-    const state = combinedStatus?.state
+    const state = legacyState
     allChecks.push({
       name: 'commit status (legacy)',
       state:

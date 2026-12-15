@@ -108,7 +108,26 @@ describe('malformed total_count never becomes success', () => {
     // The honest shapes still work: pending/0 = no legacy statuses.
     expect(summarizeCi([ok], { state: 'pending', total_count: 0 }).state).toBe('success')
     expect(summarizeCi([ok], { state: 'success', total_count: 0 }).state).toBe('success')
-    expect(summarizeCi([ok], null).state).toBe('success')
+    expect(summarizeCi([ok], { state: 'pending', total_count: 0, statuses: [] }).state).toBe('success')
+    // Absent (undefined) is the only "no legacy status" input.
+    expect(summarizeCi([ok], undefined).state).toBe('success')
+    expect(summarizeCi([ok]).state).toBe('success')
+    // Present-but-invalid combined status (Dot PR #21 P2): null,
+    // scalar, or array is malformed evidence, never absent — success
+    // must not be minted from check-runs alone.
+    for (const invalid of [null, 'success', 0, true, [], [{ state: 'success', total_count: 0 }]]) {
+      const ci = summarizeCi([ok], invalid)
+      expect(ci.state).toBe('unknown')
+      expect(ci.incomplete).toBe(true)
+    }
+    // Missing state / inconsistent statuses list are malformed too.
+    expect(summarizeCi([ok], { total_count: 0 }).state).toBe('unknown')
+    expect(
+      summarizeCi([ok], { state: 'pending', total_count: 0, statuses: [{}] }).state,
+    ).toBe('unknown')
+    expect(
+      summarizeCi([ok], { state: 'success', total_count: 1, statuses: 'nope' }).state,
+    ).toBe('unknown')
     // A real legacy failure still dominates.
     expect(summarizeCi([ok], { state: 'failure', total_count: 1 }).state).toBe('failure')
   })
@@ -209,6 +228,43 @@ describe('malformed total_count never becomes success', () => {
       )
       expect(legacy.ci.incomplete).toBe(true)
       expect(legacy.ci.state).toBe('unknown')
+      // Combined-status boundary (Dot PR #21 P2): non-object/null
+      // status payloads end-to-end are incomplete/unknown, never
+      // normalized to absent under passing check-runs.
+      for (const status of [null, 'success', 42, true, []]) {
+        const result = await observeGithub(
+          dir, 'ther12k/bikinpakeai', 'synthetic-token',
+          fetchWith(() => ({ total_count: 1, check_runs: [run] }), status),
+        )
+        expect(result.ci.incomplete).toBe(true)
+        expect(result.ci.state).toBe('unknown')
+        expect(validateGithubObservation(result)).not.toBeNull()
+      }
+      // Zero-count honest combined status end-to-end still succeeds.
+      const zeroCount = await observeGithub(
+        dir, 'ther12k/bikinpakeai', 'synthetic-token',
+        fetchWith(
+          () => ({ total_count: 1, check_runs: [run] }),
+          { state: 'pending', total_count: 0, statuses: [] },
+        ),
+      )
+      expect(zeroCount.ci.state).toBe('success')
+      expect(zeroCount.ci.incomplete).toBe(false)
+      // Pagination instability (Dot P3): duplicate run ids across
+      // pages (page shift) are incomplete even with stable total.
+      const dup = await observeGithub(
+        dir, 'ther12k/bikinpakeai', 'synthetic-token',
+        fetchWith((page) =>
+          page === 1
+            ? {
+                total_count: 101,
+                check_runs: Array.from({ length: 100 }, (_, i) => ({ ...run, id: i + 1 })),
+              }
+            : { total_count: 101, check_runs: [{ ...run, id: 100 }] },
+        ),
+      )
+      expect(dup.ci.incomplete).toBe(true)
+      expect(dup.ci.state).not.toBe('success')
       // Honest complete pagination still succeeds.
       const honest = await observeGithub(
         dir, 'ther12k/bikinpakeai', 'synthetic-token',

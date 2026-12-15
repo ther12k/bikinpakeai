@@ -206,9 +206,16 @@ single imported-result slot migrates as one historical run.
 - **Regression closure (PR #21)**: malformed or inconsistent GitHub
   counts (`total_count` missing/non-numeric/negative/fractional/
   changing between pages/smaller than the runs returned, a
-  non-array `check_runs`, a legacy status state/count disagreement,
-  or a workspace summary whose state/counts/visible checks disagree)
-  classify **incomplete/unknown, never success**. Verification and
+  non-array `check_runs`, duplicate check-run ids across pages from
+  pagination shift, a combined-status payload that is present but
+  not an object — null/scalar/array is invalid, never absent — a
+  legacy status state/count disagreement, or a workspace summary
+  whose state/counts/visible checks disagree)
+  classify **incomplete/unknown, never success**. Residual limit:
+  a pagination shift that swaps in a different run with no duplicate
+  id and no total change is indistinguishable from a stable set;
+  the observation is GitHub-reported state at `observedAt`, not a
+  snapshot proof. Verification and
   GitHub capabilities combined still keep credentials out of every
   child process: verification children and git subprocesses run with
   scrubbed allowlist environments, asserted directly against the

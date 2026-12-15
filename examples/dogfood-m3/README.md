@@ -17,9 +17,10 @@ two real agent executions on two materially different repositories.
 
 Notes, honestly:
 
-- **No external users.** Both agents are the project's own tooling;
-  this is workflow evidence, not market validation. External
-  dogfood remains an M4 gate.
+- **No external users — operator-assisted, internal-only.** Both
+  agents are the project's own tooling, run by the operator on
+  throwaway local repositories; this is workflow evidence, not
+  market validation. External dogfood remains an M4 gate.
 - Codex's sandbox had a read-only `.git`: it implemented and
   verified the change but could not commit, and its result file
   recorded that blocker (and was not fully contract-shaped). The

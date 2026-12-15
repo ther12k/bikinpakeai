@@ -7,7 +7,7 @@
     "repository": "ther12k/bikinpakeai"
   },
   "milestone": "M3 regression closure (PR #21), 2026-12-15",
-  "note": "Two CLI agent families (Muse, Codex) on two materially different throwaway repositories (TypeScript/Bun library, Python library), exercised under the M3 workflow: v3 handoff with run binding -> agent implementation + result v3 -> bridge locally-verified runner record. Plus a real read-only GitHub observation of ther12k/bikinpakeai main. No external users are claimed; every execution is labeled honestly below. Artifacts are replay-guarded by tests/m3-regression-closure.test.ts. Throwaway repo commits are recorded here but not pushed anywhere.",
+  "note": "Two CLI agent families (Muse, Codex) on two materially different throwaway repositories (TypeScript/Bun library, Python library), exercised under the M3 workflow: v3 handoff with run binding -> agent implementation + result v3 -> bridge locally-verified runner record. Plus a real read-only GitHub observation of ther12k/bikinpakeai main. Operator-assisted, internal-only dogfood: no external users are claimed; every execution is labeled honestly below. Artifacts are replay-guarded by tests/m3-regression-closure.test.ts. Throwaway repo commits are recorded here but not pushed anywhere.",
   "scenarios": [
     {
       "agent": "Muse",
