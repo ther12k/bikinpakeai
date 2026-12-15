@@ -17,6 +17,7 @@ import { scopeNames, type BranchId, type ProjectPlan } from '../planning'
 import { MindMap } from './planning/MindMap'
 import { DetailedPlan } from './planning/DetailedPlan'
 import { PlanningEditor, type PlanningDraft } from './planning/PlanningEditor'
+import { SpecAssistant } from './planning/SpecAssistant'
 import { CheckLine, IconButton, Modal } from './UI'
 
 type Props = {
@@ -392,6 +393,7 @@ export function PlanningWorkspace({
               <ArrowRight size={10} />
             </button>
           </div>
+          <SpecAssistant plan={plan} onChange={onChange} notify={notify} />
         </section>
         {editor && (
           <PlanningEditor
