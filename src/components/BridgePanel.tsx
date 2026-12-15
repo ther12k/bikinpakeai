@@ -352,6 +352,27 @@ export function useBridgeConnection(
   const connect = useCallback(
     async (baseUrl: string, code: string) => {
       const gen = ++generation.current
+      // A new pairing is a new session (PR #21): session evidence
+      // from any previous pairing — verification record, GitHub
+      // observation, preview probe, commit diff, pending result —
+      // is invalidated up front and must be re-earned against this
+      // session's observations. Re-pairing (even to the same repo
+      // at the same HEAD) never resurrects stale evidence.
+      session.current = null
+      probeSeq.current++
+      setRepo(null)
+      setPendingResult(null)
+      setCommitDiff(null)
+      setCommitDiffError('')
+      setCommitDiffErrorFor(null)
+      setPreviewProbe(null)
+      verifySeq.current++
+      setVerification(null)
+      setVerificationRunning(false)
+      githubSeq.current++
+      setGithubObservation(null)
+      setGithubRunning(false)
+      fetchedKey.current = ''
       setBusy(true)
       setError('')
       try {

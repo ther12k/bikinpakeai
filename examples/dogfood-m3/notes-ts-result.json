@@ -1,0 +1,51 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 3,
+  "ctxId": "ctx-a5e66e86",
+  "project": {
+    "name": "Notes TS Dogfood"
+  },
+  "agent": {
+    "name": "Muse"
+  },
+  "status": "completed",
+  "summary": "Added formatNoteTitle (trim, collapse spaces, title-case) with bun:test coverage.",
+  "tasks": [
+    {
+      "id": "task-1",
+      "status": "done"
+    }
+  ],
+  "changedFiles": [
+    {
+      "path": "src/format.ts",
+      "change": "added"
+    },
+    {
+      "path": "tests/format.test.ts",
+      "change": "added"
+    }
+  ],
+  "commit": {
+    "sha": "ef3d687e645cbecfce79ef027765839e92746599",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "bun test tests/",
+      "status": "passed",
+      "output": "1 pass, 0 fail"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Executed by a Muse subagent session during PR #21 dogfood; transport files left uncommitted."
+  ],
+  "run": {
+    "runId": "run-6d74afc7-71d4-4a7c-b8f1-f8124c918874",
+    "specDigest": "sha256:fefbb29e6e34b9a29de619368fc495578dd81706ba41dbeb72e27e099b76ba36",
+    "handoffDigest": "sha256:364373848dde26366e83f9070cf05dcdb0332829d0937f467282fa8a0ec2e324",
+    "baseCommit": "703f0c74f780e129a125b71a041a41953984b0ba",
+    "headCommit": "ef3d687e645cbecfce79ef027765839e92746599"
+  }
+}

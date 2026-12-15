@@ -1,0 +1,28 @@
+{
+  "commandId": "739cf4d758b2ca1f",
+  "argv": [
+    "python3",
+    "-B",
+    "-c",
+    "import test_wordcount; test_wordcount.test_count_words(); test_wordcount.test_most_common_word(); print('ok')"
+  ],
+  "outcome": "passed",
+  "exitCode": 0,
+  "signal": null,
+  "timedOut": false,
+  "cancelled": false,
+  "drift": false,
+  "cleanupUnverified": false,
+  "truncated": false,
+  "durationMs": 335,
+  "startedAt": "2026-12-15T03:26:37.037Z",
+  "finishedAt": "2026-12-15T03:26:37.372Z",
+  "repoId": "21db9bb3775c7ad4",
+  "branch": "main",
+  "head": "d1132c86fdf9c82830e186b5348d67f006402a11",
+  "runId": "run-901bfbb3-695e-4435-8d37-df3746215586",
+  "ctxId": "ctx-cdde3f02",
+  "specDigest": "sha256:4bbffe039d5c3abab0dc0974aed112b4fd72986e821dd787756cecee29f7580a",
+  "handoffDigest": "sha256:33d5c6ffe84714cd1a23cbde500121786d661d172e5331737caf9b77bfb0c69c",
+  "output": "ok\n"
+}

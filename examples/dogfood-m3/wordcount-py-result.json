@@ -1,0 +1,53 @@
+{
+  "kind": "bikinpakeai-result",
+  "schemaVersion": 3,
+  "ctxId": "ctx-cdde3f02",
+  "project": {
+    "name": "Wordcount Py Dogfood"
+  },
+  "agent": {
+    "name": "Codex"
+  },
+  "status": "completed",
+  "summary": "Added most_common_word (most frequent lowercase alphabetic word, None when empty) with tests.",
+  "tasks": [
+    {
+      "id": "task-1",
+      "status": "done"
+    }
+  ],
+  "changedFiles": [
+    {
+      "path": "test_wordcount.py",
+      "change": "modified"
+    },
+    {
+      "path": "wordcount.py",
+      "change": "modified"
+    }
+  ],
+  "commit": {
+    "sha": "d1132c86fdf9c82830e186b5348d67f006402a11",
+    "branch": "main"
+  },
+  "verification": [
+    {
+      "command": "python3 -c 'import test_wordcount; test_wordcount.test_count_words(); test_wordcount.test_most_common_word()'",
+      "status": "passed",
+      "output": "ok"
+    }
+  ],
+  "artifacts": [],
+  "notes": [
+    "Implemented and verified by a real Codex exec run (gpt-6.2-sol via CCS, profile code) during PR #21 dogfood.",
+    "Codex sandbox had a read-only .git, so the operator (Muse) created the commit from Codex working tree unchanged and completed this result file to the v3 contract shape; Codex original result recorded the commit blocker and passing verification.",
+    "Pi and OpenCode attempts on this handoff produced no changes (Pi killed after ~8 min, OpenCode timed out at 420s) before Codex was used."
+  ],
+  "run": {
+    "runId": "run-901bfbb3-695e-4435-8d37-df3746215586",
+    "specDigest": "sha256:4bbffe039d5c3abab0dc0974aed112b4fd72986e821dd787756cecee29f7580a",
+    "handoffDigest": "sha256:33d5c6ffe84714cd1a23cbde500121786d661d172e5331737caf9b77bfb0c69c",
+    "baseCommit": "90605ba9019dfe567f895d00bfbcbd4f9e09790b",
+    "headCommit": "d1132c86fdf9c82830e186b5348d67f006402a11"
+  }
+}

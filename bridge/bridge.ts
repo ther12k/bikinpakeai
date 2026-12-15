@@ -608,10 +608,27 @@ export function readCommitDiff(repo: string, sha: string, base?: string) {
   if (!/^[0-9a-f]{7,40}$/i.test(sha)) throw new Error('invalid commit sha')
   const commit = git(repo, ['rev-parse', '--verify', `${sha}^{commit}`]).trim()
   if (base === undefined) {
+    // Merge-commit semantics (PR #21): `git show` suppresses the diff
+    // of a merge commit, so a legacy result reporting a merge commit
+    // with no changed files used to match an empty observed diff
+    // even when the merge brought in (or, in an evil merge, itself
+    // introduced) changes — false readiness. The single-commit diff
+    // of a merge is therefore the first-parent diff: exactly what
+    // the merge changed on the mainline it landed on. A root commit
+    // has no parent and keeps the show/empty-tree diff.
+    const parents = git(repo, ['rev-list', '--parents', '-n', '1', commit])
+      .trim()
+      .split(/\s+/)
+      .slice(1)
+    const raw =
+      parents.length >= 2
+        ? git(repo, [
+            'diff', '--numstat', '-z',
+            `${parents[0]}..${commit}`, ...excludeResult,
+          ])
+        : git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult])
     const diff = {
-      ...parseNumstat(
-        git(repo, ['show', '--numstat', '-z', '--format=', commit, ...excludeResult]),
-      ),
+      ...parseNumstat(raw),
       commit,
       baseCommit: null,
       baseKind: 'single-commit' as const,
@@ -1414,21 +1431,44 @@ export async function observeGithub(
   // never read success. Fetch up to 10 pages; if GitHub's
   // total_count still exceeds what was fetched, the summary is
   // incomplete and classifies unknown, never success.
+  // Malformed counts (PR #21) are incomplete too: a total_count that
+  // is missing, non-numeric, negative, fractional, changes between
+  // pages, or is smaller than the runs actually returned — or a
+  // check_runs payload that is not an array — must never be read as
+  // "everything fetched", or passing first-page checks would mint
+  // success over unobserved ones.
   const allCheckRuns: { name?: unknown; status?: unknown; conclusion?: unknown }[] = []
-  let checkTotal = 0
+  let checkTotal: number | null = null
+  let countsMalformed = false
   for (let page = 1; page <= 10; page++) {
     const pageData = (await get(
       `${base}/commits/${commit}/check-runs?per_page=100&page=${page}`,
-    )) as { total_count?: unknown; check_runs?: unknown }
-    if (typeof pageData?.total_count === 'number')
-      checkTotal = pageData.total_count
-    const runs = Array.isArray(pageData?.check_runs)
-      ? (pageData.check_runs as typeof allCheckRuns)
-      : []
+    )) as { total_count?: unknown; check_runs?: unknown } | null
+    const total = pageData?.total_count
+    if (
+      typeof total !== 'number' ||
+      !Number.isInteger(total) ||
+      total < 0 ||
+      (checkTotal !== null && total !== checkTotal)
+    )
+      countsMalformed = true
+    else checkTotal = total
+    if (!Array.isArray(pageData?.check_runs)) {
+      countsMalformed = true
+      break
+    }
+    const runs = pageData.check_runs as typeof allCheckRuns
+    if (runs.length > 100) countsMalformed = true
     allCheckRuns.push(...runs)
-    if (runs.length < 100 || allCheckRuns.length >= checkTotal) break
+    if (checkTotal !== null && allCheckRuns.length > checkTotal)
+      countsMalformed = true
+    if (runs.length < 100) break
+    if (checkTotal !== null && allCheckRuns.length >= checkTotal) break
   }
-  const ciIncomplete = checkTotal > allCheckRuns.length
+  const ciIncomplete =
+    countsMalformed ||
+    checkTotal === null ||
+    allCheckRuns.length !== checkTotal
   const combined = (await get(`${base}/commits/${commit}/status`)) as {
     state?: unknown
     total_count?: unknown

@@ -111,11 +111,34 @@ export function summarizeCi(
     state: classifyCheckRun(run),
   }))
   // Legacy commit statuses count as one aggregate check when present.
-  const legacyTotal =
-    typeof combinedStatus?.total_count === 'number'
-      ? combinedStatus.total_count
-      : 0
-  if (legacyTotal > 0) {
+  // A malformed total_count (PR #21) — non-number, negative, fractional,
+  // NaN — or a state/total disagreement (failure/error reported with
+  // zero statuses) makes
+  // the whole summary incomplete: unknown, never success. Silently
+  // treating a malformed count as "no legacy statuses" would let
+  // passing check-runs mint success over unobserved legacy failures.
+  let malformed = incomplete
+  const legacyTotal = combinedStatus?.total_count
+  const legacyState = combinedStatus?.state
+  if (combinedStatus != null) {
+    if (
+      typeof legacyTotal !== 'number' ||
+      !Number.isInteger(legacyTotal) ||
+      legacyTotal < 0
+    )
+      malformed = true
+    else if (
+      legacyTotal === 0 &&
+      legacyState !== 'success' &&
+      legacyState !== 'pending' &&
+      legacyState !== undefined
+    )
+      // GitHub reports state "pending" with zero statuses when no
+      // legacy status exists; a failure/error with zero statuses is
+      // internally inconsistent and must not be dropped.
+      malformed = true
+  }
+  if (typeof legacyTotal === 'number' && legacyTotal > 0) {
     const state = combinedStatus?.state
     allChecks.push({
       name: 'commit status (legacy)',
@@ -137,7 +160,7 @@ export function summarizeCi(
   const cancelled = count('cancelled')
   const unknown = count('unknown')
   const state: GithubCiState =
-    allChecks.length === 0 && !incomplete
+    allChecks.length === 0 && !malformed
       ? 'missing'
       : failed > 0
         ? 'failure'
@@ -145,7 +168,7 @@ export function summarizeCi(
           ? 'pending'
           : cancelled > 0
             ? 'cancelled'
-            : unknown > 0 || incomplete
+            : unknown > 0 || malformed
               ? 'unknown'
               : 'success'
   return {
@@ -157,7 +180,7 @@ export function summarizeCi(
     cancelled,
     unknown,
     checks,
-    incomplete,
+    incomplete: malformed,
   }
 }
 
@@ -227,6 +250,39 @@ export function validateGithubObservation(
   if (ci.state === 'missing' && ci.total !== 0) return null
   if (typeof ci.incomplete !== 'boolean') return null
   if (ci.incomplete && ci.state === 'success') return null
+  // State must be exactly what the counts derive (PR #21): a summary
+  // claiming e.g. 'failure' with zero failed, 'pending' with zero
+  // pending, or 'unknown' over all-passed complete counts is
+  // internally inconsistent — no evidence, never reinterpreted.
+  const derived: GithubCiState =
+    ci.total === 0 && !ci.incomplete
+      ? 'missing'
+      : (ci.failed as number) > 0
+        ? 'failure'
+        : (ci.pending as number) > 0
+          ? 'pending'
+          : (ci.cancelled as number) > 0
+            ? 'cancelled'
+            : (ci.unknown as number) > 0 || ci.incomplete
+              ? 'unknown'
+              : 'success'
+  if (ci.state !== derived) return null
+  // The visible check list must not contradict the counts: more
+  // visible checks of a state than the count claims (e.g. a visible
+  // failure under passed=total) is forged/inconsistent. The list is
+  // display-capped, so visible counts may be lower, never higher.
+  const visible = (s: GithubCiState) =>
+    checks.filter((c) => c.state === s).length
+  if (
+    visible('success') > (ci.passed as number) ||
+    visible('failure') > (ci.failed as number) ||
+    visible('pending') > (ci.pending as number) ||
+    visible('cancelled') > (ci.cancelled as number) ||
+    visible('unknown') > (ci.unknown as number)
+  )
+    return null
+  // A non-empty total with an empty visible list proves nothing.
+  if ((ci.total as number) > 0 && checks.length === 0) return null
   return o as unknown as GithubObservation
 }
 

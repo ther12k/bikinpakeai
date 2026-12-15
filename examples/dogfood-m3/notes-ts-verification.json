@@ -1,0 +1,27 @@
+{
+  "commandId": "c76b1779d6d32747",
+  "argv": [
+    "bun",
+    "test",
+    "tests/"
+  ],
+  "outcome": "passed",
+  "exitCode": 0,
+  "signal": null,
+  "timedOut": false,
+  "cancelled": false,
+  "drift": false,
+  "cleanupUnverified": false,
+  "truncated": false,
+  "durationMs": 366,
+  "startedAt": "2026-12-15T03:09:05.160Z",
+  "finishedAt": "2026-12-15T03:09:05.526Z",
+  "repoId": "68ea8eb02a8ac185",
+  "branch": "main",
+  "head": "ef3d687e645cbecfce79ef027765839e92746599",
+  "runId": "run-6d74afc7-71d4-4a7c-b8f1-f8124c918874",
+  "ctxId": "ctx-a5e66e86",
+  "specDigest": "sha256:fefbb29e6e34b9a29de619368fc495578dd81706ba41dbeb72e27e099b76ba36",
+  "handoffDigest": "sha256:364373848dde26366e83f9070cf05dcdb0332829d0937f467282fa8a0ec2e324",
+  "output": "bun test v1.4.4 (38afee6c8)\n\ntests/format.test.ts:\n(pass) trims, collapses spaces, title-cases [0.60ms]\n\n 1 pass\n 0 fail\n 3 expect() calls\nRan 1 test across 1 file. [11.00ms]\n"
+}

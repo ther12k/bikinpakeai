@@ -102,7 +102,9 @@ run binding** (observed HEAD/tree only), never full.
 Reported-vs-observed changed files are part of the match (PR #17
 S1b): the bridge-observed run diff (`baseCommit..headCommit` for v3,
 empty tree for an explicit null base, the single commit diff for
-legacy v1) must list exactly the result's reported `changedFiles`
+legacy v1 — for a merge commit that is the **first-parent diff**,
+what the merge changed on its mainline, never `git show`'s empty
+merge diff; PR #21) must list exactly the result's reported `changedFiles`
 (result transport files excluded) before Repo matched is earned — a
 deliberately mismatched file list is blocked with the differing
 paths named, and an unavailable observed diff fails closed. The
@@ -201,6 +203,28 @@ single imported-result slot migrates as one historical run.
   evidence. The GitHub token lives only in the bridge process
   environment/memory and never enters snapshots, exports,
   IndexedDB, logs, or the workspace.
+- **Regression closure (PR #21)**: malformed or inconsistent GitHub
+  counts (`total_count` missing/non-numeric/negative/fractional/
+  changing between pages/smaller than the runs returned, a
+  non-array `check_runs`, a legacy status state/count disagreement,
+  or a workspace summary whose state/counts/visible checks disagree)
+  classify **incomplete/unknown, never success**. Verification and
+  GitHub capabilities combined still keep credentials out of every
+  child process: verification children and git subprocesses run with
+  scrubbed allowlist environments, asserted directly against the
+  effective child environment with synthetic secrets. Disconnect
+  invalidates the bridge token terminally (re-pairing requires a
+  bridge restart) and a new pairing starts with no session evidence;
+  snapshot restore downgrades a stored pin to partial/historical
+  until a live recheck re-earns it, and session evidence
+  (verification, GitHub observation) is never in a snapshot, so
+  restore cannot resurrect it as fresh. Superseded-run expiry holds
+  across arbitrarily long run histories (only the active exported
+  run binds), and a pending-sync edit chain longer than the
+  20-entry superseded list still settles as one sequential edit
+  (stable chain identity), not a false conflict. Multi-agent,
+  multi-repository dogfood evidence lives in `examples/dogfood-m3/`
+  with honest execution labels.
 
 ## Privacy: snapshots and environment data
 
