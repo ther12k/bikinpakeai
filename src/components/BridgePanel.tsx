@@ -852,9 +852,11 @@ export function BridgePanel({
             <code>--allow-handoff-write</code> only if the workspace may
             write the handoff files into the repository root on your
             explicit confirmation. Add{' '}
-            <code>--verify-command '[&quot;bun&quot;,&quot;test&quot;,&quot;tests/&quot;]'</code>{' '}
+            <code>--allow-verify-trusted-repo --verify-command '[&quot;bun&quot;,&quot;test&quot;,&quot;tests/&quot;]'</code>{' '}
             to allowlist exact verification commands (argv, no shell)
-            for Locally verified evidence. Manual export/import and
+            for Locally verified evidence. Trusted repository code
+            only: commands run with your user privileges, not
+            sandboxed. Manual export/import and
             manual verification keep working without either.
           </p>
           <label className="bridge-field">
@@ -1047,7 +1049,8 @@ export function BridgePanel({
           {repo.capabilities?.verify && (
             <>
               <p className="handoff-note" role="status">
-                Local verification (operator-allowlisted, no shell):{' '}
+                Local verification (operator-allowlisted, no shell,
+                trusted code only — your privileges, not sandboxed):{' '}
                 {bridge.localVerification.verified
                   ? <strong>Locally verified</strong>
                   : bridge.verification

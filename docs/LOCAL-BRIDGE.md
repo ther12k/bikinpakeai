@@ -135,7 +135,12 @@ Start bridge → pair → bind repo → show branch → show HEAD
   pin.
 - Locally verified runner (PR #19, separate capability): the operator
   allowlists exact argv commands at startup
-  (`--verify-command '["bun","test","tests/"]'`, repeatable, max 8).
+  (`--verify-command '["bun","test","tests/"]'`, repeatable, max 8)
+  and explicitly acknowledges trusted-code-only execution with
+  `--allow-verify-trusted-repo`. Commands run as ordinary host
+  processes with the bridge user's filesystem/network privileges:
+  allowlist + env scrub are not isolation or sandboxing, and no
+  such claim is made; untrusted repository code must not use this.
   The paired workspace selects one by id only — it can never supply a
   command, argv, shell string, cwd, or environment, and commands from
   handoff/result/task files are never executed. Runs spawn argv
@@ -144,6 +149,10 @@ Start bridge → pair → bind repo → show branch → show HEAD
   cap, process-group kill on timeout/cancel/disconnect, one at a
   time. The repo must be clean at the expected head before the run;
   drift during the run makes the outcome unknown, never passed.
+  Leader exit alone does not finish a run: the whole process group
+  must be verified dead (bounded TERM→KILL cleanup) before the
+  record is minted and the single slot released; leftover
+  descendants that had to be killed make the outcome unknown.
   Outcomes distinguish passed / failed / interrupted (cancel, timeout,
   signal) / unknown (drift, spawn failure). The bridge-minted record
   binds command + runId/ctxId/spec+handoff digests + repo/head and is

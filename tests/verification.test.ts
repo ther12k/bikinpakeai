@@ -49,7 +49,8 @@ async function withBridge(
   git('add', '.')
   git('commit', '-m', 'init')
   const bridge = createBridge({
-    repo: dir, port: 0, pairingCode: '123456', log: () => {}, ...options,
+    repo: dir, port: 0, pairingCode: '123456', log: () => {},
+    allowVerifyTrustedRepo: true, ...options,
   })
   const base = `http://127.0.0.1:${bridge.server.port}`
   try {
@@ -251,6 +252,38 @@ describe('verification runner endpoint', () => {
         const body = await (await pending).json()
         expect(body.verification.outcome).toBe('interrupted')
         expect(body.verification.cancelled).toBe(true)
+      },
+    )
+  }, 60_000)
+})
+
+describe('trusted-code gate + descendant cleanup (Dot PR #19)', () => {
+  test('commands without trusted-repo acknowledgement refuse to start', async () => {
+    await withBridge(
+      { verifyCommands: [['bun', '-e', 'console.log(1)']], allowVerifyTrustedRepo: false },
+      async () => { throw new Error('bridge should not have started') },
+    ).catch((e) => {
+      expect(String(e)).toContain('--allow-verify-trusted-repo')
+    })
+  }, 60_000)
+
+  test('leader exit leaving a descendant: group killed, outcome unknown, no late write', async () => {
+    const childScript =
+      "const {spawn}=require('child_process');" +
+      "const c=spawn(process.execPath,['-e',\"setTimeout(()=>require('fs').writeFileSync('late.txt','x'),1200)\"],{stdio:'ignore'});c.unref();" +
+      "console.log('leader done')"
+    await withBridge(
+      { verifyCommands: [['bun', '-e', childScript]] },
+      async ({ base, token, repo, dir }) => {
+        const [command] = repo.capabilities.verifyCommands
+        expect(repo.capabilities.verifyTrustedCodeOnly).toBe(true)
+        const body = await (
+          await run(base, token, { ...binding(repo), commandId: command.id })
+        ).json()
+        expect(body.verification.outcome).toBe('unknown')
+        await new Promise((r) => setTimeout(r, 1800))
+        const { existsSync } = await import('node:fs')
+        expect(existsSync(join(dir, 'late.txt'))).toBe(false)
       },
     )
   }, 60_000)

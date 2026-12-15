@@ -8,7 +8,8 @@
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
-//                        [--verify-command '["bun","test","tests/"]']...
+//                        [--allow-verify-trusted-repo
+//                         --verify-command '["bun","test","tests/"]']...
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -34,7 +35,11 @@
 //   the permanent path; nothing here executes the handoff.
 // - Verification runner: none unless the operator allowlisted exact
 //   argv commands at startup with --verify-command (repeatable JSON
-//   argv arrays). The workspace can only invoke an allowlisted
+//   argv arrays) AND explicitly acknowledged trusted-code-only
+//   execution with --allow-verify-trusted-repo. Commands run as
+//   ordinary host processes with the bridge user's filesystem/
+//   network privileges: allowlist + env scrub are not isolation or
+//   sandboxing, and no such claim is made. The workspace can only invoke an allowlisted
 //   command by id — it can never supply a command, argv, shell
 //   string, cwd, or environment. Runs spawn argv directly (no
 //   shell) in the bound repo with a scrubbed environment (no
@@ -84,6 +89,13 @@ export type BridgeOptions = {
    * no runner; pairing never enables it and the workspace can
    * never add or alter a command. */
   verifyCommands?: string[][]
+  /** Trusted-code acknowledgement (Dot PR #19 P2): verification
+   * commands run as ordinary host processes with the bridge
+   * user's filesystem/network privileges — allowlist + env scrub
+   * are NOT isolation/sandboxing. The runner therefore requires
+   * this explicit operator opt-in in addition to allowlisted
+   * commands, and is scoped to trusted repository code only. */
+  allowVerifyTrustedRepo?: boolean
   /** Test/operator bounds; clamped to hard caps. */
   verifyTimeoutMs?: number
   verifyOutputBytes?: number
@@ -312,6 +324,7 @@ export function startVerification(
       truncated: boolean,
       spawnError: boolean,
       preSpawnDrift = false,
+      descendantsKilled = false,
     ) => {
       clearTimeout(timer)
       if (hardTimer) clearTimeout(hardTimer)
@@ -329,13 +342,14 @@ export function startVerification(
       } catch {
         drift = true // cannot re-observe: unknown, never passed
       }
-      const outcome: VerificationRecord['outcome'] = drift || spawnError
-        ? 'unknown'
-        : cancelled || timedOut || signal !== null
-          ? 'interrupted'
-          : exitCode === 0
-            ? 'passed'
-            : 'failed'
+      const outcome: VerificationRecord['outcome'] =
+        drift || spawnError || (descendantsKilled && !cancelled && !timedOut)
+          ? 'unknown'
+          : cancelled || timedOut || signal !== null
+            ? 'interrupted'
+            : exitCode === 0
+              ? 'passed'
+              : 'failed'
       resolvePromise({
         commandId: command.id,
         argv: [...command.argv],
@@ -396,17 +410,48 @@ export function startVerification(
     }
     child.stdout?.on('data', onData)
     child.stderr?.on('data', onData)
+    const childPid = child.pid
+    // Job-level lifetime boundary (Dot PR #19 P2): leader exit does
+    // not prove descendants stopped. Before the record is minted
+    // (and the single slot released), verify the whole process
+    // group is dead, escalating TERM -> KILL with bounded waits.
+    const groupAlive = (): boolean => {
+      if (!childPid) return false
+      try {
+        process.kill(-childPid, 0)
+        return true
+      } catch (e) {
+        return (e as NodeJS.ErrnoException).code === 'EPERM'
+      }
+    }
+    const cleanupGroup = async (): Promise<boolean> => {
+      if (!groupAlive()) return false
+      for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+        try { process.kill(-childPid!, signal) } catch { /* gone */ }
+        for (let i = 0; i < 20 && groupAlive(); i++)
+          await new Promise((r) => setTimeout(r, 50))
+        if (!groupAlive()) return true
+      }
+      return true
+    }
     let settled = false
-    child.on('error', () => {
+    const settle = (
+      code: number | null,
+      signal: string | null,
+      spawnError: boolean,
+    ) => {
       if (settled) return
       settled = true
-      finish(null, null, Buffer.concat(chunks).toString('utf8'), truncated, true)
-    })
-    child.on('close', (code, signal) => {
-      if (settled) return
-      settled = true
-      finish(code, signal, Buffer.concat(chunks).toString('utf8'), truncated, false)
-    })
+      void cleanupGroup().then((descendantsKilled) =>
+        finish(
+          code, signal,
+          Buffer.concat(chunks).toString('utf8'),
+          truncated, spawnError, false, descendantsKilled,
+        ),
+      )
+    }
+    child.on('error', () => settle(null, null, true))
+    child.on('close', (code, signal) => settle(code, signal, false))
     var timer = setTimeout(() => {
       timedOut = true
       killTree()
@@ -1198,6 +1243,10 @@ const safeEqual = (a: string, b: string) =>
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
   const verifyCommands = validateVerifyCommands(options.verifyCommands)
+  if (verifyCommands.length > 0 && options.allowVerifyTrustedRepo !== true)
+    throw new Error(
+      'verification commands require --allow-verify-trusted-repo: they run trusted repository code with your user privileges (not sandboxed)',
+    )
   const verifyBounds = {
     timeoutMs: Math.min(
       Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
@@ -1252,6 +1301,7 @@ export function createBridge(options: BridgeOptions) {
     capabilities: {
       handoffWrite: options.allowHandoffWrite === true,
       verify: verifyCommands.length > 0,
+      verifyTrustedCodeOnly: verifyCommands.length > 0,
       verifyCommands,
     },
     handoffFiles: readHandoffFiles(repo),
@@ -1496,8 +1546,24 @@ export function createBridge(options: BridgeOptions) {
             const reader = req.body.getReader()
             const decoder = new TextDecoder()
             let total = 0
+            const deadline = Date.now() + 5_000
             for (;;) {
-              const { done, value } = await reader.read()
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body read timed out' }, 408, origin)
+              }
+              const read = await Promise.race([
+                reader.read(),
+                new Promise<null>((resolveRace) =>
+                  setTimeout(() => resolveRace(null), remaining),
+                ),
+              ])
+              if (read === null) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body read timed out' }, 408, origin)
+              }
+              const { done, value } = read
               if (done) break
               total += value.byteLength
               if (total > wireCap) {
@@ -1651,6 +1717,7 @@ if (import.meta.main) {
     }
   }
   const allowHandoffWrite = args.includes('--allow-handoff-write')
+  const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {
     if (args[i] !== '--verify-command') continue
@@ -1665,6 +1732,7 @@ if (import.meta.main) {
   try {
     bridge = createBridge({
       repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
+      allowVerifyTrustedRepo,
     })
   } catch (e) {
     console.error(e instanceof Error ? e.message : 'invalid bridge options')
@@ -1678,7 +1746,7 @@ if (import.meta.main) {
   if (allowHandoffWrite)
     console.log(`Handoff write ENABLED: paired workspace may write ${HANDOFF_FILENAMES.join(' + ')} at the repository root, only on explicit confirmed request.`)
   if (verifyCommands.length)
-    console.log(`Verification runner ENABLED: paired workspace may run only these operator-allowlisted commands (no shell) in the bound repo: ${verifyCommands.map((c) => JSON.stringify(c)).join(' ')}`)
+    console.log(`Verification runner ENABLED (trusted repository code only — commands run with your user privileges, NOT sandboxed): paired workspace may run only these operator-allowlisted commands (no shell) in the bound repo: ${verifyCommands.map((c) => JSON.stringify(c)).join(' ')}`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

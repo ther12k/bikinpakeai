@@ -100,6 +100,8 @@ export type RepoState = {
   capabilities?: {
     handoffWrite: boolean
     verify?: boolean
+    /** Runner is trusted-code-only: host privileges, not sandboxed. */
+    verifyTrustedCodeOnly?: boolean
     verifyCommands?: { id: string; argv: string[] }[]
   }
   /** Existing handoff files at the repo root, for write preview. */
