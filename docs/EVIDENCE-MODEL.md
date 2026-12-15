@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16) implemented** — Simulated / Agent reported / Repo matched; Locally verified remains reserved (PR #12 preview probe is transport-only, below). Companion docs:
+Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16), and locally verified runner (PR #19) implemented** — Simulated / Agent reported / Repo matched / Locally verified (PR #12 preview probe remains transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -184,8 +184,12 @@ single imported-result slot migrates as one historical run.
   URL is transport-only: it proves something answered, not that the
   app serves the matched revision, so its ceiling is "Preview
   reachable" (final 2xx required) and it never raises the run label
-  or release gate. **Locally verified** stays reserved for app
-  evidence bound to the revision via future required-check execution.
+  or release gate. **Locally verified** (PR #19) is earned only by a
+  bridge-minted record from an operator-allowlisted argv command run
+  in the bound repo, bound to runId/ctx/digests + repo/head, session
+  evidence only (never persisted/imported/exported); drift or
+  disconnect downgrades it, and failed/interrupted/unknown outcomes
+  are shown as such, never as verified.
 
 ## Privacy: snapshots and environment data
 

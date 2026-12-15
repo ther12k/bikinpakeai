@@ -2,9 +2,14 @@
 // docs/LOCAL-BRIDGE.md): repo state, result-file watching, real diff.
 // M3 PR #18 adds ONE separately-authorized write capability, off by
 // default: explicit handoff write (exact names, repo root only).
+// M3 PR #19 adds a second, separate opt-in capability, also off by
+// default: the locally verified runner (operator-allowlisted argv
+// commands only, no shell — see below).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
+//                        [--allow-verify-trusted-repo
+//                         --verify-command '["bun","test","tests/"]']...
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -28,8 +33,23 @@
 //   confirmed request bound to the previewed existing-file digests,
 //   and each file lands by atomic rename. Manual download remains
 //   the permanent path; nothing here executes the handoff.
+// - Verification runner: none unless the operator allowlisted exact
+//   argv commands at startup with --verify-command (repeatable JSON
+//   argv arrays) AND explicitly acknowledged trusted-code-only
+//   execution with --allow-verify-trusted-repo. Commands run as
+//   ordinary host processes with the bridge user's filesystem/
+//   network privileges: allowlist + env scrub are not isolation or
+//   sandboxing, and no such claim is made. The workspace can only invoke an allowlisted
+//   command by id — it can never supply a command, argv, shell
+//   string, cwd, or environment. Runs spawn argv directly (no
+//   shell) in the bound repo with a scrubbed environment (no
+//   inherited secrets), a timeout, an output cap, and cancellation;
+//   one run at a time. A record is minted only by this process and
+//   binds runId/ctx/digests + observed repo/head; repository drift
+//   during the run makes the outcome unknown, never passed. Manual
+//   verification remains the permanent path.
 
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
 import {
   closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync,
@@ -50,6 +70,11 @@ import {
   renderHandoffMarkdown,
   validateHandoff,
 } from '../src/handoff-contract'
+import { isDigest, isRunId } from '../src/run-contract'
+import type {
+  VerificationRecord,
+  VerifyCommand,
+} from '../src/verification'
 
 export type BridgeOptions = {
   repo: string
@@ -59,6 +84,24 @@ export type BridgeOptions = {
   /** Separate write authorization (PR #18): default false, pairing
    * never enables it; only the operator starting the bridge can. */
   allowHandoffWrite?: boolean
+  /** Separate verification authorization (PR #19): exact argv
+   * commands the operator allowlisted at startup. Absent/empty =
+   * no runner; pairing never enables it and the workspace can
+   * never add or alter a command. */
+  verifyCommands?: string[][]
+  /** Trusted-code acknowledgement (Dot PR #19 P2): verification
+   * commands run as ordinary host processes with the bridge
+   * user's filesystem/network privileges — allowlist + env scrub
+   * are NOT isolation/sandboxing. The runner therefore requires
+   * this explicit operator opt-in in addition to allowlisted
+   * commands, and is scoped to trusted repository code only. */
+  allowVerifyTrustedRepo?: boolean
+  /** Test/operator bounds; clamped to hard caps. */
+  verifyTimeoutMs?: number
+  verifyOutputBytes?: number
+  /** Test seam only: simulate cleanup outcomes (e.g. unverified)
+   * that cannot be produced with killable processes. */
+  startVerificationOverride?: typeof startVerification
   log?: (line: string) => void
 }
 
@@ -147,6 +190,292 @@ export function readRepoState(repo: string) {
   }
 }
 
+
+/** Verification runner bounds (PR #19): hard caps regardless of
+ * operator/test overrides. */
+export const MAX_VERIFY_COMMANDS = 8
+export const MAX_VERIFY_ARGS = 32
+export const VERIFY_TIMEOUT_MS = 120_000
+export const MAX_VERIFY_TIMEOUT_MS = 600_000
+export const VERIFY_OUTPUT_BYTES = 64 * 1024
+export const MAX_VERIFY_OUTPUT_BYTES = 256 * 1024
+const VERIFY_OUTPUT_TAIL_CHARS = 8_192
+
+/** Validate operator-allowlisted argv commands. Exact argv arrays
+ * only: no shell strings, no empty/NUL/oversized args, bounded
+ * count. Returns commands with stable ids (digest of the argv). */
+export function validateVerifyCommands(
+  input: string[][] | undefined,
+): VerifyCommand[] {
+  if (!input) return []
+  if (!Array.isArray(input) || input.length > MAX_VERIFY_COMMANDS)
+    throw new Error(`--verify-command: at most ${MAX_VERIFY_COMMANDS} commands`)
+  const seen = new Set<string>()
+  const commands: VerifyCommand[] = []
+  for (const argv of input) {
+    if (
+      !Array.isArray(argv) || argv.length === 0 ||
+      argv.length > MAX_VERIFY_ARGS ||
+      !argv.every(
+        (a) =>
+          typeof a === 'string' && a.length > 0 && a.length <= 512 &&
+          !a.includes('\0'),
+      )
+    )
+      throw new Error(
+        '--verify-command must be a JSON argv array of non-empty strings, e.g. \'["bun","test","tests/"]\'',
+      )
+    const id = createHash('sha256')
+      .update(JSON.stringify(argv))
+      .digest('hex')
+      .slice(0, 16)
+    if (seen.has(id)) continue
+    seen.add(id)
+    commands.push({ id, argv: [...argv] })
+  }
+  return commands
+}
+
+/** Parse one --verify-command value: a JSON argv array, never a
+ * shell string. Throws with operator-facing guidance. */
+export function parseVerifyCommandFlag(value: string): string[] {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(value)
+  } catch {
+    throw new Error(
+      `--verify-command must be a JSON argv array, e.g. '["bun","test","tests/"]' (got: ${value})`,
+    )
+  }
+  return validateVerifyCommands([parsed as string[]])[0].argv
+}
+
+/** Scrubbed child environment: no inherited secrets. Only what a
+ * test/build command needs to locate tools and behave sanely. */
+function verifyEnv(): Record<string, string> {
+  const env: Record<string, string> = {
+    BIKINPAKEAI_VERIFY: '1',
+    CI: 'true',
+    TERM: 'dumb',
+    NO_COLOR: '1',
+  }
+  for (const key of ['PATH', 'LANG', 'LC_ALL', 'TMPDIR', 'SystemRoot', 'PATHEXT'])
+    if (process.env[key]) env[key] = process.env[key]!
+  return env
+}
+
+export type VerifyBinding = {
+  runId: string
+  ctxId: string
+  specDigest: string
+  handoffDigest: string
+  expectedRepoId: string
+  expectedHead: string
+}
+
+export type VerifyRunHandle = {
+  promise: Promise<VerificationRecord>
+  cancel: () => void
+}
+
+/** Run one allowlisted command in the bound repo. Caller (the HTTP
+ * handler) has already checked capability/session/confirmation and
+ * that the repo is clean at the expected head; this re-checks the
+ * observation immediately before spawn and again after exit —
+ * drift at either boundary makes the outcome unknown, never
+ * passed. Spawn is argv-direct (shell: false), stdin closed,
+ * process-group kill on timeout/cancel, output byte-capped. */
+export function startVerification(
+  repo: string,
+  command: VerifyCommand,
+  binding: VerifyBinding,
+  bounds: { timeoutMs: number; outputBytes: number },
+): VerifyRunHandle {
+  const before = readRepoState(repo)
+  const startedAt = new Date()
+  let child: ChildProcess | null = null
+  let cancelled = false
+  let timedOut = false
+  let hardTimer: ReturnType<typeof setTimeout> | null = null
+  // Group liveness, independent of leader liveness (Dot PR #19
+  // P2): a dead leader can leave descendants holding the group
+  // (and inherited pipes) alive; timeout/cancel must still reach
+  // them. ESRCH = group gone; EPERM = exists.
+  const groupAlive = (): boolean => {
+    if (!child?.pid) return false
+    try {
+      process.kill(-child.pid, 0)
+      return true
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'EPERM'
+    }
+  }
+  const killTree = () => {
+    if (!child?.pid || !groupAlive()) return
+    try {
+      process.kill(-child.pid, 'SIGTERM')
+    } catch { /* already gone */ }
+    if (hardTimer) clearTimeout(hardTimer)
+    hardTimer = setTimeout(() => {
+      // Only escalate while the group verifiably still exists, so
+      // a recycled pgid is never signalled after verified cleanup.
+      if (!child?.pid || !groupAlive()) return
+      try {
+        process.kill(-child.pid, 'SIGKILL')
+      } catch { /* already gone */ }
+    }, 2_000)
+    hardTimer.unref?.()
+  }
+  const promise = new Promise<VerificationRecord>((resolvePromise) => {
+    const finish = (
+      exitCode: number | null,
+      signal: string | null,
+      output: string,
+      truncated: boolean,
+      spawnError: boolean,
+      preSpawnDrift = false,
+      cleanup: 'none' | 'killed' | 'unverified' = 'none',
+    ) => {
+      clearTimeout(timer)
+      if (hardTimer) clearTimeout(hardTimer)
+      let drift = preSpawnDrift
+      try {
+        const after = readRepoState(repo)
+        drift =
+          preSpawnDrift ||
+          after.repoId !== before.repoId ||
+          after.head !== before.head ||
+          after.branch !== before.branch ||
+          after.dirty !== before.dirty ||
+          JSON.stringify(after.changedFiles) !==
+            JSON.stringify(before.changedFiles)
+      } catch {
+        drift = true // cannot re-observe: unknown, never passed
+      }
+      const outcome: VerificationRecord['outcome'] =
+        drift || spawnError || cleanup === 'unverified' ||
+        (cleanup === 'killed' && !cancelled && !timedOut)
+          ? 'unknown'
+          : cancelled || timedOut || signal !== null
+            ? 'interrupted'
+            : exitCode === 0
+              ? 'passed'
+              : 'failed'
+      resolvePromise({
+        commandId: command.id,
+        argv: [...command.argv],
+        outcome,
+        exitCode,
+        signal,
+        timedOut,
+        cancelled,
+        drift,
+        cleanupUnverified: cleanup === 'unverified',
+        truncated,
+        durationMs: Date.now() - startedAt.getTime(),
+        startedAt: startedAt.toISOString(),
+        finishedAt: new Date().toISOString(),
+        repoId: before.repoId,
+        branch: before.branch,
+        head: before.head,
+        runId: binding.runId,
+        ctxId: binding.ctxId,
+        specDigest: binding.specDigest,
+        handoffDigest: binding.handoffDigest,
+        output: output.slice(-VERIFY_OUTPUT_TAIL_CHARS),
+      })
+    }
+    if (
+      before.repoId !== binding.expectedRepoId ||
+      before.head !== binding.expectedHead ||
+      before.dirty
+    ) {
+      // Observation drifted between handler check and spawn: do not
+      // run at all; unknown outcome bound to what was observed.
+      finish(null, null, '', false, false, true)
+      return
+    }
+    const chunks: Buffer[] = []
+    let collected = 0
+    let truncated = false
+    const onData = (chunk: Buffer) => {
+      if (collected >= bounds.outputBytes) {
+        truncated = true
+        return // keep draining, discard beyond the cap
+      }
+      const room = bounds.outputBytes - collected
+      chunks.push(chunk.subarray(0, room))
+      collected += Math.min(room, chunk.byteLength)
+      if (chunk.byteLength > room) truncated = true
+    }
+    try {
+      child = spawn(command.argv[0], command.argv.slice(1), {
+        cwd: repo,
+        shell: false,
+        detached: true,
+        env: verifyEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch {
+      finish(null, null, '', false, true)
+      return
+    }
+    child.stdout?.on('data', onData)
+    child.stderr?.on('data', onData)
+    const childPid = child.pid
+    // Job-level lifetime boundary (Dot PR #19 P2): cleanup is
+    // driven by leader EXIT, not stdio close — a descendant
+    // holding an inherited pipe open must not stall completion.
+    // Before the record is minted (and the single slot released),
+    // verify the whole process group is dead, escalating
+    // TERM -> KILL with bounded waits, and distinguish verified
+    // gone from cleanup unverified (poll expired, group alive).
+    const cleanupGroup = async (): Promise<'none' | 'killed' | 'unverified'> => {
+      if (!groupAlive()) return 'none'
+      for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
+        try { process.kill(-childPid!, signal) } catch { /* gone */ }
+        for (let i = 0; i < 20 && groupAlive(); i++)
+          await new Promise((r) => setTimeout(r, 50))
+        if (!groupAlive()) return 'killed'
+      }
+      return 'unverified'
+    }
+    let settled = false
+    const settle = (
+      code: number | null,
+      signal: string | null,
+      spawnError: boolean,
+    ) => {
+      if (settled) return
+      settled = true
+      void (async () => {
+        const cleanup = await cleanupGroup()
+        // Brief bounded drain for output flushed around exit;
+        // cleanup already killed any pipe-holding descendant.
+        await new Promise((r) => setTimeout(r, 100))
+        finish(
+          code, signal,
+          Buffer.concat(chunks).toString('utf8'),
+          truncated, spawnError, false, cleanup,
+        )
+      })()
+    }
+    child.on('error', () => settle(null, null, true))
+    child.on('exit', (code, signal) => settle(code, signal, false))
+    var timer = setTimeout(() => {
+      timedOut = true
+      killTree()
+    }, bounds.timeoutMs)
+    timer.unref?.()
+  })
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true
+      killTree()
+    },
+  }
+}
 
 export type DiffFile = {
   path: string
@@ -923,6 +1252,32 @@ const safeEqual = (a: string, b: string) =>
 
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
+  const verifyCommands = validateVerifyCommands(options.verifyCommands)
+  if (verifyCommands.length > 0 && options.allowVerifyTrustedRepo !== true)
+    throw new Error(
+      'verification commands require --allow-verify-trusted-repo: they run trusted repository code with your user privileges (not sandboxed)',
+    )
+  const verifyBounds = {
+    timeoutMs: Math.min(
+      Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
+      MAX_VERIFY_TIMEOUT_MS,
+    ),
+    outputBytes: Math.min(
+      Math.max(options.verifyOutputBytes ?? VERIFY_OUTPUT_BYTES, 1),
+      MAX_VERIFY_OUTPUT_BYTES,
+    ),
+  }
+  // One verification at a time; handle kept so cancel/disconnect/
+  // stop can kill the process group.
+  let activeVerify: VerifyRunHandle | null = null
+  // Synchronous slot reservation (Gemini PR #19 P2): set before any
+  // await in /api/verify/run so concurrent requests cannot both
+  // pass the guard and spawn parallel processes.
+  let verifyInFlight = false
+  // Set when a run's process-group cleanup could not be verified:
+  // the runner stays unavailable until bridge restart rather than
+  // releasing the slot over a possibly-live job.
+  let verifyBlocked = false
   const log = options.log ?? console.log
   let pairingCode =
     options.pairingCode ??
@@ -957,7 +1312,12 @@ export function createBridge(options: BridgeOptions) {
     resultVersion,
     // Capability is operator-authorized at startup, never pairing-
     // granted; the workspace only offers write when this is true.
-    capabilities: { handoffWrite: options.allowHandoffWrite === true },
+    capabilities: {
+      handoffWrite: options.allowHandoffWrite === true,
+      verify: verifyCommands.length > 0,
+      verifyTrustedCodeOnly: verifyCommands.length > 0,
+      verifyCommands,
+    },
     handoffFiles: readHandoffFiles(repo),
   })
   // Token is bound to the exact workspace origin that paired; another
@@ -1021,6 +1381,18 @@ export function createBridge(options: BridgeOptions) {
           { error: 'origin refused: pair from a loopback-served workspace (file:// is fail-closed)' },
           403,
           origin,
+        )
+      // Fail-closed latch is bridge-wide: even a changed/new
+      // session gets 503, never a fresh run over a possibly-live
+      // previous job.
+      if (
+        req.method === 'POST' &&
+        url.pathname === '/api/verify/run' &&
+        verifyBlocked
+      )
+        return json(
+          { error: 'verification runner unavailable: a previous run cleanup could not be verified; confirm the previous job stopped, then restart the bridge' },
+          503, origin,
         )
       if (req.method === 'POST' && url.pathname === '/api/pair') {
         // Reserve the attempt synchronously, before any await, so
@@ -1169,7 +1541,176 @@ export function createBridge(options: BridgeOptions) {
         log(`Handoff written to repository root (${result.runId}).`)
         return json({ ...result, repo: repoState() }, 200, origin)
       }
+      if (req.method === 'POST' && url.pathname === '/api/verify/cancel') {
+        if (!activeVerify)
+          return json({ error: 'no verification is running' }, 409, origin)
+        activeVerify.cancel()
+        return json({ ok: true, cancelling: true }, 200, origin)
+      }
+      if (req.method === 'POST' && url.pathname === '/api/verify/run') {
+        // Separate capability: pairing/token/origin are necessary
+        // but never sufficient — the operator must have allowlisted
+        // exact argv commands at startup.
+        if (verifyCommands.length === 0)
+          return json(
+            { error: 'verification runner is not enabled on this bridge (restart with --verify-command \'["bun","test","tests/"]\'); manual verification still works' },
+            403, origin,
+          )
+        // Reserve the slot synchronously, before any await, so two
+        // concurrent requests cannot both pass and spawn parallel
+        // processes (the first would leak past cancel/disconnect).
+        if (verifyBlocked)
+          return json(
+            { error: 'verification runner unavailable: a previous run cleanup could not be verified; confirm the previous job stopped, then restart the bridge' },
+            503, origin,
+          )
+        if (verifyInFlight || activeVerify)
+          return json({ error: 'a verification is already running' }, 409, origin)
+        verifyInFlight = true
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        try {
+          // Bounded body read before parsing (binding is small).
+          const wireCap = 16 * 1024
+          let raw = ''
+          if (req.body) {
+            const reader = req.body.getReader()
+            const decoder = new TextDecoder()
+            let total = 0
+            const deadline = Date.now() + 5_000
+            for (;;) {
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body read timed out' }, 408, origin)
+              }
+              let raceTimer: ReturnType<typeof setTimeout> | undefined
+              const read = await Promise.race([
+                reader.read(),
+                new Promise<null>((resolveRace) => {
+                  raceTimer = setTimeout(() => resolveRace(null), remaining)
+                }),
+              ])
+              if (raceTimer) clearTimeout(raceTimer)
+              if (read === null) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body read timed out' }, 408, origin)
+              }
+              const { done, value } = read
+              if (done) break
+              total += value.byteLength
+              if (total > wireCap) {
+                await reader.cancel().catch(() => {})
+                return json({ error: 'verification request body too large' }, 413, origin)
+              }
+              raw += decoder.decode(value, { stream: true })
+            }
+            raw += decoder.decode()
+          }
+          // Revalidate the session after the await, before any
+          // spawn: a disconnect during the body read must not let
+          // this request start a process.
+          if (
+            !token || token !== sessionToken ||
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
+            !safeEqual(auth, `Bearer ${token}`)
+          )
+            return json(
+              { error: 'session changed during verification request; nothing run' },
+              401, origin,
+            )
+          let body: Record<string, unknown> | null = null
+          try {
+            body = JSON.parse(raw) as Record<string, unknown>
+          } catch {
+            return json({ error: 'verification requires a JSON body' }, 400, origin)
+          }
+          // Strict key allowlist: the workspace selects by id only.
+          // Any other field (argv/command/cwd/env/shell/args/...) is
+          // refused outright, not ignored.
+          const allowedKeys = new Set([
+            'confirmed', 'commandId', 'runId', 'ctxId', 'specDigest',
+            'handoffDigest', 'expectedRepoId', 'expectedHead',
+          ])
+          if (
+            !body || typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some((k) => !allowedKeys.has(k))
+          )
+            return json(
+              { error: 'verification commands are allowlisted by the bridge operator; select one by commandId only' },
+              400, origin,
+            )
+          if (body.confirmed !== true)
+            return json(
+              { error: 'verification requires explicit user confirmation' },
+              400, origin,
+            )
+          const command = verifyCommands.find((c) => c.id === body!.commandId)
+          if (!command)
+            return json({ error: 'unknown verification commandId' }, 400, origin)
+          const { runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead } =
+            body
+          if (
+            !isRunId(runId) ||
+            typeof ctxId !== 'string' || !ctxId || ctxId.length > 128 ||
+            !isDigest(specDigest) || !isDigest(handoffDigest) ||
+            typeof expectedRepoId !== 'string' ||
+            typeof expectedHead !== 'string'
+          )
+            return json(
+              { error: 'verification requires a valid run binding (runId, ctxId, specDigest, handoffDigest, expectedRepoId, expectedHead)' },
+              400, origin,
+            )
+          const state = readRepoState(repo)
+          if (state.repoId !== expectedRepoId || state.head !== expectedHead)
+            return json(
+              { error: 'repository observation drifted from the expected repo/head; refresh and re-confirm' },
+              409, origin,
+            )
+          if (state.dirty)
+            return json(
+              { error: 'working tree is dirty — locally verified requires a clean tree at the bound head' },
+              409, origin,
+            )
+          const handle = (options.startVerificationOverride ?? startVerification)(
+            repo,
+            command,
+            {
+              runId, ctxId, specDigest, handoffDigest,
+              expectedRepoId, expectedHead,
+            },
+            verifyBounds,
+          )
+          activeVerify = handle
+          log(`Verification started: ${command.argv.join(' ')} (${runId})`)
+          try {
+            const record = await handle.promise
+            // Latch the fail-closed block immediately on the
+            // internal cleanup result, before any session-specific
+            // response (Dot PR #19 P2): a disconnect/re-pair during
+            // an unverified-cleanup run must not release the runner.
+            if (record.cleanupUnverified) verifyBlocked = true
+            // Session changed mid-run (disconnect cancels the run,
+            // but a record must never go to a different session).
+            if (
+              !token || token !== sessionToken ||
+              pairedOrigin !== sessionOrigin || origin !== pairedOrigin
+            )
+              return json(
+                { error: 'session changed during verification; no record issued' },
+                401, origin,
+              )
+            log(`Verification ${record.outcome}: ${command.argv.join(' ')} exit=${record.exitCode} (${runId})`)
+            return json({ verification: record, repo: repoState() }, 200, origin)
+          } finally {
+            if (activeVerify === handle) activeVerify = null
+          }
+        } finally {
+          verifyInFlight = false
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
+        activeVerify?.cancel()
         token = null
         pairedOrigin = null
         log('Workspace disconnected; token invalidated.')
@@ -1184,6 +1725,7 @@ export function createBridge(options: BridgeOptions) {
     repo,
     pairingCode: () => pairingCode,
     stop: () => {
+      activeVerify?.cancel()
       watcher?.close()
       if (watchTimer) clearTimeout(watchTimer)
       server.stop(true)
@@ -1213,12 +1755,36 @@ if (import.meta.main) {
     }
   }
   const allowHandoffWrite = args.includes('--allow-handoff-write')
-  const bridge = createBridge({
-    repo, port, workspaceFile: workspace, allowHandoffWrite,
-  })
-  console.log(`bikinpakeai bridge (${allowHandoffWrite ? 'read-only + explicit handoff write' : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
+  const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
+  const verifyCommands: string[][] = []
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] !== '--verify-command') continue
+    try {
+      verifyCommands.push(parseVerifyCommandFlag(args[i + 1] ?? ''))
+    } catch (e) {
+      console.error(e instanceof Error ? e.message : 'invalid --verify-command')
+      process.exit(2)
+    }
+  }
+  let bridge: ReturnType<typeof createBridge>
+  try {
+    bridge = createBridge({
+      repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
+      allowVerifyTrustedRepo,
+    })
+  } catch (e) {
+    console.error(e instanceof Error ? e.message : 'invalid bridge options')
+    process.exit(2)
+  }
+  const caps = [
+    allowHandoffWrite ? 'explicit handoff write' : null,
+    verifyCommands.length ? 'locally verified runner' : null,
+  ].filter(Boolean)
+  console.log(`bikinpakeai bridge (${caps.length ? `read-only + ${caps.join(' + ')}` : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   if (allowHandoffWrite)
     console.log(`Handoff write ENABLED: paired workspace may write ${HANDOFF_FILENAMES.join(' + ')} at the repository root, only on explicit confirmed request.`)
+  if (verifyCommands.length)
+    console.log(`Verification runner ENABLED (trusted repository code only — commands run with your user privileges, NOT sandboxed): paired workspace may run only these operator-allowlisted commands (no shell) in the bound repo: ${verifyCommands.map((c) => JSON.stringify(c)).join(' ')}`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

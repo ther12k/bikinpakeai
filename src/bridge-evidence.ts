@@ -93,9 +93,17 @@ export type RepoState = {
   /** Watched result file metadata (slice 2 bridges). */
   resultFile?: ResultFileMeta
   resultVersion?: number
-  /** Operator-authorized capabilities (PR #18). Absent on older
-   * bridges = read-only; pairing never grants handoff write. */
-  capabilities?: { handoffWrite: boolean }
+  /** Operator-authorized capabilities (PR #18/#19). Absent on older
+   * bridges = read-only; pairing never grants handoff write or the
+   * verification runner. verifyCommands are the exact argv commands
+   * the operator allowlisted at bridge startup. */
+  capabilities?: {
+    handoffWrite: boolean
+    verify?: boolean
+    /** Runner is trusted-code-only: host privileges, not sandboxed. */
+    verifyTrustedCodeOnly?: boolean
+    verifyCommands?: { id: string; argv: string[] }[]
+  }
   /** Existing handoff files at the repo root, for write preview. */
   handoffFiles?: ResultFileMeta[]
   observedAt: string
