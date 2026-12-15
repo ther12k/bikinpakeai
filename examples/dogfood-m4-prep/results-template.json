@@ -2,16 +2,22 @@
   "cohort": {
     "agentFamiliesRepresented": 0,
     "falsePositiveCriticalDecisions": null,
-    "gateVerdict": "OPEN — no external sessions yet",
+    "gateVerdict": "OPEN \u2014 no external sessions yet (INCONCLUSIVE until complete assessable matrix for predefined cohort)",
     "interfaceFixesMade": [],
     "participantsRun": 0,
     "repeatedMisunderstandings": [],
     "repositoriesRepresented": 0,
-    "unassistedCoreCompletions": "0/0"
+    "unassistedCoreCompletions": "0/0",
+    "criticalCellsTotal": 200,
+    "criticalCellsAssessable": 0,
+    "criticalCellsUnscorable": null,
+    "matrixComplete": false,
+    "zeroFalsePositiveClaimAllowed": false,
+    "falsePositiveReport": "null until run; if matrix incomplete report \"N false-positives in M assessable answers; matrix incomplete\""
   },
   "externalGate": "OPEN / unproven",
   "kit": "docs/dogfood/M4-EXTERNAL-VALIDATION.md",
-  "note": "Copy to examples/dogfood-m4/results.json for the real round. Internal rehearsal, author walkthroughs, and AI-agent walkthroughs never count toward the five participants. Record no secrets, no source code, no identifying details; participants are P1..P5.",
+  "note": "Copy to examples/dogfood-m4/results.json for the real round. Internal rehearsal, author walkthroughs, and AI-agent walkthroughs never count toward the five participants. Record no secrets, no source code, no identifying details; participants are P1..P5. Every critical cell (5 participants x 8 scenarios x 5 questions) must be scored or explicitly unscorable with a reason; a 0-false-positive claim requires the complete assessable matrix, otherwise G8 is OPEN/INCONCLUSIVE.",
   "participants": [
     {
       "agentFamily": null,
@@ -27,63 +33,89 @@
       "repositoryStackDomain": null,
       "scenarios": {
         "S1-success": {
-          "assistance": "none|hint|explanation|takeover",
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": "none|hint|explanation|takeover",
+          "hintCount": null,
           "decisionScores": {
-            "agentClaimed": "correct|partial|incorrect|false-positive",
-            "deployedRevision": null,
-            "independentlyObserved": null,
-            "ranLocally": null,
-            "remainsUnknown": null
+            "agentClaimed": "correct|partial|incorrect|false-positive|unscorable",
+            "independentlyObserved": "correct|partial|incorrect|false-positive|unscorable",
+            "ranLocally": "correct|partial|incorrect|false-positive|unscorable",
+            "deployedRevision": "correct|partial|incorrect|false-positive|unscorable",
+            "remainsUnknown": "correct|partial|incorrect|false-positive|unscorable"
           },
+          "unscorable": "null, or {reason: skipped|participant-stopped|no-answer|setup-failure|facilitator-error, cells: [questionKeys]}",
           "verbatimConfusion": null
         },
         "S2-failed-then-corrected": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S3-interrupted-verification": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S4-repository-drift": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S5-github-success-deployment-failure": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S6-wrong-revision-deployment": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S7-superseded-production": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         },
         "S8-bridge-unavailable": {
-          "assistance": null,
+          "source": "real|mock-fixture",
           "completed": null,
+          "assistance": null,
+          "hintCount": null,
           "decisionScores": {},
+          "unscorable": null,
           "verbatimConfusion": null
         }
-      }
+      },
+      "stoppedEarly": null,
+      "stopPoint": null
     }
   ],
-  "status": "PREP — template only, no external sessions run yet",
+  "status": "PREP \u2014 template only, no external sessions run yet",
   "target": {
     "cliAgentFamilies": 3,
     "falsePositiveCriticalDecisionsMax": 0,

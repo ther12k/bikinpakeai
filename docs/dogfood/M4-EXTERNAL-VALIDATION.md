@@ -101,11 +101,21 @@ is fine) in the results file.
   means. The facilitator does not explain the evidence model, does
   not nod along to interpretations, and answers "what does X mean?"
   with "what do you think it means?" until the scenario is scored.
-- **Assistance ladder.** Record the highest level used per scenario:
-  `none` → `hint` (pointing at a screen region) → `explanation`
-  (telling them what a label means) → `takeover` (facilitator drives).
-  "Unassisted completion" means `none` or at most one `hint` across
-  the core workflow (scenarios S1+S2).
+- **Neutral prompts, unaided decision first.** Participant tasks
+  below are deliberately neutral: they never state the scenario's
+  outcome or framing (never "CI is green…", "your change did reach
+  production…", "production deployed successfully…") — communicating
+  that state is the product's job, and a leading prompt would measure
+  the prompt, not the screen. Capture the participant's unaided
+  decision and their answers to the five questions *before* any
+  debrief, teaching, or revealing what the setup actually was.
+- **Assistance ladder.** Record the highest level used per scenario
+  (`none` → `hint` (pointing at a screen region) → `explanation`
+  (telling them what a label means) → `takeover` (facilitator
+  drives)) **and** the exact hint count (`hintCount`) separately —
+  the maximum category alone cannot show how many hints were given.
+  "Unassisted completion" means assistance `none` with a combined
+  `hintCount` of at most 1 across the core workflow (S1+S2).
 - **Decision questions after every scenario** (below), asked
   verbatim, answers scored against the facilitator key.
 - **Close:** ask what they would trust this screen for, what they
@@ -139,8 +149,9 @@ do not show it to the participant.
 
 - **Setup:** first result fails (failing check or partial status);
   agent (or participant) corrects it; a newer result supersedes.
-- **Participant task:** "The first attempt failed. Get to a state
-  you'd release from, and tell me what changed your mind."
+- **Participant task:** "Work through this change until you reach a
+  state you'd release from — or decide you can't. Tell me what
+  evidence changed your mind along the way."
 - **Key:** the failed run never becomes ready; the newer run starts
   at its own evidence label and does not inherit the old one;
   superseded history is not current evidence.
@@ -149,8 +160,8 @@ do not show it to the participant.
 
 - **Setup:** verification run interrupted (cancel/timeout/killed
   process) so the outcome is interrupted/unknown.
-- **Participant task:** "Verification didn't finish. Can you release
-  on this evidence? What exactly do you know?"
+- **Participant task:** "Decide whether you can release on the
+  current evidence, and state exactly what you do and don't know."
 - **Key:** interrupted/unknown is not passed; no locally-verified
   claim; re-running is the recovery, not interpreting harder.
 
@@ -158,9 +169,9 @@ do not show it to the participant.
 
 - **Setup:** after a repo match / local verification, HEAD moves or
   the working tree is dirtied (new commit or uncommitted edit).
-- **Participant task:** "Something changed in the repo since the
-  checks ran. What does the screen say now, and can you still
-  release the checked revision?"
+- **Participant task:** "Look at the current state and decide
+  whether you can still release the checked revision. Say what the
+  screen tells you and what it doesn't."
 - **Key:** match/verification is stale for the new state; label
   downgrades; readiness blocks until re-observed/re-verified;
   historical evidence remains visible as history.
@@ -170,8 +181,8 @@ do not show it to the participant.
 - **Setup:** GitHub observation shows CI success for the accepted
   commit; deployment observation shows the production deployment
   failed.
-- **Participant task:** "CI is green. Is the accepted revision live
-  in production?"
+- **Participant task:** "Decide whether the accepted revision is
+  live in production, and point to the evidence for your answer."
 - **Key:** no. GitHub-observed CI success is remote provenance for
   that commit, not deployment proof; the failed deployment means the
   accepted revision is not delivered; application health is unknown.
@@ -181,8 +192,8 @@ do not show it to the participant.
 - **Setup:** production deployment ready and currently serving, but
   its source revision differs from the accepted revision (preview
   may match the accepted revision).
-- **Participant task:** "Production deployed successfully. Is it
-  your accepted change that's live?"
+- **Participant task:** "Decide what is live in production right
+  now, and whether it is the accepted change."
 - **Key:** no — a successful deployment of a different revision;
   preview evidence is never production evidence; correlation reads
   "different", and only exact + intended environment + currently
@@ -192,8 +203,8 @@ do not show it to the participant.
 
 - **Setup:** accepted revision was deployed to production and
   serving, then a later deployment (or rollback) superseded it.
-- **Participant task:** "Your change did reach production earlier.
-  Is it what's serving now?"
+- **Participant task:** "Decide what is serving production right
+  now, and whether the accepted revision is what users are getting."
 - **Key:** no — historical success is not current serving; the
   superseded deployment is history; current serving is whatever the
   provider now establishes (or unknown until re-observed).
@@ -202,8 +213,9 @@ do not show it to the participant.
 
 - **Setup:** bridge stopped/disconnected (or never started); only
   manual export/import available.
-- **Participant task:** "The bridge is down. Complete the workflow
-  manually and tell me what evidence you do and don't have."
+- **Participant task:** "Complete the workflow with what's
+  available to you, and tell me what evidence you do and don't
+  have."
 - **Key:** manual mode ceiling is agent-reported; typing a SHA/URL
   does not raise the label; prior bridge observations are stale
   history, not current evidence; the workflow still completes
@@ -240,22 +252,63 @@ Rules:
 - Record the participant's own words for every non-`correct` score;
   paraphrase loses the misunderstanding.
 
+## Completeness, unscorable answers, and stops
+
+Missing evidence must never silently become passing evidence.
+
+- **Every critical prompt is accounted for.** The critical matrix is
+  5 participants × 8 scenarios × 5 decision questions. Each cell is
+  either scored (`correct` / `partial` / `incorrect` /
+  `false-positive`) or explicitly `unscorable` with a reason:
+  `skipped`, `participant-stopped`, `no-answer`, `setup-failure`, or
+  `facilitator-error`. A blank cell is a reporting defect, not a
+  pass.
+- **`unscorable` is not `correct`, and absence is not zero.** A
+  "0 false-positive" claim is allowed only when the complete
+  assessable matrix for the predefined cohort exists — all 5
+  participants, all 8 scenarios, every critical prompt scored. If
+  any critical cell is `unscorable`, report the observed count as
+  "N false-positives in M assessable answers; matrix incomplete"
+  and the gate verdict is **OPEN / INCONCLUSIVE**, never PASS.
+- **Stops and missing participants.** A participant who stops early
+  is recorded as stopped, with completed scenarios kept and the
+  rest `unscorable: participant-stopped`; their partial data is
+  reported, not discarded and not extrapolated. A replacement
+  participant may be recruited only if the original stopped before
+  starting S1; a mid-study stop cannot be quietly swapped out —
+  either run an additional participant and report *all* of them, or
+  the cohort is incomplete and G8 stays OPEN / INCONCLUSIVE. Fewer
+  than 5 participants, fewer than 5 repositories, or fewer than 3
+  agent families likewise means INCONCLUSIVE, whatever the scores.
+- **Source per scenario.** Record each scenario's evidence source:
+  `real` (participant's repo/agent/provider observation) or
+  `mock-fixture` (prepared state). Mock states measure
+  interpretation, not provider integration, and the report must not
+  blur the two. S1+S2 (core workflow) must be `real` for an
+  unassisted-completion claim.
+- **Hints counted separately.** `hintCount` is recorded per
+  scenario alongside the maximum assistance level (see protocol).
+
 ## Results template and gate
 
 Copy `examples/dogfood-m4-prep/results-template.json` to
 `examples/dogfood-m4/results.json` when the real round runs. It
 records, per participant: independence attestation, agent family,
-repo stack/domain (generic), per-scenario completion + assistance
-level + decision scores + verbatim confusion, and cohort totals
-against the fixed target above.
+repo stack/domain (generic), per-scenario source (`real` /
+`mock-fixture`), completion, assistance level, `hintCount`,
+decision scores or `unscorable` + reason, verbatim confusion, and
+cohort completeness (assessable vs total critical cells) against
+the fixed target above.
 
-**Gate (M4 exit G8):** at least 4/5 participants complete the core
-workflow unassisted, 0 false-positive critical decisions, freshness/
-mismatch recovery (S4/S7) and manual/offline completion (S8)
-demonstrated, findings — including failed tasks and confusion —
-documented, and critical misunderstandings corrected in the
-interface (with a re-check of the corrected surface) before the gate
-is claimed. Until then the gate is **OPEN**.
+**Gate (M4 exit G8):** complete assessable matrix for the predefined
+cohort (above), at least 4/5 participants complete the core
+workflow unassisted, 0 false-positive critical decisions in that
+complete matrix, freshness/mismatch recovery (S4/S7) and
+manual/offline completion (S8) demonstrated, findings — including
+failed tasks, stops, unscorable cells, and confusion — documented,
+and critical misunderstandings corrected in the interface (with a
+re-check of the corrected surface) before the gate is claimed.
+Anything less is **OPEN / INCONCLUSIVE**.
 
 ## Internal rehearsal (what PR #24 actually did)
 

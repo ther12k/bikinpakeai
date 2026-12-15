@@ -13,8 +13,9 @@
 1. **Answer-key rehearsal (mock/fixture states).** The eight kit
    scenarios were driven through the shipped evidence functions in
    `tests/m4-external-validation-prep.test.ts`:
-   - S1 success — locally verified binding holds; exact production
-     deployment reconciles as delivered; health stays unknown.
+   - S1 success — locally verified binding holds; deployment is
+     not observed and not delivered (S1 ends at ready-to-release,
+     per its facilitator key); health stays unknown.
    - S2 failed → corrected — a failed verification record never
      verifies; the corrected run verifies on its own record only.
    - S3 interrupted verification — outcome reads interrupted, never

@@ -174,12 +174,17 @@ describe('kit honesty: prep, gate open, fixed target', () => {
 })
 
 describe('internal rehearsal: answer key vs shipped evidence logic', () => {
-  test('S1 success: locally verified + exact deployment delivered', () => {
+  test('S1 success: locally verified, deployment NOT observed', () => {
+    // Aligned with the S1 facilitator key (Dot PR #24 P2): S1 ends at
+    // ready-to-release; nothing yet says anything about deployment.
     expect(locallyVerified({ record, repo, result, activeRun }).verified).toBe(
       true,
     )
-    const r = reconcile(scenarios.exactIntended)
-    expect(r.acceptedRevisionDelivered).toBe(true)
+    const r = reconcile([], {
+      releaseRecord: { kind: 'none', version: null, environment: null, revisionSha: null },
+    })
+    expect(r.verdict).toBe('not-observed')
+    expect(r.acceptedRevisionDelivered).toBe(false)
     expect(r.applicationHealth).toBe('unknown')
   })
 
@@ -305,5 +310,47 @@ describe('rehearsal finding: simulated release record copy', () => {
     expect(src).toContain(
       'Simulated sample metadata — not recorded by you, and not provider evidence.',
     )
+  })
+})
+
+describe('Dot PR #24 P2: completeness, neutral prompts', () => {
+  test('unscorable state blocks any zero-false-positive claim', () => {
+    for (const phrase of [
+      'unscorable',
+      'participant-stopped',
+      'complete\n  assessable matrix for the predefined cohort',
+      'OPEN / INCONCLUSIVE',
+      'absence is not zero',
+      'hintCount',
+      'mock-fixture',
+    ])
+      expect(kit).toContain(phrase)
+    expect(template.cohort.criticalCellsTotal).toBe(200)
+    expect(template.cohort.matrixComplete).toBe(false)
+    expect(template.cohort.zeroFalsePositiveClaimAllowed).toBe(false)
+    const s1 = template.participants[0].scenarios['S1-success']
+    expect(s1.source).toContain('real|mock-fixture')
+    expect(s1).toHaveProperty('hintCount')
+    expect(s1).toHaveProperty('unscorable')
+  })
+
+  test('participant prompts do not disclose scenario outcomes', () => {
+    for (const leading of [
+      'CI is green',
+      'Production deployed successfully',
+      'Your change did reach production',
+      "Verification didn't finish",
+      'The bridge is down',
+      'The first attempt failed',
+    ]) {
+      // Only the participant-facing task blocks must be neutral; the
+      // facilitator protocol quotes leading phrasings as anti-examples.
+      const taskBlocks = [...kit.matchAll(/Participant task:\*\*([\s\S]*?)- \*\*Key:/g)]
+        .map((m) => m[1])
+        .join('\n')
+      expect(taskBlocks).not.toContain(leading)
+    }
+    expect(kit).toContain('unaided\n  decision')
+    expect(kit).toContain('before* any')
   })
 })
