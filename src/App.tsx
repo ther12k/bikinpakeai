@@ -1571,6 +1571,8 @@ function Workspace({
               published={releaseCurrent}
               checks={deploy.effectiveChecks}
               evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
+              readyToRelease={deploy.ready}
+              acceptedRevisionSha={currentImportedResult?.commit?.sha ?? null}
               setChecks={setChecks}
               notify={notify}
             />

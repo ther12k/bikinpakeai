@@ -257,3 +257,57 @@ release tag, deployment URL, environment, verification summary with
 labels, release notes, and current-vs-outdated state relative to the
 accepted run. A manually entered URL alone never claims a successful
 production deployment; the record shows who/what reported it.
+
+### Deployment evidence contract (M4 PR #22)
+
+Provider-neutral architecture before any deployment connector
+(Vercel read-only observation is PR #23). `src/deployment-evidence.ts`
+defines a `DeploymentObservation` — explicit scope (provider +
+project + target; the workspace binds an intended scope and
+out-of-scope observations are excluded, an environment label alone
+is not provenance), observing connection session, deployment id,
+environment (preview / staging / production / custom name),
+`DeploymentState` (queued / building / ready / failed / cancelled /
+unknown), provider-reported source revision (full SHA or explicitly
+null), provider-established serving state, serving reason (rollback
+is only ever provider-reported, never inferred from an older SHA),
+optional merge/squash lineage, safe https URL, and `observedAt` —
+plus strict validation (malformed observations are rejected whole
+and counted, never partially trusted; a preview kind wearing a
+production name is rejected, not normalized).
+
+`reconcileDeployment` keeps the dimensions separate and coexisting:
+ready-to-release (preflight input, never derived from deployment
+evidence — requiring release-observed before authorizing a first
+release would be circular), release record (local metadata),
+deployment observation, revision correlation (exact only for
+identical full-length SHAs; short/prefix/missing is unknown; a
+merge/squash commit is a different revision whose lineage is a
+separate evidence-requiring dimension, never silently exact),
+environment match (preview is never production), current serving
+(provider-established only; ready does not imply serving), freshness
+(only the live connection session, observed at/after it connected,
+within TTL — prior-session/pre-reconnect records and disconnects are
+stale history, unknown connection establishes nothing), and
+application health (always
+unknown — ready is not health). `acceptedRevisionDelivered` is true
+only for a fresh, ready, currently-serving deployment in the
+intended environment whose revision correlates exact. Observations
+reduce to the latest record per scoped deployment before selection,
+so a newer superseded/not-serving record revokes a historical
+current claim inside its TTL; equal-time contradictions and tied
+multiple serving claims are unknown, never delivery. A target-level
+serving watermark (latest current-claim time per scope+environment
+from full history) displaces older current claims: once serving was
+observed to move, the displaced claim stays non-delivering even if
+the successor stops serving, until explicitly re-observed current
+(e.g. observed rollback). Equal-time tied current claims at the
+watermark carry their conflict through reduction: one side later
+stopping does not prove the other serves — only a later explicit
+current observation resolves the tie. Stale/conflicted/displaced serving rows
+read "Unknown — last reported …", never raw current. The Deploy
+stage renders these as separate rows with no global verdict color.
+Regression fixtures for the eight scenarios (exact intended,
+different SHA, preview-as-production, missing revision, superseded
+success, rollback, stale after disconnect, merge/squash identity)
+live in `tests/fixtures/deployment-evidence.ts`.
