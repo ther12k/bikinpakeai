@@ -40,6 +40,11 @@ import {
   validateGithubObservation,
   type GithubObservation,
 } from '../github-observation'
+import {
+  validateVercelBundle,
+  type VercelObservationBundle,
+} from '../vercel-observation'
+import type { DeploymentConnection } from '../deployment-evidence'
 
 export type BridgeConnection = {
   repo: RepoState | null
@@ -105,6 +110,14 @@ export type BridgeConnection = {
   githubObservation: GithubObservation | null
   githubRunning: boolean
   observeGithub: () => Promise<void>
+  /** Vercel read-only deployment observation (PR #23): session-only
+   * bundle minted by the bridge; never persisted/exported. After
+   * disconnect/revocation the bundle stays visible as stale history
+   * (connection disconnected), never as current evidence. */
+  vercelObservation: VercelObservationBundle | null
+  vercelConnection: DeploymentConnection
+  vercelRunning: boolean
+  observeVercel: () => Promise<void>
   cancelVerification: () => Promise<void>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
@@ -201,6 +214,27 @@ export function useBridgeConnection(
     useState<GithubObservation | null>(null)
   const [githubRunning, setGithubRunning] = useState(false)
   const githubSeq = useRef(0)
+  const [vercelObservation, setVercelObservation] =
+    useState<VercelObservationBundle | null>(null)
+  const [vercelConnection, setVercelConnection] =
+    useState<DeploymentConnection>({
+      state: 'unknown',
+      sessionId: null,
+      connectedAt: null,
+    })
+  const [vercelRunning, setVercelRunning] = useState(false)
+  const vercelSeq = useRef(0)
+  // Disconnect/revocation/failure: prior observations become stale
+  // history (PR #22 freshness), never current evidence.
+  const invalidateVercel = useCallback(() => {
+    vercelSeq.current++
+    setVercelRunning(false)
+    setVercelConnection((prev) =>
+      prev.state === 'connected'
+        ? { ...prev, state: 'disconnected' }
+        : prev,
+    )
+  }, [])
   // Dismissed file identities are session-scoped: after reload the
   // same unaccepted result is offered for review again, never applied.
   const dismissed = useRef(new Set<string>())
@@ -277,11 +311,12 @@ export function useBridgeConnection(
       githubSeq.current++
       setGithubObservation(null)
       setGithubRunning(false)
+      invalidateVercel()
       fetchedKey.current = ''
       setError('Bridge disconnected — evidence gate stays strict until you reconnect or return to manual mode.')
       return null
     }
-  }, [observe])
+  }, [observe, invalidateVercel])
 
   useEffect(() => {
     if (!repo) return
@@ -372,6 +407,7 @@ export function useBridgeConnection(
       githubSeq.current++
       setGithubObservation(null)
       setGithubRunning(false)
+      invalidateVercel()
       fetchedKey.current = ''
       setBusy(true)
       setError('')
@@ -398,7 +434,7 @@ export function useBridgeConnection(
         if (gen === generation.current) setBusy(false)
       }
     },
-    [observe],
+    [observe, invalidateVercel],
   )
 
   const disconnect = useCallback(async () => {
@@ -419,6 +455,7 @@ export function useBridgeConnection(
     githubSeq.current++
     setGithubObservation(null)
     setGithubRunning(false)
+    invalidateVercel()
     fetchedKey.current = ''
     setError('')
     if (active)
@@ -426,7 +463,7 @@ export function useBridgeConnection(
         method: 'POST',
         headers: { authorization: `Bearer ${active.token}` },
       }).catch(() => {})
-  }, [])
+  }, [invalidateVercel])
 
 
   // Result watching: when the bridge reports a new result-file
@@ -788,6 +825,56 @@ export function useBridgeConnection(
     }
   }, [repo, observe])
 
+  const observeVercel = useCallback(async () => {
+    const active = session.current
+    if (!active || !repo) {
+      setError('Connect the bridge before observing Vercel.')
+      return
+    }
+    const seq = ++vercelSeq.current
+    setVercelRunning(true)
+    setError('')
+    try {
+      const res = await fetch(`${active.baseUrl}/api/vercel/observe`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${active.token}`,
+          'content-type': 'application/json',
+        },
+        // Explicit click; the workspace supplies no project/team/token.
+        body: JSON.stringify({ confirmed: true }),
+      })
+      const body = await res.json().catch(() => null)
+      if (session.current?.gen !== active.gen || vercelSeq.current !== seq)
+        return
+      if (!res.ok) {
+        // Revocation/rate-limit/provider failure: prior evidence is
+        // no longer current — invalidate to stale, never keep a
+        // green-looking bundle over a failed re-observation.
+        invalidateVercel()
+        throw new Error(body?.error ?? `Vercel observation failed (${res.status})`)
+      }
+      const bundle = validateVercelBundle(body?.observation)
+      if (!bundle)
+        throw new Error('Bridge returned a malformed Vercel observation — treated as no evidence.')
+      // Must echo the operator binding the bridge advertised.
+      if (
+        bundle.binding.project !== (repo.capabilities?.vercelProject ?? '') ||
+        bundle.binding.team !== (repo.capabilities?.vercelTeam ?? null)
+      )
+        throw new Error('Vercel observation binding did not match the operator-bound project/team — treated as no evidence.')
+      setVercelObservation(bundle)
+      setVercelConnection(bundle.connection)
+      if (body?.repo) observe(body.repo as RepoState)
+    } catch (e) {
+      if (session.current?.gen === active.gen && vercelSeq.current === seq)
+        setError(e instanceof Error ? e.message : 'Vercel observation failed.')
+    } finally {
+      if (session.current?.gen === active.gen && vercelSeq.current === seq)
+        setVercelRunning(false)
+    }
+  }, [repo, observe, invalidateVercel])
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -890,6 +977,10 @@ export function useBridgeConnection(
     githubObservation,
     githubRunning,
     observeGithub,
+    vercelObservation,
+    vercelConnection,
+    vercelRunning,
+    observeVercel,
     cancelVerification,
     writeHandoff,
     connect,
@@ -935,6 +1026,7 @@ export function BridgePanel({
         repo?.capabilities?.handoffWrite ? 'HANDOFF WRITE' : null,
         repo?.capabilities?.verify ? 'VERIFICATION RUNNER' : null,
         repo?.capabilities?.githubReadonly ? 'GITHUB READ-ONLY' : null,
+        repo?.capabilities?.vercelReadonly ? 'VERCEL READ-ONLY' : null,
       ].filter(Boolean).join(' + ')} · RESULT WATCHING)</div>
       {!repo ? (
         <>
@@ -952,7 +1044,13 @@ export function BridgePanel({
             <code>--github-repo owner/name</code> with{' '}
             <code>BIKINPAKEAI_GITHUB_TOKEN</code> set in the bridge
             environment for read-only GitHub commit/PR/CI observation
-            (token stays in the bridge, never in this workspace).
+            (token stays in the bridge, never in this workspace). Add{' '}
+            <code>--vercel-project &lt;idOrName&gt;</code> (plus{' '}
+            <code>--vercel-team &lt;teamIdOrSlug&gt;</code> for team
+            projects) with <code>BIKINPAKEAI_VERCEL_TOKEN</code> set in
+            the bridge environment for read-only Vercel deployment
+            observation (no deploy/promote/mutation; token stays in
+            the bridge).
             Manual export/import and
             manual verification keep working without any of these.
           </p>
@@ -1225,6 +1323,28 @@ export function BridgePanel({
                 onClick={() => void bridge.observeGithub()}
               >
                 {bridge.githubRunning ? 'Observing GitHub…' : 'Observe GitHub (read-only)'}
+              </button>
+            </>
+          )}
+          {repo.capabilities?.vercelReadonly && (
+            <>
+              <p className="handoff-note" role="status">
+                Vercel (read-only, operator-bound{' '}
+                {repo.capabilities.vercelProject}
+                {repo.capabilities.vercelTeam
+                  ? ` in team ${repo.capabilities.vercelTeam}`
+                  : ' in the token owner personal account'}
+                ): {bridge.vercelObservation
+                  ? `${bridge.vercelObservation.observations.length} deployment(s) observed · production pointer ${bridge.vercelObservation.productionPointer}${bridge.vercelObservation.incomplete ? ' · incomplete' : ''}${bridge.vercelConnection.state !== 'connected' ? ' · stale (disconnected/revoked — re-observe)' : ''} — see Deploy stage for revision correlation; ready is not health or serving`
+                  : 'not observed yet'}
+              </p>
+              <button
+                type="button"
+                className="secondary-btn full-width"
+                disabled={bridge.vercelRunning}
+                onClick={() => void bridge.observeVercel()}
+              >
+                {bridge.vercelRunning ? 'Observing Vercel…' : 'Observe Vercel deployments (read-only)'}
               </button>
             </>
           )}

@@ -8,6 +8,9 @@
 // M3 PR #20 adds a third, separate opt-in capability, also off by
 // default: GitHub read-only observation (fixed GET endpoints on
 // api.github.com; the token lives only in this process — see below).
+// M4 PR #23 adds a fourth, separate opt-in capability, also off by
+// default: Vercel read-only deployment observation (fixed GET
+// endpoints on api.vercel.com; token env-only, same rules).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
@@ -15,6 +18,9 @@
 //                         --verify-command '["bun","test","tests/"]']...
 //                        [--github-repo owner/name]   (token via env
 //                         BIKINPAKEAI_GITHUB_TOKEN, never a CLI arg)
+//                        [--vercel-project <idOrName>
+//                         [--vercel-team <teamIdOrSlug>]]  (token via
+//                         env BIKINPAKEAI_VERCEL_TOKEN, never a CLI arg)
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -62,6 +68,17 @@
 //   redirects. "GitHub observed" is remote provenance only — not
 //   locally verified, not deployment proof, missing CI never
 //   counts as passed. Manual/offline operation is permanent.
+// - Vercel observation: none unless the operator bound an explicit
+//   project (--vercel-project, plus --vercel-team for team projects;
+//   absent team = the token owner's personal account, stated) AND
+//   supplied a token via BIKINPAKEAI_VERCEL_TOKEN (never a CLI arg,
+//   never sent to the workspace, never logged, never persisted).
+//   Fixed GET-only endpoints on api.vercel.com for the bound
+//   project; no deployment mutations, no promotion, no redirects.
+//   Current production is only the provider's targets.production
+//   pointer — never inferred from the latest ready deployment, and
+//   ready is not application health. Disconnect/revocation/stale
+//   invalidate current evidence. Manual/offline is permanent.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -95,6 +112,12 @@ import {
   summarizeCi,
   type GithubObservation,
 } from '../src/github-observation'
+import {
+  mapVercelObservation,
+  parseVercelBinding,
+  type VercelBinding,
+  type VercelObservationBundle,
+} from '../src/vercel-observation'
 
 export type BridgeOptions = {
   repo: string
@@ -133,6 +156,20 @@ export type BridgeOptions = {
   /** Test seam only: stand in for api.github.com fetch. Production
    * always uses the fixed https://api.github.com host. */
   githubFetch?: typeof fetch
+  /** Vercel read-only binding (PR #23): explicit project id/name.
+   * Absent = no connector; pairing never enables it and the
+   * workspace can never choose or change the project. */
+  vercelProject?: string
+  /** Explicit team id/slug for team projects; absent = the token
+   * owner's personal account. Requires vercelProject. */
+  vercelTeam?: string
+  /** Vercel token, supplied by the operator via environment only.
+   * Held in this process's memory; never returned, logged, or
+   * persisted. Required iff vercelProject is set. */
+  vercelToken?: string
+  /** Test seam only: stand in for api.vercel.com fetch. Production
+   * always uses the fixed https://api.vercel.com host. */
+  vercelFetch?: typeof fetch
   log?: (line: string) => void
 }
 
@@ -1524,6 +1561,118 @@ export async function observeGithub(
   }
 }
 
+/** Vercel read-only deployment observation (PR #23). Fixed GET
+ * endpoints on api.vercel.com for the operator-bound project/team:
+ * the project object (identity + targets.production current
+ * pointer) and one page of deployments. The token is used only in
+ * the Authorization header; error bodies are never echoed (status
+ * only, plus a sanitized Retry-After on 429), redirects are
+ * refused, responses are size-capped, and the whole observation
+ * has one deadline. No mutation endpoint exists here. Throws
+ * sanitized errors; mapping/honesty rules live in
+ * src/vercel-observation.ts. */
+export async function observeVercel(
+  binding: VercelBinding,
+  token: string,
+  session: { sessionId: string; connectedAt: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<VercelObservationBundle> {
+  const deadline = Date.now() + 10_000
+  const teamQuery = binding.team
+    ? `teamId=${encodeURIComponent(binding.team)}`
+    : ''
+  const get = async (path: string): Promise<unknown> => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new Error('Vercel observation timed out')
+    let res: Response
+    try {
+      res = await fetchImpl(`https://api.vercel.com${path}`, {
+        method: 'GET',
+        redirect: 'error',
+        signal: AbortSignal.timeout(remaining),
+        headers: {
+          authorization: `Bearer ${token}`,
+          accept: 'application/json',
+          'user-agent': 'bikinpakeai-bridge',
+        },
+      })
+    } catch {
+      throw new Error('Vercel unreachable (network error or timeout)')
+    }
+    if (!res.ok) {
+      // Status only: never echo the body, never leak the token.
+      // 401/403 = revoked/insufficient token; 429 = rate limited
+      // (Retry-After echoed only as bounded whole seconds).
+      const retryAfter = res.headers.get('retry-after')
+      await res.body?.cancel().catch(() => {})
+      if (res.status === 429) {
+        const seconds =
+          retryAfter && /^\d{1,6}$/.test(retryAfter.trim())
+            ? Math.min(Number(retryAfter), 3600)
+            : null
+        throw new Error(
+          `Vercel rate limited the observation (429)${seconds !== null ? ` — retry after ${seconds}s` : ''}; current deployment state is unknown`,
+        )
+      }
+      throw new Error(
+        res.status === 401 || res.status === 403
+          ? `Vercel refused the token (${res.status}) — it may be revoked or lack access to the bound project; current deployment state is unknown`
+          : res.status === 404
+            ? 'Vercel project not found (404) — check the bound project/team; current deployment state is unknown'
+            : `Vercel observation failed (${res.status}); current deployment state is unknown`,
+      )
+    }
+    const cap = 1024 * 1024
+    let text = ''
+    let total = 0
+    if (res.body) {
+      const reader = res.body.getReader()
+      const decoder = new TextDecoder()
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > cap) {
+          await reader.cancel().catch(() => {})
+          throw new Error('Vercel response too large')
+        }
+        text += decoder.decode(value, { stream: true })
+      }
+      text += decoder.decode()
+    }
+    try {
+      return JSON.parse(text)
+    } catch {
+      throw new Error('Vercel returned malformed JSON — treated as no evidence')
+    }
+  }
+  const projectPath =
+    `/v9/projects/${encodeURIComponent(binding.project)}` +
+    (teamQuery ? `?${teamQuery}` : '')
+  const project = await get(projectPath)
+  // Deployments are queried by the resolved project id when the
+  // project object carries one (identity is verified in the
+  // mapper); the operator binding is the fallback.
+  const resolvedId =
+    project && typeof project === 'object' && !Array.isArray(project)
+      ? (project as { id?: unknown }).id
+      : null
+  const projectId =
+    typeof resolvedId === 'string' && resolvedId ? resolvedId : binding.project
+  const deployments = await get(
+    `/v7/deployments?projectId=${encodeURIComponent(projectId)}&limit=20` +
+      (teamQuery ? `&${teamQuery}` : ''),
+  )
+  return mapVercelObservation({
+    binding,
+    project,
+    deploymentsPayload: deployments,
+    sessionId: session.sessionId,
+    connectedAt: session.connectedAt,
+    observedAt: new Date().toISOString(),
+  })
+}
+
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
   const verifyCommands = validateVerifyCommands(options.verifyCommands)
@@ -1543,6 +1692,28 @@ export function createBridge(options: BridgeOptions) {
     )
   if (!githubRepo && githubToken)
     throw new Error('GitHub token supplied without --github-repo owner/name binding')
+  const vercelProject = options.vercelProject
+    ? parseVercelBinding(options.vercelProject)
+    : null
+  if (options.vercelProject && !vercelProject)
+    throw new Error('--vercel-project must be an explicit project id or name binding')
+  const vercelTeam = options.vercelTeam
+    ? parseVercelBinding(options.vercelTeam)
+    : null
+  if (options.vercelTeam && !vercelTeam)
+    throw new Error('--vercel-team must be an explicit team id or slug binding')
+  if (vercelTeam && !vercelProject)
+    throw new Error('--vercel-team supplied without --vercel-project binding')
+  const vercelToken = options.vercelToken ?? ''
+  if (vercelProject && (!vercelToken || /\s/.test(vercelToken) || vercelToken.length > 512))
+    throw new Error(
+      'Vercel observation requires a token via the BIKINPAKEAI_VERCEL_TOKEN environment variable (never a CLI arg)',
+    )
+  if (!vercelProject && vercelToken)
+    throw new Error('Vercel token supplied without --vercel-project binding')
+  const vercelBinding: VercelBinding | null = vercelProject
+    ? { project: vercelProject, team: vercelTeam }
+    : null
   const verifyBounds = {
     timeoutMs: Math.min(
       Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
@@ -1575,6 +1746,11 @@ export function createBridge(options: BridgeOptions) {
   const pairingExpiresAt = Date.now() + 5 * 60_000
   let pairAttempts = 0
   let token: string | null = null
+  // Live-session identity for deployment-observation freshness
+  // (PR #22): minted at pairing, never the session token itself.
+  let sessionId: string | null = null
+  let connectedAt: string | null = null
+  let vercelInFlight = false
   // Result watching (slice 2): fs.watch on the repo root, filtered to
   // the allowlisted result filenames (v3 + legacy v1), debounced. The version counter rides on
   // repo state so the workspace notices between polls; metadata is
@@ -1605,6 +1781,9 @@ export function createBridge(options: BridgeOptions) {
       verifyCommands,
       githubReadonly: githubRepo !== null,
       githubRepo,
+      vercelReadonly: vercelBinding !== null,
+      vercelProject: vercelBinding?.project ?? null,
+      vercelTeam: vercelBinding?.team ?? null,
     },
     handoffFiles: readHandoffFiles(repo),
   })
@@ -1714,6 +1893,8 @@ export function createBridge(options: BridgeOptions) {
         pairingState = 'consumed'
         pairingCode = ''
         pairedOrigin = origin
+        sessionId = randomBytes(16).toString('hex')
+        connectedAt = new Date().toISOString()
         token = randomBytes(32).toString('hex')
         log('Paired with workspace.')
         return json({ token, repo: repoState() }, 200, origin)
@@ -2037,10 +2218,80 @@ export function createBridge(options: BridgeOptions) {
           )
         }
       }
+      if (req.method === 'POST' && url.pathname === '/api/vercel/observe') {
+        // Separate capability: pairing/token/origin are necessary
+        // but never sufficient — the operator must have bound a
+        // Vercel project (+ team) and token at startup. The
+        // workspace supplies nothing: no project, no team, no token,
+        // and there is no mutation/promotion path at all.
+        if (!vercelBinding)
+          return json(
+            { error: 'Vercel observation is not enabled on this bridge (restart with --vercel-project <idOrName> [--vercel-team <teamIdOrSlug>] and BIKINPAKEAI_VERCEL_TOKEN set); manual operation still works' },
+            403, origin,
+          )
+        if (vercelInFlight)
+          return json({ error: 'a Vercel observation is already running' }, 409, origin)
+        vercelInFlight = true
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        const activeSessionId = sessionId
+        const activeConnectedAt = connectedAt
+        try {
+          // Bounded body; strict key allowlist — confirmed only.
+          const raw = await req.text().catch(() => '')
+          if (raw.length > 4096)
+            return json({ error: 'Vercel observation body too large' }, 413, origin)
+          let body: Record<string, unknown> | null = null
+          try {
+            body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null
+          } catch {
+            return json({ error: 'Vercel observation requires a JSON body' }, 400, origin)
+          }
+          if (
+            !body || typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some((k) => k !== 'confirmed') ||
+            body.confirmed !== true
+          )
+            return json(
+              { error: 'Vercel observation requires explicit user confirmation and no project/team/token fields — the binding is operator-set at bridge startup' },
+              400, origin,
+            )
+          if (!activeSessionId || !activeConnectedAt)
+            return json({ error: 'not paired' }, 401, origin)
+          const observation = await observeVercel(
+            vercelBinding,
+            vercelToken,
+            { sessionId: activeSessionId, connectedAt: activeConnectedAt },
+            options.vercelFetch ?? fetch,
+          )
+          if (
+            !token || token !== sessionToken ||
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
+            sessionId !== activeSessionId
+          )
+            return json(
+              { error: 'session changed during Vercel observation; no evidence issued' },
+              401, origin,
+            )
+          log(
+            `Vercel observed ${observation.projectName} (${observation.projectId}): ${observation.observations.length} deployment(s), production pointer ${observation.productionPointer}${observation.incomplete ? ', incomplete' : ''}`,
+          )
+          return json({ observation, repo: repoState() }, 200, origin)
+        } catch (e) {
+          return json(
+            { error: e instanceof Error ? e.message : 'Vercel observation failed' },
+            502, origin,
+          )
+        } finally {
+          vercelInFlight = false
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         activeVerify?.cancel()
         token = null
         pairedOrigin = null
+        sessionId = null
+        connectedAt = null
         log('Workspace disconnected; token invalidated.')
         return json({ ok: true }, 200, origin)
       }
@@ -2088,6 +2339,11 @@ if (import.meta.main) {
   const githubToken = process.env.BIKINPAKEAI_GITHUB_TOKEN
   // Capture-then-delete: no child process can inherit it afterwards.
   delete process.env.BIKINPAKEAI_GITHUB_TOKEN
+  const vercelProject = flag('--vercel-project')
+  const vercelTeam = flag('--vercel-team')
+  const vercelToken = process.env.BIKINPAKEAI_VERCEL_TOKEN
+  // Capture-then-delete: no child process can inherit it afterwards.
+  delete process.env.BIKINPAKEAI_VERCEL_TOKEN
   const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {
@@ -2104,6 +2360,7 @@ if (import.meta.main) {
     bridge = createBridge({
       repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
       allowVerifyTrustedRepo, githubRepo, githubToken,
+      vercelProject, vercelTeam, vercelToken,
     })
   } catch (e) {
     console.error(e instanceof Error ? e.message : 'invalid bridge options')
@@ -2113,6 +2370,7 @@ if (import.meta.main) {
     allowHandoffWrite ? 'explicit handoff write' : null,
     verifyCommands.length ? 'locally verified runner' : null,
     githubRepo ? 'GitHub read-only observation' : null,
+    vercelProject ? 'Vercel read-only deployment observation' : null,
   ].filter(Boolean)
   console.log(`bikinpakeai bridge (${caps.length ? `read-only + ${caps.join(' + ')}` : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   if (allowHandoffWrite)
@@ -2121,6 +2379,8 @@ if (import.meta.main) {
     console.log(`Verification runner ENABLED (trusted repository code only — commands run with your user privileges, NOT sandboxed): paired workspace may run only these operator-allowlisted commands (no shell) in the bound repo: ${verifyCommands.map((c) => JSON.stringify(c)).join(' ')}`)
   if (githubRepo)
     console.log(`GitHub observation ENABLED (read-only): paired workspace may observe ${githubRepo} commit/PR/CI state for the exact local HEAD. Token stays in this process; nothing is written to GitHub.`)
+  if (vercelProject)
+    console.log(`Vercel observation ENABLED (read-only): paired workspace may observe deployments of project ${vercelProject}${vercelTeam ? ` in team ${vercelTeam}` : ' in the token owner personal account'}. Token stays in this process; no deployment is created, promoted, or mutated.`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

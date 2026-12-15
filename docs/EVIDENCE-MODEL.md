@@ -1,6 +1,6 @@
 # Evidence model RFC (M2)
 
-Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16), locally verified runner (PR #19), and GitHub read-only observation (PR #20) implemented** — Simulated / Agent reported / Repo matched / Locally verified (PR #12 preview probe remains transport-only, below). Companion docs:
+Status: **Labels + pinning/downgrade (PR #9), result watching + observed diff (PR #11), and run contract v3 binding (PR #16), locally verified runner (PR #19), GitHub read-only observation (PR #20), deployment evidence contract (PR #22), and Vercel read-only deployment observation (PR #23) implemented** — Simulated / Agent reported / Repo matched / Locally verified (PR #12 preview probe remains transport-only, below). Companion docs:
 [LOCAL-BRIDGE.md](LOCAL-BRIDGE.md),
 [PROJECT-SCHEMA-V2.md](PROJECT-SCHEMA-V2.md),
 [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
@@ -311,3 +311,22 @@ Regression fixtures for the eight scenarios (exact intended,
 different SHA, preview-as-production, missing revision, superseded
 success, rollback, stale after disconnect, merge/squash identity)
 live in `tests/fixtures/deployment-evidence.ts`.
+
+### Vercel read-only observation (M4 PR #23)
+
+The first deployment connector maps Vercel into the contract above
+(`src/vercel-observation.ts`, bridge-side capability off by default;
+see LOCAL-BRIDGE.md). The current-production pointer is only the
+provider's `targets.production`; without it serving is unknown and
+the latest ready deployment proves nothing about serving. Preview
+and production are shown side by side with independent revision
+correlation (exact/different/unknown), so "accepted revision in
+preview, another revision in production" is a visible discrepancy,
+not a green badge. Rate limits, revocation, malformed/incomplete
+payloads, and missing revision metadata all read unknown/incomplete,
+never success; disconnect/re-pair/revocation/age make observations
+stale. No mutations, no promotion, no health claim. This PR was
+verified with mock/fixture payloads only — no real Vercel project
+credentials were available, requested, or stored — so the
+real-project acceptance sequence remains an explicitly unproven
+operator gate, not a claimed result.

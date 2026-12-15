@@ -85,12 +85,15 @@ import {
   type Release,
 } from '../release-metadata'
 import {
+  correlateRevision,
   environmentFromLabel,
   reconcileDeployment,
   type DeploymentConnection,
+  type DeploymentObservation,
   type DeploymentReconciliation,
   type DeploymentScope,
 } from '../deployment-evidence'
+import type { VercelObservationBundle } from '../vercel-observation'
 
 export type { Release }
 
@@ -1532,8 +1535,18 @@ export const initialReleases: Release[] = [
  * different facts and must be able to disagree on screen. */
 function DeploymentEvidencePanel({
   reconciliation,
+  vercel = null,
+  canObserveVercel = false,
+  vercelRunning = false,
+  onObserveVercel,
 }: {
   reconciliation: DeploymentReconciliation
+  /** Vercel bundle (PR #23) for preview-vs-production discrepancy
+   * rows; reconciliation above remains the PR #22 verdict. */
+  vercel?: VercelObservationBundle | null
+  canObserveVercel?: boolean
+  vercelRunning?: boolean
+  onObserveVercel?: () => void
 }) {
   const r = reconciliation
   const obs = r.observation
@@ -1628,12 +1641,38 @@ function DeploymentEvidencePanel({
       detail: r.headline,
     },
   ]
+  // Preview vs production discrepancy (PR #23): the newest preview
+  // and the provider-established production pointer side by side,
+  // each correlated against the accepted revision on its own. A
+  // preview matching the accepted revision while production serves
+  // another is exactly the discrepancy this stage must surface.
+  const describeDeployment = (o: DeploymentObservation | undefined) =>
+    o
+      ? `${o.deploymentId} · ${o.state} · rev ${o.sourceRevision.sha?.slice(0, 7) ?? 'unknown'} · correlation ${correlateRevision(r.acceptedRevisionSha, o.sourceRevision.sha)}`
+      : 'none observed'
+  const latestPreview = vercel?.observations.find(
+    (o) => o.environment.kind === 'preview',
+  )
+  const productionPointer = vercel?.currentProductionDeploymentId
+    ? vercel.observations.find(
+        (o) => o.deploymentId === vercel.currentProductionDeploymentId,
+      )
+    : undefined
+  const previewExactProductionDifferent =
+    latestPreview &&
+    correlateRevision(r.acceptedRevisionSha, latestPreview.sourceRevision.sha) ===
+      'exact' &&
+    (!productionPointer ||
+      correlateRevision(
+        r.acceptedRevisionSha,
+        productionPointer.sourceRevision.sha,
+      ) !== 'exact')
   return (
     <section className="panel deployment-evidence-panel">
       <div className="panel-heading">
         <ShieldCheck size={15} />
         <h2>Deployment evidence</h2>
-        <span className="small-tag amber" title="Provider-neutral contract; no deployment provider connected yet">
+        <span className="small-tag amber" title={vercel ? 'Vercel read-only observation via the local bridge; no mutations, ready is not health' : 'Provider-neutral contract; no deployment provider connected yet'}>
           {obs ? obs.scope.provider : r.intendedScope ? r.intendedScope.provider : 'No provider'}
         </span>
       </div>
@@ -1648,11 +1687,82 @@ function DeploymentEvidencePanel({
           </div>
         ))}
       </div>
+      {vercel && (
+        <div className="deployment-dimensions">
+          <div className="deployment-dimension">
+            <span>Production pointer</span>
+            <strong>
+              <span className={`small-tag ${productionPointer ? 'purple' : 'amber'}`}>
+                {vercel.productionPointer === 'provider-established'
+                  ? describeDeployment(productionPointer)
+                  : 'Unknown — provider did not establish one'}
+              </span>
+            </strong>
+            <small>
+              Only the provider targets.production pointer counts as
+              currently serving; the latest ready deployment is never
+              inferred to be serving.
+            </small>
+          </div>
+          <div className="deployment-dimension">
+            <span>Latest preview</span>
+            <strong>
+              <span className={`small-tag ${latestPreview ? 'purple' : 'amber'}`}>
+                {describeDeployment(latestPreview)}
+              </span>
+            </strong>
+            <small>Preview evidence is never production evidence.</small>
+          </div>
+          {previewExactProductionDifferent && (
+            <p className="handoff-note deployment-note" role="alert">
+              Discrepancy: the accepted revision is in preview, but
+              production is not observed serving it.
+            </p>
+          )}
+          {vercel.incomplete && (
+            <p className="handoff-note deployment-note" role="status">
+              Observation incomplete — missing, malformed, or
+              unpaged provider data is unknown, never success.
+            </p>
+          )}
+          {vercel.notes.map((note) => (
+            <p key={note} className="handoff-note deployment-note">
+              {note}
+            </p>
+          ))}
+          {obs?.url && (
+            <p className="handoff-note deployment-note">
+              <a href={obs.url} target="_blank" rel="noreferrer noopener">
+                Open deployment in Vercel
+              </a>
+            </p>
+          )}
+        </div>
+      )}
       {r.notes.map((note) => (
         <p key={note} className="handoff-note deployment-note">
           {note}
         </p>
       ))}
+      {canObserveVercel && onObserveVercel && (
+        <div className="workflow-padding">
+          <button
+            type="button"
+            className="secondary-btn full-width"
+            disabled={vercelRunning}
+            onClick={onObserveVercel}
+          >
+            {vercelRunning
+              ? 'Observing Vercel…'
+              : 'Observe Vercel deployments (read-only)'}
+          </button>
+          <p className="handoff-note">
+            Read-only via the local bridge operator binding. No
+            deploy, promotion, or mutation; ready is not application
+            health.
+          </p>
+        </div>
+      )}
     </section>
   )
 }
@@ -1676,6 +1786,10 @@ export function DeployWorkspace({
   deploymentObservations = [],
   deploymentScope = null,
   deploymentConnection = { state: 'unknown', sessionId: null, connectedAt: null },
+  vercelObservation = null,
+  canObserveVercel = false,
+  vercelRunning = false,
+  onObserveVercel,
   notify,
 }: Common & {
   evidence?: { repoMatchRequired: boolean; label: string; bindingNote?: string | null }
@@ -1697,6 +1811,10 @@ export function DeployWorkspace({
   /** Explicit provider project/target binding; null = unbound. */
   deploymentScope?: DeploymentScope | null
   deploymentConnection?: DeploymentConnection
+  vercelObservation?: VercelObservationBundle | null
+  canObserveVercel?: boolean
+  vercelRunning?: boolean
+  onObserveVercel?: () => void
 }) {
   const [kind, setKind] = useState<ScreenKind>('home')
   const isClinic = template === 'clinic'
@@ -1889,7 +2007,7 @@ export function DeployWorkspace({
           <div className="panel-heading">
             <SquareTerminal size={15} />
             <h2>Deployment log</h2>
-            <span className="small-tag amber" title="No deployment provider is connected">
+            <span className="small-tag amber" title="Simulated log; provider observation is in Deployment evidence below">
               Simulated
             </span>
           </div>
@@ -1905,7 +2023,13 @@ export function DeployWorkspace({
             ))}
           </div>
         </section>
-        <DeploymentEvidencePanel reconciliation={deploymentReconciliation} />
+        <DeploymentEvidencePanel
+          reconciliation={deploymentReconciliation}
+          vercel={vercelObservation}
+          canObserveVercel={canObserveVercel}
+          vercelRunning={vercelRunning}
+          onObserveVercel={onObserveVercel}
+        />
       </div>
       <div className="deploy-column">
         <section className="panel">
@@ -1959,8 +2083,9 @@ export function DeployWorkspace({
           </div>
           <p className="handoff-note">
             Recorded releases bind commit, ctx, evidence label, and preview
-            status at record time. No deployment provider is connected —
-            this is local metadata, not a hosted deployment.
+            status at record time. This is local metadata, not a hosted
+            deployment; provider observation (when the bridge operator
+            bound Vercel read-only) is separate evidence above.
           </p>
           {!releases.length && <p className="dp-empty">No releases yet.</p>}
           <div className="release-list">
