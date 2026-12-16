@@ -261,7 +261,10 @@ try {
   panel = await page.locator('.bridge-panel').innerText()
   record('Result v3 accept + Repo matched', panel.includes('Repo matched'), panel.replace(/\n+/g, ' | ').slice(0, 300))
   await shot('05-development-result')
-  record('Consent ends at acceptance', await writeBtn.isDisabled(), 'dispatch disabled after result accepted until new confirmation')
+  const allDisabled = await writeBtn.isDisabled()
+    && await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled()
+    && await page.getByRole('button', { name: /download handoff\.md/i }).isDisabled()
+  record('Consent ends at acceptance', allDisabled, 'copy/download/write disabled after result accepted until new confirmation')
 
   // Locally verified runner
   const verifyBtn = page.getByRole('button', { name: /run verification/i })
@@ -317,6 +320,18 @@ try {
   }
   record('Deploy (no publish)', Object.values(deployChecks).every(Boolean), JSON.stringify(deployChecks))
   await shot('07-deploy')
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
+  await page.waitForTimeout(800)
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
+  await writeBtn.click()
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
+  await page.waitForTimeout(1500)
+  const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
+  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId, `A=${handoff.run.runId.slice(0,12)} B=${handoffB.run.runId.slice(0,12)}`)
+
 
   fs.writeFileSync(path.join(outputDir, 'report.json'),
     JSON.stringify({ bound, baseHead, head, ctxId: handoff.ctxId, stages }, null, 2))

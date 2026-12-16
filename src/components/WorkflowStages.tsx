@@ -235,7 +235,7 @@ export function DevelopmentWorkspace({
       ? 'Luna worker usage may cost money; no deploy is authorized.'
       : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
   }
-  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest)
+  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId)
   const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId)
   const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun)
   const expiryMessage = resultExpiryMessage(
@@ -316,6 +316,7 @@ export function DevelopmentWorkspace({
         // Bridge-observed identity when connected; explicit nulls in
         // the handoff when not (unknown/new repo is stated, not omitted).
         runId: execRequest.runId,
+        exportedAt: execConfirmation ? new Date(execConfirmation.confirmedAt) : undefined,
         execution: execConfirmation && execConfirmed ? { model: execConfirmation.model, steps: [...execConfirmation.steps], confirmationFingerprint: execConfirmation.fingerprint } : undefined,
         repositoryId: bridge.repo?.repoId ?? null,
         baseCommit: bridge.repo?.head ?? null,
