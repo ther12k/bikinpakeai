@@ -207,6 +207,7 @@ export function DevelopmentWorkspace({
   const [execSteps, setExecSteps] = useState<ExecutionStep[]>([...EXECUTION_STEPS])
   const [execConfirmation, setExecConfirmation] = useState<ExecutionConfirmation | null>(null)
   const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
+  const [reservedRunId] = useState(() => `run-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`)
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
@@ -224,7 +225,7 @@ export function DevelopmentWorkspace({
   // use time: it becomes history, not evidence for the new run (P1).
   const execRequest: ExecutionRequest = {
     project,
-    runId: activeExportedRun(handoffRun, currentSpec.ctxId)?.runId ?? `pending-${currentSpec.ctxId}`,
+    runId: activeExportedRun(handoffRun, currentSpec.ctxId)?.runId ?? reservedRunId,
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
@@ -274,7 +275,7 @@ export function DevelopmentWorkspace({
   // this workspace owner; a delayed copy finishing after a newer
   // export must not overwrite that export's run record (Dot P2).
   const exportGuard = useRef(new ExportOrderGuard())
-  useEffect(() => { if (!execConfirmed) setWritePreview(null) }, [execConfirmed])
+  useEffect(() => { if (!execConfirmed) { setWritePreview(null); if (execConfirmation) setExecConfirmation(null) } }, [execConfirmed, execConfirmation])
   useEffect(() => {
     mounted.current = true
     const guard = exportGuard.current
@@ -306,6 +307,7 @@ export function DevelopmentWorkspace({
         settings,
         // Bridge-observed identity when connected; explicit nulls in
         // the handoff when not (unknown/new repo is stated, not omitted).
+        runId: execRequest.runId,
         execution: execConfirmation && execConfirmed ? { model: execConfirmation.model, steps: [...execConfirmation.steps], confirmationFingerprint: execConfirmation.fingerprint } : undefined,
         repositoryId: bridge.repo?.repoId ?? null,
         baseCommit: bridge.repo?.head ?? null,
@@ -315,6 +317,10 @@ export function DevelopmentWorkspace({
     )
     // Gate both downloads on the contract: e.g. a board task id colliding
     // with a generated impl-* id would make the result file ambiguous.
+    if (execConfirmed && handoff.run.runId !== execRequest.runId) {
+      notify('Handoff run does not match the confirmed run — re-confirm before dispatch; nothing was dispatched.')
+      return null
+    }
     const validation = validateHandoff(handoff)
     if (!validation.ok) {
       notify(`Cannot export handoff: ${validation.errors.join('; ')}`)
@@ -543,6 +549,8 @@ export function DevelopmentWorkspace({
                 ['Codex', Boxes],
                 ['OpenCode', Code2],
                 ['Luna', Sparkles],
+                ['ZCode', Code2],
+                ['Custom MCP', Boxes],
               ] as const
             ).map(([name, Icon]) => (
               <button

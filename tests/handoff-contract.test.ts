@@ -318,3 +318,12 @@ test('confirmed execution binding rides in payload + digest, ctx unchanged', () 
   const partial = { ...bound, agent: { preferred: 'Pi', supported: bound.agent.supported, model: 'm' } }
   expect(validateHandoff(partial).ok).toBe(false)
 })
+
+test('Design-only confirmed scope emits no implement/verify instructions', () => {
+  const bound = buildHandoff({ ...input, runId: 'run-reserved', execution: { model: 'm', steps: ['Design'], confirmationFingerprint: 'exec-x' } })
+  expect(bound.run.runId).toBe('run-reserved')
+  const text = bound.instructions.join('\n')
+  expect(text).toContain('only these steps — Design')
+  expect(text).not.toContain('Implement the tasks')
+  expect(text).not.toContain('Run the project verification')
+})
