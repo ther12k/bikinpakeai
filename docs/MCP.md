@@ -7,7 +7,7 @@ Bind it to one project root and require a token in shared setups:
 BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> bun run mcp
 ```
 
-Client passes the token as `params.token` on `initialize`. The server
+Token mode is only for harnesses that explicitly send `params.token` on `initialize`; stock MCP clients do not send that custom field, so their examples below are tokenless single-owner stdio (omit `BIKINPAKEAI_MCP_TOKEN`). The server
 is least-privilege: read-only status/handoff/result/evidence, routing
 label, and confirmation recording. It never dispatches, spends,
 deploys, or writes outside the bound root (append-only audit log
@@ -34,9 +34,9 @@ Path/symlink escapes from the bound root are refused.
 Tested: stdio JSON-RPC smoke in `tests/mcp.test.ts`. Other MCP clients are expected to work via the same command + env but are not individually verified:
 - Claude Code: `claude mcp add bikinpakeai -- bun /path/bikinpakeai/mcp/server.ts`
 - Codex: add `[mcp_servers.bikinpakeai]` command `bun`, args
-  `["/path/bikinpakeai/mcp/server.ts"]`, env root+token in config.
+  `["/path/bikinpakeai/mcp/server.ts"]`, env root in config (tokenless single-owner).
 - Pi / OpenCode / ZCode / custom: stdio MCP, command `bun`,
-  args `["mcp/server.ts"]`, cwd = bikinpakeai checkout, env as above.
+  args `["mcp/server.ts"]`, cwd = bikinpakeai checkout, env root as above, tokenless.
 Harness executes; bikinpakeai is the spec/evidence control plane.
 Result contract + evidence gates are identical for every harness;
 the user model is labeled honestly in confirmation/handoff.

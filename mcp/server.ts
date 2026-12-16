@@ -48,7 +48,7 @@ function callTool(name: string, args: Args): unknown {
   switch (name) {
     case 'project_status': {
       const h = safeRead('bikinpakeai-handoff.v1.json'); const r = safeRead('bikinpakeai-result.v1.json')
-      return { root: ROOT, handoff: h ? 'present' : 'absent', result: r ? 'present (agent-reported)' : 'absent', harnessReportedConfirmation: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
+      return { root: ROOT, handoff: h === null ? 'absent' : h === '' ? 'present-empty-invalid' : 'present', result: r === null ? 'absent' : r === '' ? 'present-empty-invalid' : 'present (agent-reported)', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
     }
     case 'plan_tasks_route': return { ...resolvePlanTasksModel(args.solAvailable !== false), generation: 'manual-default; no live Sol/GLM call by MCP server', stages: ['Planning', 'Tasks'] }
     case 'execution_confirm': {
@@ -64,9 +64,9 @@ function callTool(name: string, args: Args): unknown {
       return { harnessReportedConfirmed: true, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
     }
     case 'execution_status': return { harnessReportedConfirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)), operatorConsent: 'unknown-not-established-by-mcp' }
-    case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (!t) return { present: false }; const v = validateHandoff(JSON.parse(t)); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
-    case 'result_read': { const t = safeRead('bikinpakeai-result.v1.json'); if (!t) return { present: false }; const v = parseResultJson(t); return { present: true, valid: v.ok, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
-    case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', harnessReportedConfirmation: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
+    case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (t === null) return { present: false }; const v = validateHandoff(JSON.parse(t)); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
+    case 'result_read': { const t = safeRead('bikinpakeai-result.v1.json'); if (t === null) return { present: false }; const v = parseResultJson(t); return { present: true, valid: v.ok, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
+    case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
     default: throw new Error(`unknown tool ${name}`)
   }
 }
@@ -78,7 +78,7 @@ process.stdin.on('data', (chunk: string) => {
   while ((i = buf.indexOf('\n')) >= 0) {
     const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1)
     if (!line) continue
-    let msg: { id?: unknown; method?: string; params?: { token?: string; name?: string; arguments?: Args } }; try { msg = JSON.parse(line) } catch { continue }
+    let msg: { id?: unknown; method?: string; params?: { token?: string; name?: string; arguments?: Args } }; try { const parsed: unknown = JSON.parse(line); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue; msg = parsed as typeof msg } catch { continue }
     const reply = (result: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n')
     const fail = (message: string) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message } }) + '\n')
     try {

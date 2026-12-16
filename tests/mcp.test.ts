@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-async function rpc(root: string, token: string, msgs: object[]) {
+async function rpc(root: string, token: string, msgs: unknown[]) {
   const proc = Bun.spawn(['bun', 'mcp/server.ts'], { cwd: join(import.meta.dir, '..'), env: { ...process.env, BIKINPAKEAI_MCP_ROOT: root, BIKINPAKEAI_MCP_TOKEN: token }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   for (const m of msgs) proc.stdin.write(JSON.stringify(m) + '\n')
   await proc.stdin.end()
@@ -54,5 +54,15 @@ describe('mcp server', () => {
     ])
     const body = JSON.parse(ok[1].result.content[0].text)
     expect(body).toMatchObject({ present: true, valid: false, label: 'Agent reported' })
+  })
+})
+
+describe('mcp robustness', () => {
+  test('non-object frame does not kill server; empty artifact present-invalid', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-result.v1.json'), '')
+    const ok = await rpc(root, '', [null, 'x', { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, { jsonrpc: '2.0', id: 2, method: 'ping' }, { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'project_status', arguments: {} } }])
+    expect(ok).toHaveLength(3)
+    expect(JSON.parse(ok[2].result.content[0].text).result).toBe('present-empty-invalid')
   })
 })
