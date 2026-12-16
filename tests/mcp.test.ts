@@ -66,3 +66,19 @@ describe('mcp robustness', () => {
     expect(JSON.parse(ok[2].result.content[0].text).result).toBe('present-empty-invalid')
   })
 })
+
+describe('mcp protocol hardening', () => {
+  test('id-less tools/call is a notification: no response, no state change; malformed handoff structured', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-handoff.v1.json'), '{truncated')
+    const ok = await rpc(root, '', [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { jsonrpc: '2.0', method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req } } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'project_status', arguments: {} } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'handoff_read', arguments: {} } },
+    ])
+    expect(ok).toHaveLength(3)
+    expect(JSON.parse(ok[1].result.content[0].text).advisoryRecordPresent).toBe(false)
+    expect(JSON.parse(ok[2].result.content[0].text)).toMatchObject({ present: true, valid: false })
+  })
+})

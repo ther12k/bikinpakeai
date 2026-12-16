@@ -16,7 +16,7 @@ function audit(tool: string, ok: boolean) { tool = TOOLS.some((t) => t.name === 
   // Open the audit object itself O_NOFOLLOW: a planted symlink must
   // never redirect audit writes outside the bound root.
   try {
-    const fd = openSync(join(ROOT, '.bikinpakeai-mcp-audit.jsonl'), constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW, 0o600)
+    const fd = openSync(join(ROOT, '.bikinpakeai-mcp-audit.jsonl'), constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600)
     try { if (!fstatSync(fd).isFile()) return; writeSync(fd, JSON.stringify({ at: new Date().toISOString(), tool, ok }) + '\n') } finally { closeSync(fd) }
   } catch {}
 }
@@ -24,7 +24,7 @@ function safeRead(name: string): string | null {
   const p = resolve(ROOT, name)
   if (p !== ROOT && !p.startsWith(ROOT + sep)) throw new Error('path escapes bound root')
   if (!existsSync(p)) return null
-  const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW)
+  const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try { if (!fstatSync(fd).isFile()) throw new Error('not a regular file'); return readFileSync(fd, 'utf8') } finally { closeSync(fd) }
 }
 const TOOLS = [
@@ -34,7 +34,7 @@ const TOOLS = [
   { name: 'execution_status', description: 'Check whether a request is still confirmed unchanged (change = re-confirm)', inputSchema: { type: 'object', required: ['project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' } } } },
   { name: 'handoff_read', description: 'Read+validate bikinpakeai-handoff.v1.json in bound root', inputSchema: { type: 'object', properties: {} } },
   { name: 'result_read', description: 'Read+validate bikinpakeai-result.v1.json in bound root; agent-reported, not verified', inputSchema: { type: 'object', properties: {} } },
-  { name: 'evidence_read', description: 'Evidence summary: result validation + confirmation binding, labels kept separate', inputSchema: { type: 'object', properties: {} } },
+  { name: 'evidence_read', description: 'Evidence summary: result validation + advisory record presence (not binding), labels kept separate', inputSchema: { type: 'object', properties: {} } },
 ]
 type Args = Record<string, unknown>
 function reqStr(a: Args, k: string): string { const v = a[k]; if (typeof v !== 'string' || !v.trim()) throw new Error(`${k} must be a non-empty string`); return v }
@@ -64,7 +64,7 @@ function callTool(name: string, args: Args): unknown {
       return { harnessReportedConfirmed: true, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
     }
     case 'execution_status': return { harnessReportedConfirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)), operatorConsent: 'unknown-not-established-by-mcp' }
-    case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (t === null) return { present: false }; const v = validateHandoff(JSON.parse(t)); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
+    case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (t === null) return { present: false }; let parsed: unknown; try { parsed = JSON.parse(t) } catch { return { present: true, valid: false, errors: ['invalid JSON'] } } const v = validateHandoff(parsed); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
     case 'result_read': { const t = safeRead('bikinpakeai-result.v1.json'); if (t === null) return { present: false }; const v = parseResultJson(t); return { present: true, valid: v.ok, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
     case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
     default: throw new Error(`unknown tool ${name}`)
@@ -79,6 +79,7 @@ process.stdin.on('data', (chunk: string) => {
     const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1)
     if (!line) continue
     let msg: { id?: unknown; method?: string; params?: { token?: string; name?: string; arguments?: Args } }; try { const parsed: unknown = JSON.parse(line); if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue; msg = parsed as typeof msg } catch { continue }
+    if (msg.id === undefined) continue // notification: never respond, never invoke tools
     const reply = (result: unknown) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }) + '\n')
     const fail = (message: string) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message } }) + '\n')
     try {

@@ -1,7 +1,7 @@
 # bikinpakeai MCP — BYO harness + model
 
 Local stdio MCP server: `bun mcp/server.ts` (script: `bun run mcp`).
-Bind it to one project root and require a token in shared setups:
+Single-owner trusted-local only (shared setups out of scope). Bind it to one project root; token is optional for compatible local harnesses, not a way to make sharing safe:
 
 ```sh
 BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> bun run mcp
