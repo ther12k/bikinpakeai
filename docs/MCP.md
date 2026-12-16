@@ -45,3 +45,5 @@ HOLDs: real-provider enablement (disposable-key smoke + operator
 approval), G8 external validation OPEN. No add-key UI.
 
 Scope: trusted-local only. The bound project directory and its lifetime are operator-controlled; MCP does not defend against a hostile local process/user with write access to that directory or the server env.
+
+All MCP confirmation fields are harness-reported (`harnessReportedConfirmed`); operator consent is `unknown-not-established-by-mcp` in every read. Shared/multi-user setups are out of scope: containment assumes one trusted local operator owns root, env and audit file.

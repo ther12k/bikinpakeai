@@ -34,13 +34,13 @@ describe('mcp server', () => {
     const text = (i: number) => JSON.parse(ok[i].result.content[0].text)
     expect(ok[1].result.tools.map((t: { name: string }) => t.name)).toContain('execution_confirm')
     expect(text(2).label).toContain('GLM (fallback')
-    expect(text(3)).toMatchObject({ confirmed: false, dispatched: false })
-    expect(text(4)).toMatchObject({ confirmed: true, dispatched: false, model: 'user-model' })
-    expect(text(5).confirmed).toBe(false) // changed scope = re-confirm
+    expect(text(3)).toMatchObject({ harnessReportedConfirmed: false, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false })
+    expect(text(4)).toMatchObject({ harnessReportedConfirmed: true, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, model: 'user-model' })
+    expect(text(5).harnessReportedConfirmed).toBe(false); expect(text(5).operatorConsent).toContain('unknown') // changed scope = re-confirm
     expect(text(6).locallyVerified).toContain('not established')
     expect(JSON.parse(ok[7].result.content[0].text).consent).toContain('advisory')
     expect(ok[8].error.message).toContain('steps')
-    expect(text(9).confirmed).toBe(true) // invalid attempts left state unchanged
+    expect(text(9).harnessReportedConfirmed).toBe(true) // invalid attempts left state unchanged
     const audit = readFileSync(join(root, '.bikinpakeai-mcp-audit.jsonl'), 'utf8')
     expect(audit).toContain('execution_confirm')
     expect(audit).not.toContain('secret')

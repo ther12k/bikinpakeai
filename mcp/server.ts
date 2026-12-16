@@ -48,7 +48,7 @@ function callTool(name: string, args: Args): unknown {
   switch (name) {
     case 'project_status': {
       const h = safeRead('bikinpakeai-handoff.v1.json'); const r = safeRead('bikinpakeai-result.v1.json')
-      return { root: ROOT, handoff: h ? 'present' : 'absent', result: r ? 'present (agent-reported)' : 'absent', executionConfirmed: confirmation !== null, stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
+      return { root: ROOT, handoff: h ? 'present' : 'absent', result: r ? 'present (agent-reported)' : 'absent', harnessReportedConfirmation: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
     }
     case 'plan_tasks_route': return { ...resolvePlanTasksModel(args.solAvailable !== false), generation: 'manual-default; no live Sol/GLM call by MCP server', stages: ['Planning', 'Tasks'] }
     case 'execution_confirm': {
@@ -58,15 +58,15 @@ function callTool(name: string, args: Args): unknown {
       // gate / trusted operator UI; this record only mirrors a
       // harness-asserted confirmation for status/evidence.
       const request = parseExecutionRequest(args)
-      if (args.confirmed === false) { confirmation = null; return { confirmed: false, dispatched: false, consent: 'declined-advisory', note: 'declined/cancelled: zero dispatch' } }
+      if (args.confirmed === false) { confirmation = null; return { harnessReportedConfirmed: false, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, consent: 'declined-advisory', note: 'declined/cancelled: zero dispatch' } }
       if (args.confirmed !== true) throw new Error('confirmed must be boolean')
       confirmation = confirmExecution(request)
-      return { confirmed: true, dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
+      return { harnessReportedConfirmed: true, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
     }
-    case 'execution_status': return { confirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)) }
+    case 'execution_status': return { harnessReportedConfirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)), operatorConsent: 'unknown-not-established-by-mcp' }
     case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (!t) return { present: false }; const v = validateHandoff(JSON.parse(t)); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
     case 'result_read': { const t = safeRead('bikinpakeai-result.v1.json'); if (!t) return { present: false }; const v = parseResultJson(t); return { present: true, valid: v.ok, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
-    case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', executionConfirmed: confirmation !== null } }
+    case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', harnessReportedConfirmation: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
     default: throw new Error(`unknown tool ${name}`)
   }
 }
