@@ -9,11 +9,10 @@ import { parseResultJson, validateHandoff } from '../src/handoff-contract'
 
 const ROOT = realpathSync(resolve(process.env.BIKINPAKEAI_MCP_ROOT || process.cwd()))
 const TOKEN = process.env.BIKINPAKEAI_MCP_TOKEN || ''
-const OPERATOR_CODE = process.env.BIKINPAKEAI_MCP_OPERATOR_CODE || ''
 let authed = TOKEN === '' // no token configured = local stdio owner only; docs require token for shared setups
 let confirmation: ExecutionConfirmation | null = null
 
-function audit(tool: string, ok: boolean) {
+function audit(tool: string, ok: boolean) { tool = TOOLS.some((t) => t.name === tool) ? tool : 'unknown'
   // Open the audit object itself O_NOFOLLOW: a planted symlink must
   // never redirect audit writes outside the bound root.
   try {
@@ -31,7 +30,7 @@ function safeRead(name: string): string | null {
 const TOOLS = [
   { name: 'project_status', description: 'Stage/evidence status from bound root handoff+result files (read-only)', inputSchema: { type: 'object', properties: {} } },
   { name: 'plan_tasks_route', description: 'Plan->Tasks model route: Sol primary, GLM fallback labeled. No live generation call; manual default.', inputSchema: { type: 'object', properties: { solAvailable: { type: 'boolean' } } } },
-  { name: 'execution_confirm', description: 'Record explicit user confirmation for Design->Test (BYO harness/model or Luna). Requires confirmed=true from the user; cancel = never call / confirmed=false clears. Zero dispatch by this server.', inputSchema: { type: 'object', required: ['confirmed', 'project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { confirmed: { type: 'boolean' }, project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' }, operatorCode: { type: 'string', description: 'operator-set code, per confirmation, never stored' } } } },
+  { name: 'execution_confirm', description: 'ADVISORY mirror of a harness-asserted Design->Test confirmation. NOT operator consent and NOT a dispatch gate; real consent = app confirmation gate/trusted UI. Zero dispatch by this server.', inputSchema: { type: 'object', required: ['confirmed', 'project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { confirmed: { type: 'boolean' }, project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' } } } },
   { name: 'execution_status', description: 'Check whether a request is still confirmed unchanged (change = re-confirm)', inputSchema: { type: 'object', required: ['project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' } } } },
   { name: 'handoff_read', description: 'Read+validate bikinpakeai-handoff.v1.json in bound root', inputSchema: { type: 'object', properties: {} } },
   { name: 'result_read', description: 'Read+validate bikinpakeai-result.v1.json in bound root; agent-reported, not verified', inputSchema: { type: 'object', properties: {} } },
@@ -53,18 +52,16 @@ function callTool(name: string, args: Args): unknown {
     }
     case 'plan_tasks_route': return { ...resolvePlanTasksModel(args.solAvailable !== false), generation: 'manual-default; no live Sol/GLM call by MCP server', stages: ['Planning', 'Tasks'] }
     case 'execution_confirm': {
-      // Harness authentication is NOT operator consent. Confirmation
-      // requires the operator code the operator set in their own
-      // terminal env (trusted surface), presented per confirmation
-      // and never stored/logged. Without it configured, MCP can
-      // never record consent — use the app confirmation gate.
-      const request = parseExecutionRequest(args) // validate first: invalid input leaves state unchanged
-      if (args.confirmed === false) { confirmation = null; return { confirmed: false, dispatched: false, consent: 'declined', note: 'declined/cancelled: zero dispatch' } }
+      // Advisory only: a reusable operator code presented by the
+      // harness is NOT exact operator approval of these bytes and
+      // NOT a consent gate. Real consent is the app confirmation
+      // gate / trusted operator UI; this record only mirrors a
+      // harness-asserted confirmation for status/evidence.
+      const request = parseExecutionRequest(args)
+      if (args.confirmed === false) { confirmation = null; return { confirmed: false, dispatched: false, consent: 'declined-advisory', note: 'declined/cancelled: zero dispatch' } }
       if (args.confirmed !== true) throw new Error('confirmed must be boolean')
-      if (!OPERATOR_CODE) throw new Error('operator consent unavailable via MCP: BIKINPAKEAI_MCP_OPERATOR_CODE not set by operator; use app confirmation gate')
-      if (args.operatorCode !== OPERATOR_CODE) throw new Error('operator code mismatch: harness assertion is not operator consent')
       confirmation = confirmExecution(request)
-      return { confirmed: true, dispatched: false, consent: 'operator-code', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
+      return { confirmed: true, dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
     }
     case 'execution_status': return { confirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)) }
     case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (!t) return { present: false }; const v = validateHandoff(JSON.parse(t)); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 async function rpc(root: string, token: string, msgs: object[]) {
-  const proc = Bun.spawn(['bun', 'mcp/server.ts'], { cwd: join(import.meta.dir, '..'), env: { ...process.env, BIKINPAKEAI_MCP_ROOT: root, BIKINPAKEAI_MCP_TOKEN: token, BIKINPAKEAI_MCP_OPERATOR_CODE: 'op-code' }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  const proc = Bun.spawn(['bun', 'mcp/server.ts'], { cwd: join(import.meta.dir, '..'), env: { ...process.env, BIKINPAKEAI_MCP_ROOT: root, BIKINPAKEAI_MCP_TOKEN: token }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   for (const m of msgs) proc.stdin.write(JSON.stringify(m) + '\n')
   await proc.stdin.end()
   const out = await new Response(proc.stdout).text()
@@ -24,26 +24,26 @@ describe('mcp server', () => {
       { jsonrpc: '2.0', id: 2, method: 'tools/list' },
       { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'plan_tasks_route', arguments: { solAvailable: false } } },
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: false, ...req } } },
-      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, operatorCode: 'op-code', ...req } } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req } } },
       { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'execution_status', arguments: { ...req, scope: 'changed' } } },
       { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'evidence_read', arguments: {} } },
-      { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, operatorCode: 'wrong', ...req } } },
-      { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, operatorCode: 'op-code', ...req, steps: ['Deploy'] } } },
+      { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req } } },
+      { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req, steps: ['Deploy'] } } },
       { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'execution_status', arguments: req } },
     ])
     const text = (i: number) => JSON.parse(ok[i].result.content[0].text)
-    expect(ok[1].result.tools.map((t: any) => t.name)).toContain('execution_confirm')
+    expect(ok[1].result.tools.map((t: { name: string }) => t.name)).toContain('execution_confirm')
     expect(text(2).label).toContain('GLM (fallback')
     expect(text(3)).toMatchObject({ confirmed: false, dispatched: false })
     expect(text(4)).toMatchObject({ confirmed: true, dispatched: false, model: 'user-model' })
     expect(text(5).confirmed).toBe(false) // changed scope = re-confirm
     expect(text(6).locallyVerified).toContain('not established')
-    expect(ok[7].error.message).toContain('not operator consent')
+    expect(JSON.parse(ok[7].result.content[0].text).consent).toContain('advisory')
     expect(ok[8].error.message).toContain('steps')
     expect(text(9).confirmed).toBe(true) // invalid attempts left state unchanged
     const audit = readFileSync(join(root, '.bikinpakeai-mcp-audit.jsonl'), 'utf8')
     expect(audit).toContain('execution_confirm')
-    expect(audit).not.toContain('secret'); expect(audit).not.toContain('op-code')
+    expect(audit).not.toContain('secret')
   })
   test('result read validates and labels agent-reported', async () => {
     const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))

@@ -4,7 +4,7 @@ Local stdio MCP server: `bun mcp/server.ts` (script: `bun run mcp`).
 Bind it to one project root and require a token in shared setups:
 
 ```sh
-BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> BIKINPAKEAI_MCP_OPERATOR_CODE=<operator-code> bun run mcp
+BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> bun run mcp
 ```
 
 Client passes the token as `params.token` on `initialize`. The server
@@ -19,12 +19,11 @@ Path/symlink escapes from the bound root are refused.
   (`plan_tasks_route`). No live generation call by this server;
   manual planning remains default — no claim otherwise.
 - Design → Development → Testing: user's own harness + model or
-  Luna. Harness authentication is **not** operator consent:
-  `execution_confirm` additionally requires the operator code the
-  operator set in their own terminal env, presented per confirmation
-  and never stored/logged; without it configured MCP cannot record
-  consent at all (use the app confirmation gate). It requires
-  explicit user `confirmed=true`
+  Luna. MCP `execution_confirm` is **advisory only**: a harness
+  assertion (even with a reusable code) is not exact operator
+  approval and not a consent/dispatch gate. Real consent is the app
+  confirmation gate / trusted operator UI. It records
+  `confirmed=true`
   with scope/harness/model/steps/cost-risk; decline/cancel clears
   confirmation, zero dispatch. Any change invalidates the fingerprint
   (`execution_status` false) and requires re-confirmation.
@@ -32,7 +31,7 @@ Path/symlink escapes from the bound root are refused.
   does not establish Locally verified / GitHub observed / deployment.
 
 ## BYO harness examples
-Any MCP client works; point it at the same command + env:
+Tested: stdio JSON-RPC smoke in `tests/mcp.test.ts`. Other MCP clients are expected to work via the same command + env but are not individually verified:
 - Claude Code: `claude mcp add bikinpakeai -- bun /path/bikinpakeai/mcp/server.ts`
 - Codex: add `[mcp_servers.bikinpakeai]` command `bun`, args
   `["/path/bikinpakeai/mcp/server.ts"]`, env root+token in config.
@@ -44,3 +43,5 @@ the user model is labeled honestly in confirmation/handoff.
 
 HOLDs: real-provider enablement (disposable-key smoke + operator
 approval), G8 external validation OPEN. No add-key UI.
+
+Scope: trusted-local only. The bound project directory and its lifetime are operator-controlled; MCP does not defend against a hostile local process/user with write access to that directory or the server env.
