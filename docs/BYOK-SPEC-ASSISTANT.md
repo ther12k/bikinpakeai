@@ -287,7 +287,12 @@ Implementation by Muse, attributed honestly.
   the exact registered bytes on the bridge page (rendered by the
   bridge, escaped, loopback host only, one-time token) and
   approves there; propose requires both that approval and the
-  terminal code. A client-asserted confirmed flag alone, or a
+  terminal code. The page is served with frame-ancestors 'none' /
+  X-Frame-Options DENY, Referrer-Policy no-referrer, and a
+  default-src 'none' CSP so the same-origin workspace cannot frame
+  it or receive its token via Referer. Honest scope: this is a
+  bridge-rendered surface in the operator's browser, not an
+  isolated device — a compromised browser/profile is out of scope. A client-asserted confirmed flag alone, or a
   workspace-rendered preview alone, never dispatches. Abandoned
   previews retire via the cancel endpoint, freeing slots.
 - Endpoint: `POST /api/spec-assistant/propose` on the paired,

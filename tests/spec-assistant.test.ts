@@ -335,6 +335,9 @@ async function approvedBody(
   // Trusted surface: bridge page shows exact context; approve there.
   const page = await fetch(pageUrl)
   expect(page.status).toBe(200)
+  expect(page.headers.get('x-frame-options')).toBe('DENY')
+  expect(page.headers.get('referrer-policy')).toBe('no-referrer')
+  expect(page.headers.get('content-security-policy')).toContain("frame-ancestors 'none'")
   const html = await page.text()
   expect(html).toContain('Approve exactly this context')
   expect(html).toContain('Inventory for a small shop')
@@ -629,6 +632,42 @@ test('bridge: propose before bridge-page approval refused; cancel pre-dispatch =
           method: 'POST', body: JSON.stringify({ requestId: id }),
         })
       }
+    } finally { ctx.bridge.stop() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('bridge: late provider success after cancel discarded; cancel flood cannot resurrect it', async () => {
+  const dir = makeRepo()
+  let release!: () => void
+  const gate = new Promise<void>((res) => { release = res })
+  // Provider ignores the abort signal entirely and succeeds late.
+  const { calls, fetchFn } = mockFetch(async () => {
+    await gate
+    return new Response(providerBody(validContent), { status: 200 })
+  })
+  try {
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn))
+    try {
+      const pending = ctx.call('/api/spec-assistant/propose', {
+        method: 'POST', body: await approvedBody(ctx, 'req-late-success1'),
+      })
+      for (let i = 0; i < 100 && calls.length === 0; i++)
+        await new Promise((res) => setTimeout(res, 20))
+      expect(calls.length).toBe(1)
+      await ctx.call('/api/spec-assistant/cancel', {
+        method: 'POST', body: JSON.stringify({ requestId: 'req-late-success1' }),
+      })
+      // Flood cancellations past the old 100-entry clear cap.
+      for (let i = 0; i < 120; i++)
+        await ctx.call('/api/spec-assistant/cancel', {
+          method: 'POST', body: JSON.stringify({ requestId: `req-flood-${i}000` }),
+        })
+      release()
+      const res = await pending
+      expect(res.status).toBe(409)
+      const body = await res.json()
+      expect(body.code).toBe('cancelled')
+      expect(JSON.stringify(body)).not.toContain('Stock count')
     } finally { ctx.bridge.stop() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

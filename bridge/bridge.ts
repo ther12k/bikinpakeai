@@ -1889,7 +1889,26 @@ export function createBridge(options: BridgeOptions) {
   // Request-scoped cancellation from approval through settlement
   // (Dot PR #27 P2): cancel before dispatch prevents dispatch;
   // cancel during provider call rejects any late result.
-  const specCancelled = new Set<string>()
+  // Cancelled requestIds with expiry; never bulk-cleared (Dot PR
+  // #27 P2: clearing at a cap could resurrect a late success).
+  // The active request's cancellation is additionally held in
+  // specActiveCancelled until settlement, outside any eviction.
+  const specCancelled = new Map<string, number>()
+  let specActiveCancelled = false
+  const pruneSpecCancelled = () => {
+    const now = Date.now()
+    for (const [id, expiresAt] of specCancelled)
+      if (expiresAt <= now && id !== specActiveRequestId)
+        specCancelled.delete(id)
+    // Bound memory by evicting oldest non-active entries only.
+    while (specCancelled.size > 1000) {
+      const oldest = [...specCancelled.keys()].find(
+        (id) => id !== specActiveRequestId,
+      )
+      if (!oldest) break
+      specCancelled.delete(oldest)
+    }
+  }
   let specDispatches = 0
   let specLastDispatchAt = 0
   // Result watching (slice 2): fs.watch on the repo root, filtered to
@@ -2001,7 +2020,21 @@ export function createBridge(options: BridgeOptions) {
           new Response(
             `<!doctype html><meta charset="utf-8"><title>Spec review approval</title>` +
               `<body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px">${body}</body>`,
-            { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
+            {
+              status,
+              headers: {
+                'content-type': 'text/html; charset=utf-8',
+                'cache-control': 'no-store',
+                // Isolated operator surface (Dot PR #27 P2): the
+                // workspace (same loopback origin) must not frame
+                // this page or receive its token via Referer.
+                'x-frame-options': 'DENY',
+                'referrer-policy': 'no-referrer',
+                'content-security-policy':
+                  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+                'x-content-type-options': 'nosniff',
+              },
+            },
           )
         if (!hostOk || !entry || entry[1].expiresAt <= Date.now())
           return html('<h1>Approval link expired or invalid</h1>', 404)
@@ -2538,8 +2571,10 @@ export function createBridge(options: BridgeOptions) {
           // (body-read/validation), retire any approval, and abort
           // an active provider call. Already-accepted provider
           // work may still count toward cost.
-          if (specCancelled.size >= 100) specCancelled.clear()
-          specCancelled.add(body.requestId)
+          pruneSpecCancelled()
+          specCancelled.set(body.requestId, Date.now() + 10 * 60_000)
+          if (specActiveRequestId === body.requestId)
+            specActiveCancelled = true
           specApprovals.delete(body.requestId)
           if (specInFlight && specActiveRequestId === body.requestId)
             specAbort?.abort()
@@ -2664,6 +2699,7 @@ export function createBridge(options: BridgeOptions) {
         specLastDispatchAt = now
         specInFlight = true
         specActiveRequestId = body.requestId
+        specActiveCancelled = false
         const abort = new AbortController()
         specAbort = abort
         try {
@@ -2675,7 +2711,7 @@ export function createBridge(options: BridgeOptions) {
             signal: abort.signal,
             timeoutMs: specLimits.timeoutMs,
           })
-          if (specCancelled.has(body.requestId as string))
+          if (specActiveCancelled || specCancelled.has(body.requestId as string))
             return json(
               { code: 'cancelled', error: 'spec review was cancelled; no proposals issued (accepted provider work may still count)' },
               409, origin,
@@ -2712,6 +2748,7 @@ export function createBridge(options: BridgeOptions) {
         } finally {
           specInFlight = false
           specActiveRequestId = null
+          specActiveCancelled = false
           if (specAbort === abort) specAbort = null
         }
       }
