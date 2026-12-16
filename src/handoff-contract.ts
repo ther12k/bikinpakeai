@@ -71,7 +71,7 @@ type HandoffBody = {
   ctxId: string
   exportedAt: string
   project: { id: string; name: string; template: ProjectTemplate }
-  agent: { preferred: string; supported: string[] }
+  agent: { preferred: string; supported: string[]; model?: string; steps?: string[]; confirmationFingerprint?: string }
   repository: { suggestedSlug: string; branch: string; stack: Record<string, string> }
   plan: { overview: string; acceptanceCriteria: string[] }
   tasks: HandoffTask[]
@@ -133,7 +133,7 @@ export type Validation<T> =
   | { ok: true; value: T }
   | { ok: false; errors: string[] }
 
-export const SUPPORTED_AGENTS = ['Pi', 'Claude Code', 'Codex', 'OpenCode']
+export const SUPPORTED_AGENTS = ['Pi', 'Claude Code', 'Codex', 'OpenCode', 'ZCode', 'Luna', 'Custom MCP']
 
 export const slugify = (name: string) =>
   name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'
@@ -168,6 +168,10 @@ export type HandoffInput = {
   /** Bridge-observed HEAD the run starts from when known, else null
    * (unknown or brand-new repository — stated explicitly, not omitted). */
   baseCommit?: string | null
+  /** Confirmed Design->Test execution binding (PR A gate): exact
+   * harness model, confirmed steps, confirmation fingerprint.
+   * Carried in the payload + handoffDigest, excluded from spec ctx. */
+  execution?: { model: string; steps: string[]; confirmationFingerprint: string }
 }
 
 /** The spec object both ctxId (FNV) and run.specDigest (SHA-256) bind:
@@ -237,7 +241,7 @@ function handoffBody(input: SpecIdentityInput) {
   }))
   const body = {
     project: { id: slugify(input.project), name: input.project, template: input.template },
-    agent: { preferred: input.agent, supported: [...SUPPORTED_AGENTS] },
+    agent: { preferred: input.agent, supported: [...SUPPORTED_AGENTS], ...(input.execution ? { model: input.execution.model, steps: [...input.execution.steps], confirmationFingerprint: input.execution.confirmationFingerprint } : {}) },
     repository: {
       suggestedSlug: `studio/${slugify(input.project)}`,
       branch: input.branch,
@@ -300,12 +304,14 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
   const runId = input.runId ?? generateRunId()
   const baseCommit = input.baseCommit ?? null
   const instructions = [
-    `You are implementing "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId}).`,
-    `Read ${HANDOFF_FILENAME} for the machine-readable task list; task ids are stable — report results against them.`,
-    'Implement the tasks in order, keeping changes scoped to the approved plan and design screens.',
-    'Run the project verification (typecheck, tests, build) and record every command with its real result.',
+    `You are working on "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId})${input.execution ? ` — confirmed steps only: ${input.execution.steps.join(', ')}` : ''}.`,
+    `If ${HANDOFF_FILENAME} is present, use it ONLY when its run.runId is exactly "${runId}" and its run.handoffDigest matches this handoff; otherwise ignore it as a stale companion file — this prompt/markdown is self-contained for task ids and scope.`,
+    ...(input.execution ? [`Confirmed execution scope: only these steps — ${input.execution.steps.join(', ')} — with harness ${input.agent} / model ${input.execution.model} (confirmation ${input.execution.confirmationFingerprint}). Do not run steps outside this scope.`] : []),
+    ...(!input.execution || input.execution.steps.includes('Design') ? ['Review/produce the design screens within the approved plan; do not change product scope.'] : []),
+    ...(!input.execution || input.execution.steps.includes('Development') ? ['Implement the tasks in order, keeping changes scoped to the approved plan and design screens.'] : []),
+    ...(!input.execution || input.execution.steps.includes('Testing') ? ['Run the project verification (typecheck, tests, build) and record every command with its real result.'] : []),
     `Write ${RESULT_FILENAME} in the repository root with kind "${RESULT_KIND}", schemaVersion ${RESULT_SCHEMA_VERSION_V3}, and ctxId "${ctxId}".`,
-    `Echo the run binding exactly: run.runId "${runId}", run.specDigest "${specDigest}", run.handoffDigest copied from run.handoffDigest in ${HANDOFF_FILENAME}, and run.baseCommit ${baseCommit === null ? 'null' : `"${baseCommit}"`}. Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).`,
+    `Echo the run binding exactly: run.runId "${runId}", run.specDigest "${specDigest}", run.handoffDigest exactly as shown in this handoff's own Run binding / run metadata (never from a companion file), and run.baseCommit ${baseCommit === null ? 'null' : `"${baseCommit}"`}. Set run.headCommit to the commit sha you produced, or null if the work is uncommitted (headCommit must equal commit.sha when both are present; headCommit is null exactly when commit is null).`,
     'In the result file, list each task id with status done/in-progress/blocked/skipped, every changed file, the commit sha (or null if uncommitted), verification commands with passed/failed/skipped, artifacts, and notes.',
     'Never claim a task or check passed without having run it; report partial/failed honestly.',
   ]
@@ -405,6 +411,7 @@ export function renderHandoffMarkdown(h: Handoff): string {
     `# Handoff: ${h.project.name} (${h.ctxId})`,
     '',
     `Exported ${h.exportedAt} from bikinpakeai. Preferred agent: ${h.agent.preferred} (supported: ${h.agent.supported.join(', ')}).`,
+    ...(h.agent.model ? [`Confirmed execution: ${h.agent.preferred} / ${h.agent.model}, steps ${(h.agent.steps ?? []).join(', ')}, confirmation ${h.agent.confirmationFingerprint}.`] : []),
     ...(isV3
       ? [
           '',
@@ -689,6 +696,14 @@ export function validateHandoff(value: unknown): Validation<Handoff> {
     if (!isStringArray(root.agent.supported) ||
         root.agent.supported.some((a) => !isNonEmptyString(a)))
       errors.push('agent.supported must be an array of non-empty strings')
+    const agentRec = root.agent as Record<string, unknown>
+    const execFields = ['model', 'steps', 'confirmationFingerprint'] as const
+    if (execFields.some((f) => agentRec[f] !== undefined)) {
+      if (!isNonEmptyString(agentRec.model)) errors.push('agent.model must be a non-empty string when execution is bound')
+      if (!isStringArray(agentRec.steps) || agentRec.steps.length === 0 || agentRec.steps.some((x) => !['Design', 'Development', 'Testing'].includes(x)))
+        errors.push('agent.steps must be a non-empty subset of Design/Development/Testing')
+      if (!isNonEmptyString(agentRec.confirmationFingerprint)) errors.push('agent.confirmationFingerprint must be a non-empty string when execution is bound')
+    }
   }
 
   if (!isRecord(root.repository)) errors.push('repository must be an object')

@@ -184,7 +184,40 @@ try {
   let panel = await page.locator('.bridge-panel').innerText()
   record('Development bridge', /clean tree|changed file/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 220))
 
-  await page.getByRole('button', { name: /write handoff to repository/i }).click()
+  // Confirmation gate: dispatch is disabled until the user confirms
+  // Design -> Testing with their harness/model (zero dispatch before).
+  const writeBtn = page.getByRole('button', { name: /write handoff to repository/i })
+  record('Confirmation gate', await writeBtn.isDisabled(), 'handoff dispatch disabled before confirmation')
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(500)
+  record('Confirmation accepted', await writeBtn.isEnabled(), 'dispatch enabled after explicit confirmation')
+  await page.getByRole('button', { name: /cancel confirmation/i }).click()
+  await page.waitForTimeout(300)
+  record('Cancel zero dispatch', await writeBtn.isDisabled(), 'dispatch disabled after cancel')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
+  await page.getByLabel('Your execution model').fill('other-model')
+  await page.waitForTimeout(300)
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.waitForTimeout(300)
+  record('A-B-A re-confirm', await writeBtn.isDisabled(), 'reverting model does not restore confirmation')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
+  await shot('04a-confirmation-gate')
+  // Stale preview: prepare, invalidate confirmation, assert zero bridge write
+  await writeBtn.click()
+  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).waitFor({ timeout: 10000 })
+  await page.getByLabel('Your execution model').fill('stale-model')
+  await page.waitForTimeout(500)
+  const staleGone = await page.getByRole('button', { name: /confirm (write|overwrite)/i }).count() === 0
+  const noFileYet = !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.v3.json')) && !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.md'))
+  record('Stale preview zero write', staleGone && noFileYet, `preview gone=${staleGone} no handoff file=${noFileYet}`)
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.waitForTimeout(300)
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
+  await writeBtn.click()
   await page.waitForTimeout(1200)
   await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
   await page.waitForTimeout(1800)
@@ -223,11 +256,19 @@ try {
 
   await page.getByRole('button', { name: /refresh repo state/i }).click()
   await page.waitForTimeout(2000)
+  const enabledBefore = await writeBtn.isEnabled()
+    && await page.getByRole('button', { name: /copy agent prompt/i }).isEnabled()
+  record('Head drift invalidates consent', !enabledBefore, 'worker commit moved HEAD, dispatch disabled before accept')
   await page.getByRole('button', { name: /accept result/i }).click()
   await page.waitForTimeout(2200)
   panel = await page.locator('.bridge-panel').innerText()
   record('Result v3 accept + Repo matched', panel.includes('Repo matched'), panel.replace(/\n+/g, ' | ').slice(0, 300))
   await shot('05-development-result')
+  const allDisabled = await writeBtn.isDisabled()
+    && await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled()
+    && await page.getByRole('button', { name: /download handoff\.md/i }).isDisabled()
+    && await page.getByRole('button', { name: /download bikinpakeai-handoff/i }).isDisabled()
+  record('Consent ends at acceptance', allDisabled, 'copy/download/write disabled after result accepted until new confirmation')
 
   // Locally verified runner
   const verifyBtn = page.getByRole('button', { name: /run verification/i })
@@ -259,7 +300,7 @@ try {
   // must say Not ready, deployment must be Not observed, and no enabled
   // publish/deploy action may exist.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
-  await page.getByRole('heading', { name: 'Deploy' }).waitFor({ timeout: 10000 })
+  await page.getByRole('heading', { name: 'Deploy', exact: true }).waitFor({ timeout: 10000 })
   for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
     const box = page.getByLabel(label)
     if (!(await box.isChecked())) await box.check()
@@ -271,7 +312,7 @@ try {
     if (await publishButtons.nth(i).isEnabled()) enabledPublish++
   }
   const deployChecks = {
-    heading: await page.getByRole('heading', { name: 'Deploy' }).isVisible(),
+    heading: await page.getByRole('heading', { name: 'Deploy', exact: true }).isVisible(),
     notReady: await page.getByText('Not ready to deploy').isVisible(),
     readyToReleaseNo: await page.getByText(/No — preflight gate/).isVisible(),
     deploymentNotObserved: await page.getByText('Not observed', { exact: true }).isVisible(),
@@ -283,6 +324,18 @@ try {
   }
   record('Deploy (no publish)', Object.values(deployChecks).every(Boolean), JSON.stringify(deployChecks))
   await shot('07-deploy')
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
+  await page.waitForTimeout(800)
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
+  await writeBtn.click()
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
+  await page.waitForTimeout(1500)
+  const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
+  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId, `A=${handoff.run.runId.slice(0,12)} B=${handoffB.run.runId.slice(0,12)}`)
+
 
   fs.writeFileSync(path.join(outputDir, 'report.json'),
     JSON.stringify({ bound, baseHead, head, ctxId: handoff.ctxId, stages }, null, 2))

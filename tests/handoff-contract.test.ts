@@ -304,3 +304,41 @@ test('handoff validator rejects fixture minus each required field', () => {
     expect(validateHandoff(broken).ok).toBe(false)
   }
 })
+
+test('confirmed execution binding rides in payload + digest, ctx unchanged', () => {
+  const plain = buildHandoff(input)
+  const bound = buildHandoff({ ...input, execution: { model: 'user-model', steps: ['Design'], confirmationFingerprint: 'exec-abc' } })
+  expect(bound.ctxId).toBe(plain.ctxId)
+  expect(bound.agent).toMatchObject({ model: 'user-model', steps: ['Design'], confirmationFingerprint: 'exec-abc' })
+  expect(bound.run.handoffDigest).not.toBe(plain.run.handoffDigest)
+  expect(validateHandoff(bound).ok).toBe(true)
+  expect(renderHandoffMarkdown(bound)).toContain('Confirmed execution')
+  const tampered = { ...bound, agent: { ...bound.agent, steps: ['Testing'] } }
+  expect(validateHandoff(tampered).ok).toBe(false)
+  const partial = { ...bound, agent: { preferred: 'Pi', supported: bound.agent.supported, model: 'm' } }
+  expect(validateHandoff(partial).ok).toBe(false)
+})
+
+test('Design-only confirmed scope emits no implement/verify instructions', () => {
+  const bound = buildHandoff({ ...input, runId: 'run-reserved', execution: { model: 'm', steps: ['Design'], confirmationFingerprint: 'exec-x' } })
+  expect(bound.run.runId).toBe('run-reserved')
+  const text = bound.instructions.join('\n')
+  expect(text).toContain('only these steps — Design')
+  expect(text).not.toContain('Implement the tasks')
+  expect(text).not.toContain('Run the project verification')
+})
+
+test('Testing-only opening is step-scoped, Custom MCP supported', () => {
+  const bound = buildHandoff({ ...input, agent: 'Custom MCP', execution: { model: 'm', steps: ['Testing'], confirmationFingerprint: 'exec-y' } })
+  expect(bound.agent.supported).toContain('Custom MCP')
+  expect(bound.instructions[0]).toContain('confirmed steps only: Testing')
+  expect(bound.instructions.join('\n')).not.toContain('Implement the tasks')
+  expect(renderHandoffMarkdown(bound)).not.toContain('You are implementing')
+})
+
+test('companion exports under one confirmation are identical payload', () => {
+  const exec = { model: 'm', steps: ['Design', 'Development', 'Testing'], confirmationFingerprint: 'exec-z' }
+  const a = buildHandoff({ ...input, runId: 'run-11111111-1111-4111-8111-111111111111', execution: exec })
+  const b = buildHandoff({ ...input, runId: a.run.runId, execution: exec }) // reuse path reproduces stored createdAt
+  expect(b.run.handoffDigest).toBe(a.run.handoffDigest)
+})
