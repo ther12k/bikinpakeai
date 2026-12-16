@@ -278,6 +278,11 @@ Implementation by Muse, attributed honestly.
   logs, snapshots, exports, or child processes — git/verify envs
   are allowlist-scrubbed). Missing either half = capability off;
   key without account binding refuses startup.
+- Preview is local-only: **Review context** sends nothing; the
+  separate explicit **Register with bridge** action is what
+  transfers exactly the shown preview to the paired bridge
+  (provider still gated). Collapsing the panel retires the
+  preview and cancels any in-flight review.
 - Bridge-owned approval (Dot PR #27 P2): registering the exact
   preview at `POST /api/spec-assistant/preview` mints a one-time
   6-digit code and a bridge-served trusted approval page link,
@@ -301,7 +306,10 @@ Implementation by Muse, attributed honestly.
   `{confirmed:true, requestId, contextJson, approvalCode}` — strict key allowlist;
   any key/account/model/endpoint/prompt field is refused.
   `contextJson` must validate as the exact allowlisted projection
-  (12 KiB cap) and is forwarded byte-for-byte as the provider user
+  in canonical form only (duplicate keys, ill-formed Unicode, or
+  non-canonical serialization refused, so validated = approved =
+  forwarded bytes; propose also compares against the registered
+  approval bytes directly) (12 KiB cap) and is forwarded byte-for-byte as the provider user
   message; endpoint/model/system prompt/schema are fixed in
   `bridge/spec-assistant.ts`, which the workspace bundle never
   imports. The dormant browser-direct transport was removed.

@@ -113,8 +113,20 @@ const exactKeys = (value: Record<string, unknown>, keys: string[]) =>
  * oversized lists fail closed. Returns the parsed context; the
  * bridge forwards the original string unchanged.
  */
+const isWellFormed = (t: string) => {
+  for (let i = 0; i < t.length; i++) {
+    const c = t.charCodeAt(i)
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = t.charCodeAt(i + 1)
+      if (!(n >= 0xdc00 && n <= 0xdfff)) return false
+      i++
+    } else if (c >= 0xdc00 && c <= 0xdfff) return false
+  }
+  return true
+}
+
 export function validateSpecContext(contextJson: unknown): SpecContext | null {
-  if (typeof contextJson !== 'string') return null
+  if (typeof contextJson !== 'string' || !isWellFormed(contextJson)) return null
   if (utf8Bytes(contextJson) > MAX_CONTEXT_BYTES) return null
   let parsed: unknown
   try {
@@ -141,6 +153,15 @@ export function validateSpecContext(contextJson: unknown): SpecContext | null {
       return null
   if (!Array.isArray(criteria) || criteria.length > MAX_CONTEXT_ITEMS) return null
   for (const item of criteria) if (typeof item !== 'string') return null
+  // Canonical-form binding: duplicate keys, non-canonical escapes,
+  // or ill-formed Unicode would make validated/approved/forwarded
+  // bytes diverge. Only the exact JSON.stringify(...,2) form the
+  // workspace preview produces is admitted.
+  const strings: string[] = [overview, ...criteria]
+  for (const item of requirements) strings.push((item as {text:string}).text)
+  for (const item of flows) strings.push((item as {name:string}).name, (item as {steps:string}).steps)
+  if (strings.some((t) => !isWellFormed(t))) return null
+  if (JSON.stringify(parsed, null, 2) !== contextJson) return null
   return parsed as SpecContext
 }
 

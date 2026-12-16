@@ -93,14 +93,20 @@ export function SpecAssistant({
   const [approvalCode, setApprovalCode] = useState('')
   const [contextDigest, setContextDigest] = useState<string | null>(null)
   const [registerError, setRegisterError] = useState('')
-  const review = async () => {
+  const review = () => {
     setApprovalCode('')
     setContextDigest(null)
     setRegisterError('')
     retire()
-    const state = session.current?.review(planRef.current)
+    // Local-only: building/showing the preview sends nothing to
+    // the bridge. Registration is a separate explicit action.
+    session.current?.review(planRef.current)
     refresh()
+  }
+  const register = async () => {
+    const state = session.current?.state
     if (state?.phase !== 'preview' || !registerPreview) return
+    setRegisterError('')
     previewRequestId.current = state.preview.requestId
     const registered = await registerPreview({
       requestId: state.preview.requestId,
@@ -137,7 +143,18 @@ export function SpecAssistant({
         type="button"
         className="spec-assistant-toggle"
         aria-expanded={open}
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          if (open) {
+            // Collapse = close: retire preview, cancel in-flight.
+            retire()
+            if (session.current?.state.phase === 'sending') session.current.cancel()
+            else session.current?.reset()
+            setApprovalCode('')
+            setContextDigest(null)
+            refresh()
+          }
+          setOpen(!open)
+        }}
       >
         <Sparkles size={13} aria-hidden="true" />
         <span>Spec assistant (optional)</span>
@@ -175,7 +192,7 @@ export function SpecAssistant({
               </p>
               {state.phase === 'idle' && (
                 <div className="spec-assistant-actions">
-                  <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
+                  <button type="button" className="secondary-btn small-btn" onClick={review}>
                     Review context
                   </button>
                   <span>Builds the exact preview locally; sends nothing.</span>
@@ -188,8 +205,16 @@ export function SpecAssistant({
                     Only this allowlisted projection leaves the workspace.
                   </p>
                   <pre className="spec-assistant-context">{state.preview.contextJson}</pre>
+                  {!contextDigest && (
+                    <div className="spec-assistant-actions">
+                      <button type="button" className="secondary-btn small-btn" onClick={() => void register()}>
+                        Register with bridge
+                      </button>
+                      <span>Sends exactly this preview to your paired bridge for approval; nothing goes to the provider yet.</span>
+                    </div>
+                  )}
                   <p className="spec-assistant-note">
-                    The bridge terminal shows an approval link and a
+                    After registering, the bridge terminal shows an approval link and a
                     one-time code for exactly this preview
                     {contextDigest ? ` (sha256:${contextDigest.slice(0, 12)})` : ''}.
                     Open the link to inspect and approve the exact
@@ -257,7 +282,7 @@ export function SpecAssistant({
                     {SPEC_ASSISTANT_ERRORS[state.error]}
                   </p>
                   <div className="spec-assistant-actions">
-                    <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
+                    <button type="button" className="secondary-btn small-btn" onClick={review}>
                       Review context again
                     </button>
                   </div>
@@ -305,7 +330,7 @@ export function SpecAssistant({
                     </ul>
                   )}
                   <div className="spec-assistant-actions">
-                    <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
+                    <button type="button" className="secondary-btn small-btn" onClick={review}>
                       Review context again
                     </button>
                   </div>

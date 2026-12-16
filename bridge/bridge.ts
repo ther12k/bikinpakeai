@@ -2680,6 +2680,7 @@ export function createBridge(options: BridgeOptions) {
           !approval.approved ||
           approval.sessionToken !== sessionToken ||
           approval.contextDigest !== contextDigest ||
+          approval.contextJson !== body.contextJson ||
           approval.expiresAt <= Date.now()
         ) {
           if (approval && approval.expiresAt <= Date.now())

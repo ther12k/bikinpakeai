@@ -121,6 +121,13 @@ test('oversized blocks preview; strict context validation fails closed', () => {
     JSON.stringify({ overview: 'x', requirements: Array(201).fill({ text: 'a' }), flows: [], criteria: [] }),
   ])
     expect(validateSpecContext(bad)).toBeNull()
+  // Duplicate keys / ill-formed Unicode / non-canonical form:
+  // validated bytes must equal approved+forwarded bytes.
+  const canonical = JSON.stringify({ overview: 'x', requirements: [], flows: [], criteria: [] }, null, 2)
+  expect(validateSpecContext(canonical)).not.toBeNull()
+  expect(validateSpecContext(canonical.replace('"overview": "x"', '"overview": {},\n  "overview": "x"'))).toBeNull()
+  expect(validateSpecContext(canonical.replace('"x"', '"\\ud800"'))).toBeNull()
+  expect(validateSpecContext(JSON.stringify({ overview: 'x', requirements: [], flows: [], criteria: [] }))).toBeNull()
 })
 
 test('validation accepts empty/both gap forms; rejects malformed/duplicate/key-echo', () => {
@@ -570,7 +577,7 @@ test('bridge: approval bound to exact bytes — wrong code and swapped context r
         method: 'POST',
         body: JSON.stringify({
           ...approved,
-          contextJson: JSON.stringify({ overview: 'different', requirements: [], flows: [], criteria: [] }),
+          contextJson: JSON.stringify({ overview: 'different', requirements: [], flows: [], criteria: [] }, null, 2),
         }),
       })
       expect(swapped.status).toBe(403)
