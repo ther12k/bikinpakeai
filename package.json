@@ -10,7 +10,8 @@
     "build": "vite build",
     "preview": "vite preview",
     "bridge": "bun bridge/bridge.ts",
-    "e2e": "node examples/e2e/run.mjs"
+    "e2e": "node examples/e2e/run.mjs",
+    "mcp": "bun mcp/server.ts"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",
