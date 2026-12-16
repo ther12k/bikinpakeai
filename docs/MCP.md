@@ -1,0 +1,41 @@
+# bikinpakeai MCP — BYO harness + model
+
+Local stdio MCP server: `bun mcp/server.ts` (script: `bun run mcp`).
+Bind it to one project root and require a token in shared setups:
+
+```sh
+BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> bun run mcp
+```
+
+Client passes the token as `params.token` on `initialize`. The server
+is least-privilege: read-only status/handoff/result/evidence, routing
+label, and confirmation recording. It never dispatches, spends,
+deploys, or writes outside the bound root (append-only audit log
+`.bikinpakeai-mcp-audit.jsonl`, tool name + ok only, no secrets).
+Path/symlink escapes from the bound root are refused.
+
+## Routing (canonical, Rizky 2026-12-16)
+- Plan → Tasks detail: our model, Sol primary / GLM fallback labeled
+  (`plan_tasks_route`). No live generation call by this server;
+  manual planning remains default — no claim otherwise.
+- Design → Development → Testing: user's own harness + model or
+  Luna. `execution_confirm` requires explicit user `confirmed=true`
+  with scope/harness/model/steps/cost-risk; decline/cancel clears
+  confirmation, zero dispatch. Any change invalidates the fingerprint
+  (`execution_status` false) and requires re-confirmation.
+- Evidence labels stay separate: result = Agent reported; MCP read
+  does not establish Locally verified / GitHub observed / deployment.
+
+## BYO harness examples
+Any MCP client works; point it at the same command + env:
+- Claude Code: `claude mcp add bikinpakeai -- bun /path/bikinpakeai/mcp/server.ts`
+- Codex: add `[mcp_servers.bikinpakeai]` command `bun`, args
+  `["/path/bikinpakeai/mcp/server.ts"]`, env root+token in config.
+- Pi / OpenCode / ZCode / custom: stdio MCP, command `bun`,
+  args `["mcp/server.ts"]`, cwd = bikinpakeai checkout, env as above.
+Harness executes; bikinpakeai is the spec/evidence control plane.
+Result contract + evidence gates are identical for every harness;
+the user model is labeled honestly in confirmation/handoff.
+
+HOLDs: real-provider enablement (disposable-key smoke + operator
+approval), G8 external validation OPEN. No add-key UI.
