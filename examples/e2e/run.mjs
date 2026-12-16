@@ -256,6 +256,9 @@ try {
 
   await page.getByRole('button', { name: /refresh repo state/i }).click()
   await page.waitForTimeout(2000)
+  const enabledBefore = await writeBtn.isEnabled()
+    && await page.getByRole('button', { name: /copy agent prompt/i }).isEnabled()
+  record('Head drift invalidates consent', !enabledBefore, 'worker commit moved HEAD, dispatch disabled before accept')
   await page.getByRole('button', { name: /accept result/i }).click()
   await page.waitForTimeout(2200)
   panel = await page.locator('.bridge-panel').innerText()
@@ -264,6 +267,7 @@ try {
   const allDisabled = await writeBtn.isDisabled()
     && await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled()
     && await page.getByRole('button', { name: /download handoff\.md/i }).isDisabled()
+    && await page.getByRole('button', { name: /download bikinpakeai-handoff/i }).isDisabled()
   record('Consent ends at acceptance', allDisabled, 'copy/download/write disabled after result accepted until new confirmation')
 
   // Locally verified runner

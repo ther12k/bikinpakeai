@@ -229,7 +229,7 @@ export function DevelopmentWorkspace({
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
+    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · status ${boardTasks.map((t)=>t.status).join(',')}/${tasks.map((t)=>t?'1':'0').join('')} · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
     steps: normalizeSteps(execSteps),
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'
@@ -340,7 +340,7 @@ export function DevelopmentWorkspace({
   // The persisted record includes repositoryId + baseCommit observed
   // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
-    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
@@ -380,7 +380,7 @@ export function DevelopmentWorkspace({
     }
   }
   const exportHandoff = (format: 'markdown' | 'json') => {
-    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
@@ -405,7 +405,7 @@ export function DevelopmentWorkspace({
   // existing digests), write only on the confirm click. The bridge
   // capability is operator-authorized; manual download stays above.
   const prepareWrite = () => {
-    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     setWriteError('')
     if (!bridge.repo?.capabilities?.handoffWrite) {
       setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
