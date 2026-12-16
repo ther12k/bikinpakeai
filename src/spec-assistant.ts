@@ -326,6 +326,10 @@ export type SpecSessionState =
 export type SpecTransport = (input: {
   requestId: string
   contextJson: string
+  /** One-time code printed only in the bridge terminal, bound to
+   * the exact preview digest/account/session (bridge-owned
+   * approval; a client-asserted flag is not consent proof). */
+  approvalCode: string
   signal: AbortSignal
 }) => Promise<
   | { ok: true; proposals: unknown }
@@ -370,6 +374,7 @@ export class SpecAssistantSession {
   async send(
     plan: ProjectPlan,
     transport: SpecTransport,
+    approvalCode: string,
   ): Promise<SpecSessionState> {
     if (this.state.phase !== 'preview') return this.state
     if (JSON.stringify(plan) !== this.#expectedFingerprint) {
@@ -384,7 +389,7 @@ export class SpecAssistantSession {
     this.state = { phase: 'sending' }
     let result: Awaited<ReturnType<SpecTransport>>
     try {
-      result = await transport({ requestId, contextJson, signal: abort.signal })
+      result = await transport({ requestId, contextJson, approvalCode, signal: abort.signal })
     } catch {
       result = { ok: false, error: abort.signal.aborted ? 'cancelled' : 'network' }
     }

@@ -400,6 +400,7 @@ export function PlanningWorkspace({
             plan={plan}
             onChange={onChange}
             transport={bridge.repo ? bridge.proposeSpec : null}
+            registerPreview={bridge.repo ? bridge.registerSpecPreview : null}
             enabled={Boolean(bridge.repo?.capabilities?.specAssistant)}
             account={bridge.repo?.capabilities?.specAssistantAccount ?? null}
             model={bridge.repo?.capabilities?.specAssistantModel ?? null}

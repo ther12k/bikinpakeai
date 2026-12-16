@@ -324,8 +324,8 @@ not confer trust.
 
 Off by default. `--spec-assistant-account <label>` +
 `BIKINPAKEAI_OPENAI_API_KEY` (env only, capture-then-delete)
-enables `POST /api/spec-assistant/propose` for the paired
-workspace: exact previewed context only, fixed provider
+enables `POST /api/spec-assistant/preview` + `/propose` + `/cancel` for the paired
+workspace: exact previewed context only, one-time terminal approval code bound to context digest/account/session, fixed provider
 endpoint/model/prompt/schema in the bridge, one in-flight,
 duplicate requestIds refused, per-process cap + rate limit,
 metadata-only logging, proposals advisory only. No add-key UI

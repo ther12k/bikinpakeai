@@ -82,12 +82,12 @@ test('consent: nothing sent on review; one explicit send is one transport call',
   expect(session.review(plan, 'req-consent-1').phase).toBe('preview')
   expect(calls.length).toBe(0)
   const [first] = await Promise.all([
-    session.send(plan, transport),
-    session.send(plan, transport),
+    session.send(plan, transport, '123456'),
+    session.send(plan, transport, '123456'),
   ])
   expect(first.phase).toBe('results')
   expect(calls.length).toBe(1)
-  await session.send(plan, transport)
+  await session.send(plan, transport, '123456')
   expect(calls.length).toBe(1)
 })
 
@@ -180,7 +180,7 @@ test('proposals never mutate plan; reject/acknowledge no-ops; accept appends one
   const before = JSON.stringify(plan)
   const session = new SpecAssistantSession()
   session.review(plan, 'req-accept-1')
-  expect((await session.send(plan, okTransport().transport)).phase).toBe('results')
+  expect((await session.send(plan, okTransport().transport, '123456')).phase).toBe('results')
   expect(JSON.stringify(plan)).toBe(before)
   const next = session.accept('gap-0', plan)
   if (!next) throw new Error('expected appended plan')
@@ -202,7 +202,7 @@ test('proposals never mutate plan; reject/acknowledge no-ops; accept appends one
 test('accept fingerprint boundary; cancel/reset/edit discard late responses', async () => {
   const session = new SpecAssistantSession()
   session.review(plan, 'req-stale-01')
-  await session.send(plan, okTransport().transport)
+  await session.send(plan, okTransport().transport, '123456')
   expect(session.accept('gap-0', { ...plan, overview: 'edited elsewhere' })).toBeNull()
   expect(session.state).toEqual({ phase: 'error', error: 'stale' })
   const lateTransport = () => {
@@ -212,19 +212,19 @@ test('accept fingerprint boundary; cancel/reset/edit discard late responses', as
   }
   {
     const late = lateTransport(); const s = new SpecAssistantSession()
-    s.review(plan, 'req-cancel-1'); const sending = s.send(plan, late.transport)
+    s.review(plan, 'req-cancel-1'); const sending = s.send(plan, late.transport, '123456')
     s.cancel(); late.resolve()
     expect(await sending).toEqual({ phase: 'error', error: 'cancelled' })
   }
   {
     const late = lateTransport(); const s = new SpecAssistantSession()
-    s.review(plan, 'req-reset-01'); const sending = s.send(plan, late.transport)
+    s.review(plan, 'req-reset-01'); const sending = s.send(plan, late.transport, '123456')
     s.reset(); late.resolve(); await sending
     expect(s.state).toEqual({ phase: 'idle' })
   }
   {
     const late = lateTransport(); const s = new SpecAssistantSession()
-    s.review(plan, 'req-edit-001'); const sending = s.send(plan, late.transport)
+    s.review(plan, 'req-edit-001'); const sending = s.send(plan, late.transport, '123456')
     s.planChanged({ ...plan, overview: 'edited' }); late.resolve(); await sending
     expect(s.state).toEqual({ phase: 'error', error: 'stale' })
   }
@@ -248,7 +248,7 @@ test('no add-key UI, no browser-direct transport in workspace sources', () => {
 test('key never reaches snapshot/export/session surfaces; client touches no storage/log', async () => {
   const session = new SpecAssistantSession()
   session.review(plan, 'req-snapshot1')
-  await session.send(plan, okTransport().transport)
+  await session.send(plan, okTransport().transport, '123456')
   const next = session.accept('gap-0', plan)
   if (!next) throw new Error('expected appended plan')
   expect(JSON.stringify(session)).not.toContain(KEY)
@@ -286,7 +286,11 @@ function makeRepo() {
   return dir
 }
 async function pairedBridge(options: Parameters<typeof createBridge>[0]) {
-  const bridge = createBridge({ port: 0, pairingCode: '123456', ...options })
+  const logs: string[] = []
+  const bridge = createBridge({
+    port: 0, pairingCode: '123456', ...options,
+    log: (line: string) => { logs.push(line); options.log?.(line) },
+  })
   const base = `http://127.0.0.1:${bridge.server.port}`
   const pair = await fetch(`${base}/api/pair`, {
     method: 'POST',
@@ -302,12 +306,35 @@ async function pairedBridge(options: Parameters<typeof createBridge>[0]) {
         authorization: `Bearer ${body.token}`, ...(init.headers ?? {}),
       },
     })
-  return { bridge, token: body.token as string, pairBody: body, call }
+  return { bridge, token: body.token as string, pairBody: body, call, logs }
 }
 const previewBody = (requestId: string, extra: Record<string, unknown> = {}) => {
   const preview = buildSpecPreview(plan, requestId)
   if (!preview.ok) throw new Error('preview')
   return JSON.stringify({ confirmed: true, requestId, contextJson: preview.preview.contextJson, ...extra })
+}
+async function approvedBody(
+  ctx: Awaited<ReturnType<typeof pairedBridge>>,
+  requestId: string,
+  extra: Record<string, unknown> = {},
+) {
+  const preview = buildSpecPreview(plan, requestId)
+  if (!preview.ok) throw new Error('preview')
+  const reg = await ctx.call('/api/spec-assistant/preview', {
+    method: 'POST',
+    body: JSON.stringify({ requestId, contextJson: preview.preview.contextJson }),
+  })
+  if (reg.status !== 200) throw new Error(`preview register ${reg.status}`)
+  const regBody = await reg.json()
+  expect(regBody.contextDigest).toMatch(/^[0-9a-f]{64}$/)
+  expect(JSON.stringify(regBody)).not.toMatch(/approval code/i)
+  const line = [...ctx.logs].reverse().find((l) => l.includes('Spec review approval code:'))
+  const code = line?.match(/approval code: (\d{6})/)?.[1]
+  if (!code) throw new Error('no approval code in bridge log')
+  return JSON.stringify({
+    confirmed: true, requestId,
+    contextJson: preview.preview.contextJson, approvalCode: code, ...extra,
+  })
 }
 const enabledOptions = (dir: string, fetchFn: typeof fetch, extra = {}) => ({
   repo: dir, specAssistantAccount: 'operator-acct', specAssistantKey: KEY,
@@ -337,14 +364,16 @@ test('bridge: exact preview forwarded, key only in provider auth, replay refused
   const dir = makeRepo(); const logs: string[] = []
   const { calls, fetchFn } = mockFetch(() => new Response(providerBody(validContent), { status: 200 }))
   try {
-    const { bridge, call, pairBody } = await pairedBridge(
+    const ctx = await pairedBridge(
       enabledOptions(dir, fetchFn, { log: (line: string) => logs.push(line) }),
     )
+    const { bridge, call, pairBody } = ctx
     try {
       expect(pairBody.repo.capabilities.specAssistant).toBe(true)
       expect(pairBody.repo.capabilities.specAssistantAccount).toBe('operator-acct')
       expect(JSON.stringify(pairBody)).not.toContain(KEY)
-      const res = await call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-bridge-01') })
+      const approved = await approvedBody(ctx, 'req-bridge-01')
+      const res = await call('/api/spec-assistant/propose', { method: 'POST', body: approved })
       expect(res.status).toBe(200)
       const body = await res.json()
       expect(body.account).toBe('operator-acct')
@@ -358,9 +387,18 @@ test('bridge: exact preview forwarded, key only in provider auth, replay refused
       expect(String(calls[0].init.body)).not.toContain(KEY)
       expect(logs.join('\n')).not.toContain(KEY)
       expect(logs.join('\n')).not.toContain('Inventory for a small shop')
-      const replay = await call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-bridge-01') })
-      expect(replay.status).toBe(409)
-      expect((await replay.json()).code).toBe('duplicate')
+      const replay = await call('/api/spec-assistant/propose', { method: 'POST', body: approved })
+      expect(replay.status).toBe(403)
+      expect(calls.length).toBe(1)
+      // Unapproved payload (no bridge registration) is refused.
+      const unapproved = await call('/api/spec-assistant/propose', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmed: true, requestId: 'req-unapproved1',
+          contextJson: preview.preview.contextJson, approvalCode: '000000',
+        }),
+      })
+      expect(unapproved.status).toBe(403)
       expect(calls.length).toBe(1)
     } finally { bridge.stop() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
@@ -373,13 +411,13 @@ test('bridge: strict fields, invalid context, key-in-context refused pre-dispatc
     const { bridge, call } = await pairedBridge(enabledOptions(dir, fetchFn))
     try {
       for (const body of [
-        previewBody('req-strict-01', { apiKey: 'x' }),
-        previewBody('req-strict-02', { model: 'other' }),
-        previewBody('req-strict-03', { endpoint: 'https://evil.example' }),
-        JSON.stringify({ confirmed: false, requestId: 'req-strict-04', contextJson: '{}' }),
-        JSON.stringify({ confirmed: true, requestId: 'bad id', contextJson: '{}' }),
-        JSON.stringify({ confirmed: true, requestId: 'req-strict-05', contextJson: JSON.stringify({ overview: KEY, requirements: [], flows: [], criteria: [] }) }),
-        JSON.stringify({ confirmed: true, requestId: 'req-strict-06', contextJson: JSON.stringify({ overview: 'x', requirements: [], flows: [], criteria: [], repo: 'secret' }) }),
+        previewBody('req-strict-01', { apiKey: 'x', approvalCode: '123456' }),
+        previewBody('req-strict-02', { model: 'other', approvalCode: '123456' }),
+        previewBody('req-strict-03', { endpoint: 'https://evil.example', approvalCode: '123456' }),
+        JSON.stringify({ confirmed: false, requestId: 'req-strict-04', contextJson: '{}', approvalCode: '123456' }),
+        JSON.stringify({ confirmed: true, requestId: 'bad id', contextJson: '{}', approvalCode: '123456' }),
+        JSON.stringify({ confirmed: true, requestId: 'req-strict-05', contextJson: JSON.stringify({ overview: KEY, requirements: [], flows: [], criteria: [] }), approvalCode: '123456' }),
+        JSON.stringify({ confirmed: true, requestId: 'req-strict-06', contextJson: JSON.stringify({ overview: 'x', requirements: [], flows: [], criteria: [], repo: 'secret' }), approvalCode: '123456' }),
       ]) {
         const res = await call('/api/spec-assistant/propose', { method: 'POST', body })
         expect(res.status).toBe(400)
@@ -399,21 +437,23 @@ test('bridge: concurrent duplicate = one dispatch; budget bounds spend', async (
     return new Response(providerBody(validContent), { status: 200 })
   })
   try {
-    const { bridge, call } = await pairedBridge(enabledOptions(dir, fetchFn, { specAssistantMaxRequests: 1 }))
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn, { specAssistantMaxRequests: 1 }))
+    const { bridge, call } = ctx
     try {
-      const first = call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-concurrent1') })
+      const approved = await approvedBody(ctx, 'req-concurrent1')
+      const first = call('/api/spec-assistant/propose', { method: 'POST', body: approved })
       // Wait until the first request actually dispatched upstream,
       // so ordering does not depend on scheduler timing under load.
       for (let i = 0; i < 100 && calls.length === 0; i++)
         await new Promise((res) => setTimeout(res, 20))
       expect(calls.length).toBe(1)
-      const second = await call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-concurrent1') })
+      const second = await call('/api/spec-assistant/propose', { method: 'POST', body: approved })
       expect(second.status).toBe(409)
       expect((await second.json()).code).toBe('busy')
       release()
       expect((await first).status).toBe(200)
       expect(calls.length).toBe(1)
-      const over = await call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-budget-01') })
+      const over = await call('/api/spec-assistant/propose', { method: 'POST', body: await approvedBody(ctx, 'req-budget-01') })
       expect(over.status).toBe(429)
       expect((await over.json()).code).toBe('budget')
       expect(calls.length).toBe(1)
@@ -427,7 +467,7 @@ test('bridge: provider error never echoed; disconnect mid-flight issues nothing'
     const failing = mockFetch(() => new Response(`{"error":"echo ${KEY} Inventory"}`, { status: 401 }))
     const a = await pairedBridge(enabledOptions(dir, failing.fetchFn))
     try {
-      const res = await a.call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-error-001') })
+      const res = await a.call('/api/spec-assistant/propose', { method: 'POST', body: await approvedBody(a, 'req-error-001') })
       expect(res.status).toBe(502)
       const text = JSON.stringify(await res.json())
       expect(text).not.toContain(KEY)
@@ -445,7 +485,7 @@ test('bridge: provider error never echoed; disconnect mid-flight issues nothing'
     })
     const b = await pairedBridge(enabledOptions(dir, hanging.fetchFn))
     try {
-      const pending = b.call('/api/spec-assistant/propose', { method: 'POST', body: previewBody('req-disconnect1') })
+      const pending = b.call('/api/spec-assistant/propose', { method: 'POST', body: await approvedBody(b, 'req-disconnect1') })
       await new Promise((res) => setTimeout(res, 50))
       await b.call('/api/disconnect', { method: 'POST', body: '{}' })
       release()
@@ -453,5 +493,79 @@ test('bridge: provider error never echoed; disconnect mid-flight issues nothing'
       expect(res.status).toBe(401)
       expect(JSON.stringify(await res.json())).not.toContain('Stock count')
     } finally { b.bridge.stop() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('bridge: cancel propagates without unpairing, slot releases, no late result', async () => {
+  const dir = makeRepo()
+  let release!: () => void
+  const gate = new Promise<void>((res) => { release = res })
+  let mode: 'hang' | 'ok' = 'hang'
+  const { calls, fetchFn } = mockFetch(async (call) => {
+    if (mode === 'hang') {
+      await Promise.race([
+        gate,
+        new Promise((_res, reject) => call.init.signal?.addEventListener('abort', () =>
+          reject(new DOMException('aborted', 'AbortError')))),
+      ])
+    }
+    return new Response(providerBody(validContent), { status: 200 })
+  })
+  try {
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn))
+    try {
+      const pending = ctx.call('/api/spec-assistant/propose', {
+        method: 'POST', body: await approvedBody(ctx, 'req-cancel-bridge1'),
+      })
+      for (let i = 0; i < 100 && calls.length === 0; i++)
+        await new Promise((res) => setTimeout(res, 20))
+      expect(calls.length).toBe(1)
+      const cancel = await ctx.call('/api/spec-assistant/cancel', {
+        method: 'POST', body: JSON.stringify({ requestId: 'req-cancel-bridge1' }),
+      })
+      expect(cancel.status).toBe(200)
+      release()
+      const res = await pending
+      expect(res.status).toBe(409)
+      expect((await res.json()).code).toBe('cancelled')
+      // Still paired; slot released for a fresh approved review.
+      mode = 'ok'
+      const next = await ctx.call('/api/spec-assistant/propose', {
+        method: 'POST', body: await approvedBody(ctx, 'req-after-cancel1'),
+      })
+      expect(next.status).toBe(200)
+      expect(calls.length).toBe(2)
+    } finally { ctx.bridge.stop() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('bridge: approval bound to exact bytes — wrong code and swapped context refused', async () => {
+  const dir = makeRepo()
+  const { calls, fetchFn } = mockFetch(() => new Response(providerBody(validContent), { status: 200 }))
+  try {
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn))
+    try {
+      const approved = JSON.parse(await approvedBody(ctx, 'req-bound-0001'))
+      const wrong = await ctx.call('/api/spec-assistant/propose', {
+        method: 'POST',
+        body: JSON.stringify({ ...approved, approvalCode: approved.approvalCode === '000000' ? '111111' : '000000' }),
+      })
+      expect(wrong.status).toBe(403)
+      const swapped = await ctx.call('/api/spec-assistant/propose', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...approved,
+          contextJson: JSON.stringify({ overview: 'different', requirements: [], flows: [], criteria: [] }),
+        }),
+      })
+      expect(swapped.status).toBe(403)
+      expect(calls.length).toBe(0)
+      // Correct code + exact bytes still works after failed attempts.
+      const ok = await ctx.call('/api/spec-assistant/propose', {
+        method: 'POST', body: JSON.stringify(approved),
+      })
+      expect(ok.status).toBe(200)
+      expect(calls.length).toBe(1)
+    } finally { ctx.bridge.stop() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })

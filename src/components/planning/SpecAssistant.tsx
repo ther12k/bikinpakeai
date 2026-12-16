@@ -26,6 +26,7 @@ export function SpecAssistant({
   plan,
   onChange,
   transport,
+  registerPreview,
   enabled,
   account,
   model,
@@ -33,6 +34,13 @@ export function SpecAssistant({
   plan: ProjectPlan
   onChange: (plan: ProjectPlan) => void
   transport: SpecTransport | null
+  registerPreview:
+    | ((input: { requestId: string; contextJson: string }) => Promise<{
+        ok: boolean
+        contextDigest?: string
+        error?: string
+      }>)
+    | null
   enabled: boolean
   account: string | null
   model: string | null
@@ -63,15 +71,34 @@ export function SpecAssistant({
 
   useEffect(() => () => session.current?.reset(), [])
 
-  const review = () => {
-    session.current?.review(planRef.current)
+  const [approvalCode, setApprovalCode] = useState('')
+  const [contextDigest, setContextDigest] = useState<string | null>(null)
+  const [registerError, setRegisterError] = useState('')
+  const review = async () => {
+    setApprovalCode('')
+    setContextDigest(null)
+    setRegisterError('')
+    const state = session.current?.review(planRef.current)
     refresh()
+    if (state?.phase !== 'preview' || !registerPreview) return
+    const registered = await registerPreview({
+      requestId: state.preview.requestId,
+      contextJson: state.preview.contextJson,
+    })
+    if (!registered.ok) {
+      setRegisterError(
+        'Could not register this preview with the bridge. Nothing was sent.',
+      )
+      return
+    }
+    setContextDigest(registered.contextDigest ?? null)
   }
   const send = async () => {
     if (!transport) return
-    const sending = session.current!.send(planRef.current, transport)
+    const sending = session.current!.send(planRef.current, transport, approvalCode.trim())
     refresh()
     await sending
+    setApprovalCode('')
     refresh()
   }
   const accept = (itemId: string) => {
@@ -124,7 +151,7 @@ export function SpecAssistant({
               </p>
               {state.phase === 'idle' && (
                 <div className="spec-assistant-actions">
-                  <button type="button" className="secondary-btn small-btn" onClick={review}>
+                  <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
                     Review context
                   </button>
                   <span>Builds the exact preview locally; sends nothing.</span>
@@ -137,8 +164,32 @@ export function SpecAssistant({
                     Only this allowlisted projection leaves the workspace.
                   </p>
                   <pre className="spec-assistant-context">{state.preview.contextJson}</pre>
+                  <p className="spec-assistant-note">
+                    The bridge printed a one-time approval code in its
+                    terminal for exactly this preview
+                    {contextDigest ? ` (sha256:${contextDigest.slice(0, 12)})` : ''}.
+                    Enter it to send — the code never appears in this app.
+                  </p>
+                  {registerError && (
+                    <p className="spec-assistant-error" role="alert">{registerError}</p>
+                  )}
                   <div className="spec-assistant-actions">
-                    <button type="button" className="primary-btn small-btn" onClick={() => void send()}>
+                    <label>
+                      Bridge approval code{' '}
+                      <input
+                        inputMode="numeric"
+                        autoComplete="one-time-code"
+                        value={approvalCode}
+                        onChange={(e) => setApprovalCode(e.target.value)}
+                        placeholder="6-digit code"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="primary-btn small-btn"
+                      disabled={!/^\d{6}$/.test(approvalCode.trim()) || !contextDigest}
+                      onClick={() => void send()}
+                    >
                       Send this context via bridge
                     </button>
                     <button
@@ -156,7 +207,11 @@ export function SpecAssistant({
               )}
               {state.phase === 'sending' && (
                 <div className="spec-assistant-actions" role="status">
-                  <span>Sending previewed context via bridge…</span>
+                  <span>
+                    Sending previewed context via bridge… Cancel asks the
+                    bridge to stop; provider work already accepted may
+                    still count.
+                  </span>
                   <button
                     type="button"
                     className="secondary-btn small-btn"
@@ -175,7 +230,7 @@ export function SpecAssistant({
                     {SPEC_ASSISTANT_ERRORS[state.error]}
                   </p>
                   <div className="spec-assistant-actions">
-                    <button type="button" className="secondary-btn small-btn" onClick={review}>
+                    <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
                       Review context again
                     </button>
                   </div>
@@ -223,7 +278,7 @@ export function SpecAssistant({
                     </ul>
                   )}
                   <div className="spec-assistant-actions">
-                    <button type="button" className="secondary-btn small-btn" onClick={review}>
+                    <button type="button" className="secondary-btn small-btn" onClick={() => void review()}>
                       Review context again
                     </button>
                   </div>

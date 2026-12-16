@@ -66,6 +66,8 @@ Add an opt-in assistant to **Planning**. It reviews a user-previewed subset of t
 
 ## 2. Provider and transport
 
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
+
 Use **OpenAI Chat Completions**, browser-direct:
 
 | Decision | Choice |
@@ -183,6 +185,8 @@ Before append, recheck that the result is current and the criterion is not alrea
 
 ## 5. Planning UX and key lifecycle
 
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
+
 Place a collapsed **Spec assistant (optional)** panel in Planning alongside the plan editor. It does not change the manual controls or stage progression.
 
 | State | What the user sees or can do |
@@ -253,6 +257,8 @@ For the App wiring test, use the available harness if it can mount Planning. If 
 
 ## 8. Implementation checklist
 
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
+
 - [ ] Verify the actual Planning step type, `updatePlan` wiring, and persistence/export test seams; smoke-test direct provider CORS before committing to the UI.
 - [ ] Implement the typed context projection, caps, frozen request, response schema, validator, and pure append helper with unit tests.
 - [ ] Implement bounded transport and the transient session controller; test consent, aborts, races, key clearing, and safe errors with mock fetch.
@@ -272,9 +278,15 @@ Implementation by Muse, attributed honestly.
   logs, snapshots, exports, or child processes — git/verify envs
   are allowlist-scrubbed). Missing either half = capability off;
   key without account binding refuses startup.
+- Bridge-owned approval (Dot PR #27 P2): registering the exact
+  preview at `POST /api/spec-assistant/preview` mints a one-time
+  6-digit code printed only in the bridge terminal, bound to the
+  context sha256 digest, account, and live pairing session
+  (5-minute expiry, 5 attempts, max 5 outstanding). A
+  client-asserted confirmed flag alone never dispatches.
 - Endpoint: `POST /api/spec-assistant/propose` on the paired,
   origin-bound bridge session. Body is exactly
-  `{confirmed:true, requestId, contextJson}` — strict key allowlist;
+  `{confirmed:true, requestId, contextJson, approvalCode}` — strict key allowlist;
   any key/account/model/endpoint/prompt field is refused.
   `contextJson` must validate as the exact allowlisted projection
   (12 KiB cap) and is forwarded byte-for-byte as the provider user
@@ -289,6 +301,10 @@ Implementation by Muse, attributed honestly.
   bounded provider response, stable error codes, raw provider
   bodies never read on error/returned/logged. Disconnect aborts
   upstream and no proposals issue to a changed session.
+  Cancel/close/edit propagates via `POST /api/spec-assistant/cancel`
+  (requestId-bound) to the bridge provider controller without
+  unpairing; the slot releases and no late result is issued, but
+  provider work already accepted may still count toward cost.
 - Client revalidates proposals before display; per-item
   accept/reject; accept checks the plan fingerprint at the
   mutation boundary and appends via normal `updatePlan`.

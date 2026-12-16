@@ -1147,3 +1147,22 @@
   text-transform: capitalize;
   color: #9787a8;
 }
+.spec-assistant-actions label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4c3a63;
+}
+.spec-assistant-actions input {
+  width: 110px;
+  padding: 6px 9px;
+  font-size: 11px;
+  border: 1px solid #ddd2ec;
+  border-radius: 8px;
+}
+.spec-assistant-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

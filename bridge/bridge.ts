@@ -1711,6 +1711,49 @@ export async function observeVercel(
   })
 }
 
+type BoundedBody =
+  | { ok: true; raw: string }
+  | { ok: false; status: number; code: string; error: string }
+
+/** Bounded request-body read with deadline; never unbounded. */
+async function readBoundedBody(req: Request, wireCap: number): Promise<BoundedBody> {
+  let raw = ''
+  if (!req.body) return { ok: true, raw }
+  const reader = req.body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  const deadline = Date.now() + 5_000
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 408, code: 'timeout', error: 'request body read timed out' }
+    }
+    let raceTimer: ReturnType<typeof setTimeout> | undefined
+    const read = await Promise.race([
+      reader.read(),
+      new Promise<null>((resolveRace) => {
+        raceTimer = setTimeout(() => resolveRace(null), remaining)
+      }),
+    ])
+    if (raceTimer) clearTimeout(raceTimer)
+    if (read === null) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 408, code: 'timeout', error: 'request body read timed out' }
+    }
+    const { done, value } = read
+    if (done) break
+    total += value.byteLength
+    if (total > wireCap) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 413, code: 'too-large', error: 'request body too large' }
+    }
+    raw += decoder.decode(value, { stream: true })
+  }
+  raw += decoder.decode()
+  return { ok: true, raw }
+}
+
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
   const verifyCommands = validateVerifyCommands(options.verifyCommands)
@@ -1823,7 +1866,20 @@ export function createBridge(options: BridgeOptions) {
   // (restarting the bridge is the operator's explicit reset).
   let specInFlight = false
   let specAbort: AbortController | null = null
+  let specActiveRequestId: string | null = null
   const specRequestIds = new Set<string>()
+  // Bridge-owned approval (Dot PR #27 P2): a client-asserted
+  // confirmed flag is not proof of preview approval at the paid
+  // boundary. Registering a preview mints a one-time code printed
+  // only in this terminal, bound to the exact context digest,
+  // account, and live pairing session; propose must present it.
+  const specApprovals = new Map<string, {
+    code: string
+    contextDigest: string
+    sessionToken: string
+    expiresAt: number
+    attempts: number
+  }>()
   let specDispatches = 0
   let specLastDispatchAt = 0
   // Result watching (slice 2): fs.watch on the repo root, filtered to
@@ -2379,7 +2435,12 @@ export function createBridge(options: BridgeOptions) {
           vercelInFlight = false
         }
       }
-      if (req.method === 'POST' && url.pathname === '/api/spec-assistant/propose') {
+      if (
+        req.method === 'POST' &&
+        (url.pathname === '/api/spec-assistant/preview' ||
+          url.pathname === '/api/spec-assistant/propose' ||
+          url.pathname === '/api/spec-assistant/cancel')
+      ) {
         // Separate capability: pairing/token/origin are necessary
         // but never sufficient — the operator must have bound a
         // specific account + provider key at startup. The workspace
@@ -2390,114 +2451,150 @@ export function createBridge(options: BridgeOptions) {
             { code: 'not-enabled', error: 'spec assistant is not enabled on this bridge (restart with --spec-assistant-account <label> and BIKINPAKEAI_OPENAI_API_KEY set); manual planning still works' },
             403, origin,
           )
-        // Reserve the slot synchronously, before any await, so two
-        // concurrent requests cannot both dispatch (double spend).
-        if (specInFlight)
-          return json({ code: 'busy', error: 'a spec review is already running' }, 409, origin)
-        specInFlight = true
         const sessionToken = token
         const sessionOrigin = pairedOrigin
+        const sessionAlive = () =>
+          Boolean(token) && token === sessionToken &&
+          pairedOrigin === sessionOrigin && origin === pairedOrigin &&
+          safeEqual(auth, `Bearer ${token}`)
+        // Wire cap accounts for worst-case JSON escaping of a
+        // max-size context string.
+        const bounded = await readBoundedBody(req, 80 * 1024)
+        if (!bounded.ok)
+          return json({ code: bounded.code, error: bounded.error }, bounded.status, origin)
+        if (!sessionAlive())
+          return json(
+            { code: 'cancelled', error: 'session changed during spec review; nothing sent' },
+            401, origin,
+          )
+        let body: Record<string, unknown> | null = null
+        try {
+          body = JSON.parse(bounded.raw) as Record<string, unknown>
+        } catch {
+          return json({ code: 'invalid-context', error: 'spec review requires a JSON body' }, 400, origin)
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return json({ code: 'invalid-context', error: 'spec review requires a JSON object body' }, 400, origin)
+
+        if (url.pathname === '/api/spec-assistant/cancel') {
+          if (
+            Object.keys(body).some((k) => k !== 'requestId') ||
+            !isSpecRequestId(body.requestId)
+          )
+            return json({ code: 'invalid-context', error: 'cancel requires a requestId only' }, 400, origin)
+          if (!specInFlight || specActiveRequestId !== body.requestId || !specAbort)
+            return json({ code: 'busy', error: 'no such spec review is running' }, 409, origin)
+          specAbort.abort()
+          return json({ ok: true, cancelling: true }, 200, origin)
+        }
+
+        const isPreview = url.pathname === '/api/spec-assistant/preview'
+        const allowedKeys = new Set(
+          isPreview
+            ? ['requestId', 'contextJson']
+            : ['confirmed', 'requestId', 'contextJson', 'approvalCode'],
+        )
+        if (
+          Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+          (!isPreview && body.confirmed !== true) ||
+          !isSpecRequestId(body.requestId) ||
+          typeof body.contextJson !== 'string' ||
+          (!isPreview && typeof body.approvalCode !== 'string')
+        )
+          return json(
+            { code: 'invalid-context', error: 'spec review requires a requestId and the exact previewed context only' },
+            400, origin,
+          )
+        const context = validateSpecContext(body.contextJson)
+        if (!context)
+          return json(
+            { code: 'invalid-context', error: 'previewed context is not a valid allowlisted plan projection' },
+            400, origin,
+          )
+        // Defense in depth: the operator key must never ride out
+        // inside user context.
+        if (specKey && body.contextJson.includes(specKey))
+          return json(
+            { code: 'invalid-context', error: 'previewed context cannot be sent' },
+            400, origin,
+          )
+        const contextDigest = createHash('sha256').update(body.contextJson).digest('hex')
+
+        if (isPreview) {
+          if (specRequestIds.has(body.requestId) || specApprovals.has(body.requestId))
+            return json({ code: 'duplicate', error: 'that spec review was already registered' }, 409, origin)
+          // Bound outstanding approvals; expired ones are pruned.
+          const now = Date.now()
+          for (const [id, approval] of specApprovals)
+            if (approval.expiresAt <= now) specApprovals.delete(id)
+          if (specApprovals.size >= 5)
+            return json({ code: 'busy', error: 'too many pending spec review approvals' }, 409, origin)
+          const code = String(randomBytes(3).readUIntBE(0, 3) % 1_000_000).padStart(6, '0')
+          const expiresAt = now + 5 * 60_000
+          specApprovals.set(body.requestId, {
+            code,
+            contextDigest,
+            sessionToken: sessionToken!,
+            expiresAt,
+            attempts: 0,
+          })
+          log(
+            `Spec review approval code: ${code} (account ${specAccount}, context sha256:${contextDigest.slice(0, 12)}, expires in 5 minutes) — enter it in the workspace to send exactly this preview.`,
+          )
+          return json(
+            { requestId: body.requestId, contextDigest, expiresAt: new Date(expiresAt).toISOString() },
+            200, origin,
+          )
+        }
+
+        // Propose: reserve the slot synchronously from here — no
+        // await between the busy check and dispatch bookkeeping
+        // except the provider call itself.
+        if (specInFlight)
+          return json({ code: 'busy', error: 'a spec review is already running' }, 409, origin)
+        const approval = specApprovals.get(body.requestId)
+        if (
+          !approval ||
+          approval.sessionToken !== sessionToken ||
+          approval.contextDigest !== contextDigest ||
+          approval.expiresAt <= Date.now()
+        ) {
+          if (approval && approval.expiresAt <= Date.now())
+            specApprovals.delete(body.requestId)
+          return json(
+            { code: 'invalid-context', error: 'no live bridge approval for exactly this preview; review again' },
+            403, origin,
+          )
+        }
+        if (!safeEqual(body.approvalCode as string, approval.code)) {
+          approval.attempts++
+          if (approval.attempts >= 5) specApprovals.delete(body.requestId)
+          return json(
+            { code: 'invalid-context', error: 'approval code does not match the bridge terminal code' },
+            403, origin,
+          )
+        }
+        // Approval is one-time: consumed before dispatch, even on
+        // provider failure/timeout.
+        specApprovals.delete(body.requestId)
+        if (specRequestIds.has(body.requestId))
+          return json({ code: 'duplicate', error: 'that spec review was already sent' }, 409, origin)
+        if (specDispatches >= specLimits.maxRequests)
+          return json(
+            { code: 'budget', error: 'spec review limit for this bridge process is reached; restart the bridge or plan manually' },
+            429, origin,
+          )
+        const now = Date.now()
+        if (now - specLastDispatchAt < specLimits.minIntervalMs)
+          return json({ code: 'rate-limited', error: 'spec reviews are rate limited; try again shortly' }, 429, origin)
+        specRequestIds.add(body.requestId)
+        specDispatches++
+        specLastDispatchAt = now
+        specInFlight = true
+        specActiveRequestId = body.requestId
         const abort = new AbortController()
         specAbort = abort
         try {
-          // Bounded body read before parsing. Wire cap accounts for
-          // worst-case JSON escaping of a max-size context string.
-          const wireCap = 80 * 1024
-          let raw = ''
-          if (req.body) {
-            const reader = req.body.getReader()
-            const decoder = new TextDecoder()
-            let total = 0
-            const deadline = Date.now() + 5_000
-            for (;;) {
-              const remaining = deadline - Date.now()
-              if (remaining <= 0) {
-                await reader.cancel().catch(() => {})
-                return json({ code: 'timeout', error: 'spec review request body read timed out' }, 408, origin)
-              }
-              let raceTimer: ReturnType<typeof setTimeout> | undefined
-              const read = await Promise.race([
-                reader.read(),
-                new Promise<null>((resolveRace) => {
-                  raceTimer = setTimeout(() => resolveRace(null), remaining)
-                }),
-              ])
-              if (raceTimer) clearTimeout(raceTimer)
-              if (read === null) {
-                await reader.cancel().catch(() => {})
-                return json({ code: 'timeout', error: 'spec review request body read timed out' }, 408, origin)
-              }
-              const { done, value } = read
-              if (done) break
-              total += value.byteLength
-              if (total > wireCap) {
-                await reader.cancel().catch(() => {})
-                return json({ code: 'too-large', error: 'spec review request body too large' }, 413, origin)
-              }
-              raw += decoder.decode(value, { stream: true })
-            }
-            raw += decoder.decode()
-          }
-          // Revalidate the session after the await, before dispatch.
-          if (
-            !token || token !== sessionToken ||
-            pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
-            !safeEqual(auth, `Bearer ${token}`)
-          )
-            return json(
-              { code: 'cancelled', error: 'session changed during spec review; nothing sent' },
-              401, origin,
-            )
-          let body: Record<string, unknown> | null = null
-          try {
-            body = JSON.parse(raw) as Record<string, unknown>
-          } catch {
-            return json({ code: 'invalid-context', error: 'spec review requires a JSON body' }, 400, origin)
-          }
-          // Strict key allowlist: confirmed + requestId + the exact
-          // previewed context only. Any key/account/model/endpoint/
-          // prompt field is refused outright, not ignored.
-          const allowedKeys = new Set(['confirmed', 'requestId', 'contextJson'])
-          if (
-            !body || typeof body !== 'object' || Array.isArray(body) ||
-            Object.keys(body).some((k) => !allowedKeys.has(k)) ||
-            body.confirmed !== true ||
-            !isSpecRequestId(body.requestId) ||
-            typeof body.contextJson !== 'string'
-          )
-            return json(
-              { code: 'invalid-context', error: 'spec review requires explicit confirmation, a requestId, and the exact previewed context only' },
-              400, origin,
-            )
-          const context = validateSpecContext(body.contextJson)
-          if (!context)
-            return json(
-              { code: 'invalid-context', error: 'previewed context is not a valid allowlisted plan projection' },
-              400, origin,
-            )
-          // Defense in depth: the operator key must never ride out
-          // inside user context (it is never shown to the workspace,
-          // so this only fires on a poisoned draft).
-          if (specKey && body.contextJson.includes(specKey))
-            return json(
-              { code: 'invalid-context', error: 'previewed context cannot be sent' },
-              400, origin,
-            )
-          // Claim the requestId before dispatch: replay (even after
-          // failure/timeout) never triggers a second upstream call.
-          if (specRequestIds.has(body.requestId))
-            return json({ code: 'duplicate', error: 'that spec review was already sent' }, 409, origin)
-          if (specDispatches >= specLimits.maxRequests)
-            return json(
-              { code: 'budget', error: 'spec review limit for this bridge process is reached; restart the bridge or plan manually' },
-              429, origin,
-            )
-          const now = Date.now()
-          if (now - specLastDispatchAt < specLimits.minIntervalMs)
-            return json({ code: 'rate-limited', error: 'spec reviews are rate limited; try again shortly' }, 429, origin)
-          specRequestIds.add(body.requestId)
-          specDispatches++
-          specLastDispatchAt = now
           const result = await fetchSpecProposals({
             contextJson: body.contextJson,
             apiKey: specKey,
@@ -2506,12 +2603,7 @@ export function createBridge(options: BridgeOptions) {
             signal: abort.signal,
             timeoutMs: specLimits.timeoutMs,
           })
-          // Session changed mid-flight (disconnect aborts upstream):
-          // no proposals to a different session.
-          if (
-            !token || token !== sessionToken ||
-            pairedOrigin !== sessionOrigin || origin !== pairedOrigin
-          )
+          if (!sessionAlive())
             return json(
               { code: 'cancelled', error: 'session changed during spec review; no proposals issued' },
               401, origin,
@@ -2520,13 +2612,12 @@ export function createBridge(options: BridgeOptions) {
           log(`Spec review ${result.ok ? 'ok' : result.error} (account ${specAccount})`)
           if (!result.ok) {
             const status =
-              result.error === 'unauthorized' || result.error === 'rejected' ||
-              result.error === 'unavailable' || result.error === 'network'
-                ? 502
-                : result.error === 'timeout'
-                  ? 504
-                  : result.error === 'rate-limited'
-                    ? 429
+              result.error === 'timeout'
+                ? 504
+                : result.error === 'rate-limited'
+                  ? 429
+                  : result.error === 'cancelled'
+                    ? 409
                     : 502
             return json({ code: result.error, error: 'spec review failed; nothing was changed' }, status, origin)
           }
@@ -2543,6 +2634,7 @@ export function createBridge(options: BridgeOptions) {
           )
         } finally {
           specInFlight = false
+          specActiveRequestId = null
           if (specAbort === abort) specAbort = null
         }
       }
@@ -2550,6 +2642,7 @@ export function createBridge(options: BridgeOptions) {
         activeVerify?.cancel()
         specAbort?.abort()
         specRequestIds.clear()
+        specApprovals.clear()
         token = null
         pairedOrigin = null
         sessionId = null
