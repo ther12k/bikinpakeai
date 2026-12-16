@@ -82,3 +82,15 @@ export function dispatchConfirmed<T>(
   if (!isExecutionConfirmed(confirmation, req)) return { dispatched: false }
   return { dispatched: true, value: dispatch() }
 }
+
+/** run-<uuid> without assuming crypto.randomUUID (plain-HTTP LAN). */
+export function newRunId(): string {
+  const c = globalThis.crypto as Crypto | undefined
+  if (c?.randomUUID) return `run-${c.randomUUID()}`
+  const hex = (n: number) => Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join('')
+  return `run-${hex(8)}-${hex(4)}-4${hex(3)}-${'89ab'[Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`
+}
+/** Normalize steps to canonical Design->Development->Testing order. */
+export function normalizeSteps(steps: ExecutionStep[]): ExecutionStep[] {
+  return EXECUTION_STEPS.filter((s) => steps.includes(s))
+}

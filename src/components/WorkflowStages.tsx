@@ -95,7 +95,7 @@ import {
 } from '../deployment-evidence'
 import type { VercelObservationBundle } from '../vercel-observation'
 import {
-  confirmExecution, isExecutionConfirmed,
+  confirmExecution, dispatchConfirmed, isExecutionConfirmed, newRunId, normalizeSteps,
   resolvePlanTasksModel, EXECUTION_STEPS,
   type ExecutionConfirmation, type ExecutionRequest, type ExecutionStep,
 } from '../routing'
@@ -207,7 +207,7 @@ export function DevelopmentWorkspace({
   const [execSteps, setExecSteps] = useState<ExecutionStep[]>([...EXECUTION_STEPS])
   const [execConfirmation, setExecConfirmation] = useState<ExecutionConfirmation | null>(null)
   const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
-  const [reservedRunId, setReservedRunId] = useState(() => `run-${crypto.randomUUID()}`)
+  const [reservedRunId, setReservedRunId] = useState(() => newRunId())
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
@@ -229,8 +229,8 @@ export function DevelopmentWorkspace({
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
-    steps: execSteps,
+    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
+    steps: normalizeSteps(execSteps),
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'
       : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
@@ -317,7 +317,7 @@ export function DevelopmentWorkspace({
     )
     // Gate both downloads on the contract: e.g. a board task id colliding
     // with a generated impl-* id would make the result file ambiguous.
-    if (execConfirmed && handoff.run.runId !== execRequest.runId) {
+    if (execConfirmed && (handoff.run.runId !== execRequest.runId || handoff.run.specDigest !== currentSpec.specDigest || !execConfirmation?.scope.includes(currentSpec.specDigest))) {
       notify('Handoff run does not match the confirmed run — re-confirm before dispatch; nothing was dispatched.')
       return null
     }
@@ -331,7 +331,7 @@ export function DevelopmentWorkspace({
   // The persisted record includes repositoryId + baseCommit observed
   // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
-    if (!execConfirmed) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
@@ -371,7 +371,7 @@ export function DevelopmentWorkspace({
     }
   }
   const exportHandoff = (format: 'markdown' | 'json') => {
-    if (!execConfirmed) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
@@ -396,7 +396,7 @@ export function DevelopmentWorkspace({
   // existing digests), write only on the confirm click. The bridge
   // capability is operator-authorized; manual download stays above.
   const prepareWrite = () => {
-    if (!execConfirmed) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     setWriteError('')
     if (!bridge.repo?.capabilities?.handoffWrite) {
       setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
@@ -615,7 +615,7 @@ export function DevelopmentWorkspace({
           {execConfirmed ? (
             <>
               <p className="handoff-note">Confirmed for this project, run and session.</p>
-              <button type="button" className="secondary-btn full-width" onClick={() => { setExecConfirmation(null); notify('Execution confirmation cancelled — nothing dispatched.') }}>
+              <button type="button" className="secondary-btn full-width" onClick={() => { setExecConfirmation(null); notify('Confirmation cancelled — future dispatch blocked until you confirm again; prior exports are not revoked.') }}>
                 Cancel confirmation
               </button>
             </>
@@ -624,7 +624,7 @@ export function DevelopmentWorkspace({
               type="button"
               className="secondary-btn full-width"
               disabled={!execRequest.model || execSteps.length === 0}
-              onClick={() => { try { const runId = `run-${crypto.randomUUID()}`; setReservedRunId(runId); setExecConfirmation(confirmExecution({ ...execRequest, runId })); notify('Execution confirmed for Design → Testing.') } catch (e) { notify(e instanceof Error ? e.message : 'Cannot confirm execution') } }}
+              onClick={() => { try { const runId = newRunId(); setReservedRunId(runId); setExecConfirmation(confirmExecution({ ...execRequest, runId })); notify('Execution confirmed for Design → Testing.') } catch (e) { notify(e instanceof Error ? e.message : 'Cannot confirm execution') } }}
             >
               Confirm Design → Testing with {execRequest.harness}
             </button>
