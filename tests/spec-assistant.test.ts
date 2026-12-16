@@ -674,3 +674,32 @@ test('bridge: late provider success after cancel discarded; cancel flood cannot 
     } finally { ctx.bridge.stop() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('bridge: cancel flood of unknown ids allocates nothing; startup failure leaks no listener', async () => {
+  const dir = makeRepo()
+  const { fetchFn } = mockFetch(() => new Response(providerBody(validContent), { status: 200 }))
+  try {
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn))
+    try {
+      for (let i = 0; i < 150; i++) {
+        const res = await ctx.call('/api/spec-assistant/cancel', {
+          method: 'POST', body: JSON.stringify({ requestId: `req-unknown-${i}000` }),
+        })
+        expect(res.status).toBe(409)
+      }
+      // Preview admission unaffected by the flood.
+      const body = await approvedBody(ctx, 'req-after-flood1')
+      const res = await ctx.call('/api/spec-assistant/propose', { method: 'POST', body })
+      expect(res.status).toBe(200)
+      // Occupied main port: createBridge throws, first bridge intact.
+      expect(() =>
+        createBridge({
+          repo: dir, port: ctx.bridge.server.port,
+          specAssistantAccount: 'operator-acct', specAssistantKey: KEY, log: () => {},
+        }),
+      ).toThrow()
+      const state = await ctx.call('/api/repo/state')
+      expect(state.status).toBe(200)
+    } finally { ctx.bridge.stop() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

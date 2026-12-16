@@ -2014,13 +2014,9 @@ export function createBridge(options: BridgeOptions) {
           : `<form method="post" action="/spec-approval/${approval.pageToken}/approve"><button type="submit">Approve exactly this context</button></form>`),
     )
   }
-  const approvalServer = specAccount
-    ? Bun.serve({
-        hostname: '127.0.0.1',
-        port: 0,
-        fetch: (req) => handleApprovalPage(req),
-      })
-    : null
+  // Started after the main listener (below) so a main-port
+  // startup failure cannot leak an approval listener (Dot P3).
+  let approvalServer: ReturnType<typeof Bun.serve> | null = null
 
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -2575,6 +2571,19 @@ export function createBridge(options: BridgeOptions) {
           // (body-read/validation), retire any approval, and abort
           // an active provider call. Already-accepted provider
           // work may still count toward cost.
+          // Admission bound (Dot PR #27 P2): cancellation state is
+          // allocated only for already-admitted work (live approval,
+          // active dispatch, or dispatched request). Unknown IDs
+          // allocate nothing, so cancel floods cannot grow state.
+          const admitted =
+            specApprovals.has(body.requestId) ||
+            specActiveRequestId === body.requestId ||
+            specRequestIds.has(body.requestId)
+          if (!admitted)
+            return json(
+              { code: 'busy', error: 'no such admitted spec review to cancel' },
+              409, origin,
+            )
           pruneSpecCancelled()
           specCancelled.set(body.requestId, Date.now() + 10 * 60_000)
           if (specActiveRequestId === body.requestId)
@@ -2775,6 +2784,20 @@ export function createBridge(options: BridgeOptions) {
       return json({ error: 'not found' }, 404, origin)
     },
   })
+
+  try {
+    approvalServer = specAccount
+      ? Bun.serve({
+          hostname: '127.0.0.1',
+          port: 0,
+          fetch: (req) => handleApprovalPage(req),
+        })
+      : null
+  } catch (e) {
+    server.stop(true)
+    watcher?.close()
+    throw e
+  }
 
   return {
     server,
