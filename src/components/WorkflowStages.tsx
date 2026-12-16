@@ -207,7 +207,7 @@ export function DevelopmentWorkspace({
   const [execSteps, setExecSteps] = useState<ExecutionStep[]>([...EXECUTION_STEPS])
   const [execConfirmation, setExecConfirmation] = useState<ExecutionConfirmation | null>(null)
   const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
-  const [reservedRunId] = useState(() => `run-${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`)
+  const [reservedRunId] = useState(() => `run-${crypto.randomUUID()}`)
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
