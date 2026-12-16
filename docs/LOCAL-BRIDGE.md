@@ -318,3 +318,16 @@ not confer trust.
 3. Does the bridge serve the workspace HTML (origin change + storage
    migration) or only talk to the standalone artifact?
 4. Windows path/symlink canonicalization specifics.
+
+
+## Spec assistant capability (bridge custody)
+
+Off by default. `--spec-assistant-account <label>` +
+`BIKINPAKEAI_OPENAI_API_KEY` (env only, capture-then-delete)
+enables `POST /api/spec-assistant/propose` for the paired
+workspace: exact previewed context only, fixed provider
+endpoint/model/prompt/schema in the bridge, one in-flight,
+duplicate requestIds refused, per-process cap + rate limit,
+metadata-only logging, proposals advisory only. No add-key UI
+exists; manual planning is permanent. See
+`docs/BYOK-SPEC-ASSISTANT.md` section 9.

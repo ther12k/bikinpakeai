@@ -11,6 +11,10 @@
 // M4 PR #23 adds a fourth, separate opt-in capability, also off by
 // default: Vercel read-only deployment observation (fixed GET
 // endpoints on api.vercel.com; token env-only, same rules).
+// BYOK bridge custody adds a fifth, separate opt-in capability,
+// also off by default: spec assistant proposals (operator account
+// + provider key env-only in this process; the workspace sends
+// only its exact previewed context, never a key — see below).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
@@ -21,6 +25,9 @@
 //                        [--vercel-project <idOrName>
 //                         [--vercel-team <teamIdOrSlug>]]  (token via
 //                         env BIKINPAKEAI_VERCEL_TOKEN, never a CLI arg)
+//                        [--spec-assistant-account <label>]  (key via
+//                         env BIKINPAKEAI_OPENAI_API_KEY, never a CLI
+//                         arg; no add-key UI exists)
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -79,6 +86,16 @@
 //   pointer — never inferred from the latest ready deployment, and
 //   ready is not application health. Disconnect/revocation/stale
 //   invalidate current evidence. Manual/offline is permanent.
+// - Spec assistant: none unless the operator bound a specific
+//   account label with --spec-assistant-account AND supplied the
+//   provider key via BIKINPAKEAI_OPENAI_API_KEY (never a CLI arg,
+//   never sent to the workspace, never logged, never persisted,
+//   never inherited by child processes). The paired workspace may
+//   send only its exact user-previewed, explicitly confirmed plan
+//   context; endpoint/model/prompt/schema are fixed here, one
+//   request at a time, duplicate requestIds refused, per-process
+//   request cap + rate limit bound spend. Proposals are advisory
+//   only and never mutate the plan. Manual planning is permanent.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -112,6 +129,12 @@ import {
   summarizeCi,
   type GithubObservation,
 } from '../src/github-observation'
+import {
+  SPEC_ASSISTANT_MODEL,
+  isSpecRequestId,
+  validateSpecContext,
+} from '../src/spec-assistant'
+import { fetchSpecProposals } from './spec-assistant'
 import {
   mapVercelObservation,
   parseVercelBinding,
@@ -170,6 +193,21 @@ export type BridgeOptions = {
   /** Test seam only: stand in for api.vercel.com fetch. Production
    * always uses the fixed https://api.vercel.com host. */
   vercelFetch?: typeof fetch
+  /** Spec assistant account binding: explicit operator label for
+   * the specific provider account. Absent = no assistant; pairing
+   * never enables it and the workspace can never choose/change it. */
+  specAssistantAccount?: string
+  /** Provider key, supplied by the operator via environment only.
+   * Held in this process's memory; never returned, logged, or
+   * persisted. Required iff specAssistantAccount is set. */
+  specAssistantKey?: string
+  /** Test seam only: stand in for the provider fetch. Production
+   * always uses the fixed provider host in bridge/spec-assistant. */
+  specAssistantFetch?: typeof fetch
+  /** Test/operator spend bounds; clamped to hard caps. */
+  specAssistantMaxRequests?: number
+  specAssistantMinIntervalMs?: number
+  specAssistantTimeoutMs?: number
   log?: (line: string) => void
 }
 
@@ -1714,6 +1752,34 @@ export function createBridge(options: BridgeOptions) {
   const vercelBinding: VercelBinding | null = vercelProject
     ? { project: vercelProject, team: vercelTeam }
     : null
+  const specAccount = options.specAssistantAccount ?? null
+  if (
+    specAccount !== null &&
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(specAccount)
+  )
+    throw new Error(
+      '--spec-assistant-account must be an explicit account label (letters, digits, dot, dash, underscore)',
+    )
+  const specKey = options.specAssistantKey ?? ''
+  if (specAccount && (!specKey || /\s/.test(specKey) || specKey.length > 512))
+    throw new Error(
+      'Spec assistant requires a provider key via the BIKINPAKEAI_OPENAI_API_KEY environment variable (never a CLI arg)',
+    )
+  if (!specAccount && specKey)
+    throw new Error(
+      'Spec assistant key supplied without --spec-assistant-account binding',
+    )
+  const specLimits = {
+    maxRequests: Math.min(
+      Math.max(options.specAssistantMaxRequests ?? 20, 1),
+      100,
+    ),
+    minIntervalMs: Math.min(
+      Math.max(options.specAssistantMinIntervalMs ?? 3_000, 0),
+      60_000,
+    ),
+    timeoutMs: options.specAssistantTimeoutMs,
+  }
   const verifyBounds = {
     timeoutMs: Math.min(
       Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
@@ -1751,6 +1817,15 @@ export function createBridge(options: BridgeOptions) {
   let sessionId: string | null = null
   let connectedAt: string | null = null
   let vercelInFlight = false
+  // Spec assistant spend/duplicate guards: one in-flight call,
+  // requestIds claimed for the pairing session, and a per-process
+  // dispatch counter + last-dispatch time that survive re-pairing
+  // (restarting the bridge is the operator's explicit reset).
+  let specInFlight = false
+  let specAbort: AbortController | null = null
+  const specRequestIds = new Set<string>()
+  let specDispatches = 0
+  let specLastDispatchAt = 0
   // Result watching (slice 2): fs.watch on the repo root, filtered to
   // the allowlisted result filenames (v3 + legacy v1), debounced. The version counter rides on
   // repo state so the workspace notices between polls; metadata is
@@ -1784,6 +1859,9 @@ export function createBridge(options: BridgeOptions) {
       vercelReadonly: vercelBinding !== null,
       vercelProject: vercelBinding?.project ?? null,
       vercelTeam: vercelBinding?.team ?? null,
+      specAssistant: specAccount !== null,
+      specAssistantAccount: specAccount,
+      specAssistantModel: specAccount ? SPEC_ASSISTANT_MODEL : null,
     },
     handoffFiles: readHandoffFiles(repo),
   })
@@ -2301,8 +2379,177 @@ export function createBridge(options: BridgeOptions) {
           vercelInFlight = false
         }
       }
+      if (req.method === 'POST' && url.pathname === '/api/spec-assistant/propose') {
+        // Separate capability: pairing/token/origin are necessary
+        // but never sufficient — the operator must have bound a
+        // specific account + provider key at startup. The workspace
+        // supplies only its exact previewed context; it can never
+        // supply a key, account, model, endpoint, or prompt.
+        if (!specAccount)
+          return json(
+            { code: 'not-enabled', error: 'spec assistant is not enabled on this bridge (restart with --spec-assistant-account <label> and BIKINPAKEAI_OPENAI_API_KEY set); manual planning still works' },
+            403, origin,
+          )
+        // Reserve the slot synchronously, before any await, so two
+        // concurrent requests cannot both dispatch (double spend).
+        if (specInFlight)
+          return json({ code: 'busy', error: 'a spec review is already running' }, 409, origin)
+        specInFlight = true
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        const abort = new AbortController()
+        specAbort = abort
+        try {
+          // Bounded body read before parsing. Wire cap accounts for
+          // worst-case JSON escaping of a max-size context string.
+          const wireCap = 80 * 1024
+          let raw = ''
+          if (req.body) {
+            const reader = req.body.getReader()
+            const decoder = new TextDecoder()
+            let total = 0
+            const deadline = Date.now() + 5_000
+            for (;;) {
+              const remaining = deadline - Date.now()
+              if (remaining <= 0) {
+                await reader.cancel().catch(() => {})
+                return json({ code: 'timeout', error: 'spec review request body read timed out' }, 408, origin)
+              }
+              let raceTimer: ReturnType<typeof setTimeout> | undefined
+              const read = await Promise.race([
+                reader.read(),
+                new Promise<null>((resolveRace) => {
+                  raceTimer = setTimeout(() => resolveRace(null), remaining)
+                }),
+              ])
+              if (raceTimer) clearTimeout(raceTimer)
+              if (read === null) {
+                await reader.cancel().catch(() => {})
+                return json({ code: 'timeout', error: 'spec review request body read timed out' }, 408, origin)
+              }
+              const { done, value } = read
+              if (done) break
+              total += value.byteLength
+              if (total > wireCap) {
+                await reader.cancel().catch(() => {})
+                return json({ code: 'too-large', error: 'spec review request body too large' }, 413, origin)
+              }
+              raw += decoder.decode(value, { stream: true })
+            }
+            raw += decoder.decode()
+          }
+          // Revalidate the session after the await, before dispatch.
+          if (
+            !token || token !== sessionToken ||
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
+            !safeEqual(auth, `Bearer ${token}`)
+          )
+            return json(
+              { code: 'cancelled', error: 'session changed during spec review; nothing sent' },
+              401, origin,
+            )
+          let body: Record<string, unknown> | null = null
+          try {
+            body = JSON.parse(raw) as Record<string, unknown>
+          } catch {
+            return json({ code: 'invalid-context', error: 'spec review requires a JSON body' }, 400, origin)
+          }
+          // Strict key allowlist: confirmed + requestId + the exact
+          // previewed context only. Any key/account/model/endpoint/
+          // prompt field is refused outright, not ignored.
+          const allowedKeys = new Set(['confirmed', 'requestId', 'contextJson'])
+          if (
+            !body || typeof body !== 'object' || Array.isArray(body) ||
+            Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+            body.confirmed !== true ||
+            !isSpecRequestId(body.requestId) ||
+            typeof body.contextJson !== 'string'
+          )
+            return json(
+              { code: 'invalid-context', error: 'spec review requires explicit confirmation, a requestId, and the exact previewed context only' },
+              400, origin,
+            )
+          const context = validateSpecContext(body.contextJson)
+          if (!context)
+            return json(
+              { code: 'invalid-context', error: 'previewed context is not a valid allowlisted plan projection' },
+              400, origin,
+            )
+          // Defense in depth: the operator key must never ride out
+          // inside user context (it is never shown to the workspace,
+          // so this only fires on a poisoned draft).
+          if (specKey && body.contextJson.includes(specKey))
+            return json(
+              { code: 'invalid-context', error: 'previewed context cannot be sent' },
+              400, origin,
+            )
+          // Claim the requestId before dispatch: replay (even after
+          // failure/timeout) never triggers a second upstream call.
+          if (specRequestIds.has(body.requestId))
+            return json({ code: 'duplicate', error: 'that spec review was already sent' }, 409, origin)
+          if (specDispatches >= specLimits.maxRequests)
+            return json(
+              { code: 'budget', error: 'spec review limit for this bridge process is reached; restart the bridge or plan manually' },
+              429, origin,
+            )
+          const now = Date.now()
+          if (now - specLastDispatchAt < specLimits.minIntervalMs)
+            return json({ code: 'rate-limited', error: 'spec reviews are rate limited; try again shortly' }, 429, origin)
+          specRequestIds.add(body.requestId)
+          specDispatches++
+          specLastDispatchAt = now
+          const result = await fetchSpecProposals({
+            contextJson: body.contextJson,
+            apiKey: specKey,
+            existingCriteria: context.criteria,
+            fetchFn: options.specAssistantFetch ?? fetch,
+            signal: abort.signal,
+            timeoutMs: specLimits.timeoutMs,
+          })
+          // Session changed mid-flight (disconnect aborts upstream):
+          // no proposals to a different session.
+          if (
+            !token || token !== sessionToken ||
+            pairedOrigin !== sessionOrigin || origin !== pairedOrigin
+          )
+            return json(
+              { code: 'cancelled', error: 'session changed during spec review; no proposals issued' },
+              401, origin,
+            )
+          // Metadata-only log: outcome code, never context/key/body.
+          log(`Spec review ${result.ok ? 'ok' : result.error} (account ${specAccount})`)
+          if (!result.ok) {
+            const status =
+              result.error === 'unauthorized' || result.error === 'rejected' ||
+              result.error === 'unavailable' || result.error === 'network'
+                ? 502
+                : result.error === 'timeout'
+                  ? 504
+                  : result.error === 'rate-limited'
+                    ? 429
+                    : 502
+            return json({ code: result.error, error: 'spec review failed; nothing was changed' }, status, origin)
+          }
+          return json(
+            {
+              proposals: {
+                gaps: result.proposals.gaps,
+                criteria: result.proposals.criteria.map((criterion) => ({ criterion })),
+              },
+              account: specAccount,
+              model: SPEC_ASSISTANT_MODEL,
+            },
+            200, origin,
+          )
+        } finally {
+          specInFlight = false
+          if (specAbort === abort) specAbort = null
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         activeVerify?.cancel()
+        specAbort?.abort()
+        specRequestIds.clear()
         token = null
         pairedOrigin = null
         sessionId = null
@@ -2320,6 +2567,7 @@ export function createBridge(options: BridgeOptions) {
     pairingCode: () => pairingCode,
     stop: () => {
       activeVerify?.cancel()
+      specAbort?.abort()
       watcher?.close()
       if (watchTimer) clearTimeout(watchTimer)
       server.stop(true)
@@ -2359,6 +2607,10 @@ if (import.meta.main) {
   const vercelToken = process.env.BIKINPAKEAI_VERCEL_TOKEN
   // Capture-then-delete: no child process can inherit it afterwards.
   delete process.env.BIKINPAKEAI_VERCEL_TOKEN
+  const specAssistantAccount = flag('--spec-assistant-account')
+  const specAssistantKey = process.env.BIKINPAKEAI_OPENAI_API_KEY
+  // Capture-then-delete: no child process can inherit it afterwards.
+  delete process.env.BIKINPAKEAI_OPENAI_API_KEY
   const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {
@@ -2376,6 +2628,7 @@ if (import.meta.main) {
       repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
       allowVerifyTrustedRepo, githubRepo, githubToken,
       vercelProject, vercelTeam, vercelToken,
+      specAssistantAccount, specAssistantKey,
     })
   } catch (e) {
     console.error(e instanceof Error ? e.message : 'invalid bridge options')
@@ -2386,6 +2639,7 @@ if (import.meta.main) {
     verifyCommands.length ? 'locally verified runner' : null,
     githubRepo ? 'GitHub read-only observation' : null,
     vercelProject ? 'Vercel read-only deployment observation' : null,
+    specAssistantAccount ? 'spec assistant (bridge custody)' : null,
   ].filter(Boolean)
   console.log(`bikinpakeai bridge (${caps.length ? `read-only + ${caps.join(' + ')}` : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   if (allowHandoffWrite)
@@ -2396,6 +2650,8 @@ if (import.meta.main) {
     console.log(`GitHub observation ENABLED (read-only): paired workspace may observe ${githubRepo} commit/PR/CI state for the exact local HEAD. Token stays in this process; nothing is written to GitHub.`)
   if (vercelProject)
     console.log(`Vercel observation ENABLED (read-only): paired workspace may observe deployments of project ${vercelProject}${vercelTeam ? ` in team ${vercelTeam}` : ' in the token owner personal account'}. Token stays in this process; no deployment is created, promoted, or mutated.`)
+  if (specAssistantAccount)
+    console.log(`Spec assistant ENABLED (bridge custody): paired workspace may send its exact previewed plan context for proposals under account ${specAssistantAccount} (${SPEC_ASSISTANT_MODEL}). The provider key stays in this process; there is no add-key UI and proposals never mutate the plan.`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

@@ -47,6 +47,10 @@ import {
   type VercelObservationBundle,
 } from '../vercel-observation'
 import {
+  isSpecAssistantErrorCode,
+  type SpecTransport,
+} from '../spec-assistant'
+import {
   DEPLOYMENT_FRESHNESS_MS,
   type DeploymentConnection,
 } from '../deployment-evidence'
@@ -124,6 +128,10 @@ export type BridgeConnection = {
   vercelRunning: boolean
   observeVercel: () => Promise<void>
   cancelVerification: () => Promise<void>
+  /** Spec assistant transport (bridge custody): sends only the
+   * exact previewed context to the paired bridge; the workspace
+   * never sees a key/account/model choice. */
+  proposeSpec: SpecTransport
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<RepoState | null>
@@ -902,6 +910,39 @@ export function useBridgeConnection(
     }
   }, [repo, observe])
 
+  const proposeSpec: SpecTransport = useCallback(
+    async ({ requestId, contextJson, signal }) => {
+      const active = session.current
+      if (!active) return { ok: false, error: 'not-enabled' }
+      try {
+        const res = await fetch(`${active.baseUrl}/api/spec-assistant/propose`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmed: true, requestId, contextJson }),
+          signal,
+        })
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen)
+          return { ok: false, error: 'cancelled' }
+        if (!res.ok)
+          return {
+            ok: false,
+            error: isSpecAssistantErrorCode(body?.code) ? body.code : 'network',
+          }
+        return { ok: true, proposals: body?.proposals }
+      } catch {
+        return {
+          ok: false,
+          error: signal.aborted ? 'cancelled' : 'network',
+        }
+      }
+    },
+    [],
+  )
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -1008,6 +1049,7 @@ export function useBridgeConnection(
     vercelConnection,
     vercelRunning,
     observeVercel,
+    proposeSpec,
     cancelVerification,
     writeHandoff,
     connect,

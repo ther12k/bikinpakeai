@@ -27,7 +27,7 @@ fixed: accept() checks the plan fingerprint at the mutation boundary.
 
 **Author:** gpt-6.2-sol, effort high (see header comment for routing/attribution)  
 **Target:** `ther12k/bikinpakeai`, `main` at `203a2fe`  
-**Status:** Deferred for real keys (Dot P2 @ be12a07) · logic built/tested, UI disabled · Astra M4 conditional P1 · not an M4 exit gate
+**Status:** Bridge/server custody implemented (feat/byok-bridge-custody) · no add-key UI, no browser-direct transport · manual planning default · not an M4 exit gate; G8 remains OPEN
 
 PR24 is merged (Dot 94, Gemini 97, 351 tests). External dogfood gate G8 remains **OPEN**; this PR does not close it.
 
@@ -259,3 +259,41 @@ For the App wiring test, use the available harness if it can mount Planning. If 
 - [ ] Add the Planning panel, exact preview and one-shot send, then route individual criterion acceptance through `updatePlan`.
 - [ ] Cover invalidation, no-mutation cases, key-canary persistence/export surfaces, and the no-key manual flow.
 - [ ] Run `bun test`, complete desktop/mobile and real-provider smoke checks, and record the results without credentials or private context. Leave G8 open.
+
+## 9. Bridge custody implementation (supersedes sections 2/5 transport)
+
+Design: gpt-6.2-sol via PiRouter (`gpt-6.2-sol:free`, genuine, no
+fallback) + Luna worker checklist (`gpt-6-luna` via CCS, genuine).
+Implementation by Muse, attributed honestly.
+
+- Operator config only: `--spec-assistant-account <label>` plus
+  `BIKINPAKEAI_OPENAI_API_KEY` in the bridge environment
+  (capture-then-delete; never a CLI arg, never to the workspace,
+  logs, snapshots, exports, or child processes — git/verify envs
+  are allowlist-scrubbed). Missing either half = capability off;
+  key without account binding refuses startup.
+- Endpoint: `POST /api/spec-assistant/propose` on the paired,
+  origin-bound bridge session. Body is exactly
+  `{confirmed:true, requestId, contextJson}` — strict key allowlist;
+  any key/account/model/endpoint/prompt field is refused.
+  `contextJson` must validate as the exact allowlisted projection
+  (12 KiB cap) and is forwarded byte-for-byte as the provider user
+  message; endpoint/model/system prompt/schema are fixed in
+  `bridge/spec-assistant.ts`, which the workspace bundle never
+  imports. The dormant browser-direct transport was removed.
+- Spend guards: one in-flight call (synchronous slot reservation),
+  requestIds claimed per pairing session (replay refused even after
+  failure), per-process dispatch cap (default 20) and rate limit
+  (default 3s) that survive re-pairing; bridge restart is the
+  operator's explicit reset. No retries, 30s timeout, 64 KiB
+  bounded provider response, stable error codes, raw provider
+  bodies never read on error/returned/logged. Disconnect aborts
+  upstream and no proposals issue to a changed session.
+- Client revalidates proposals before display; per-item
+  accept/reject; accept checks the plan fingerprint at the
+  mutation boundary and appends via normal `updatePlan`.
+- UI states: unpaired/capability-off shows manual-planning copy
+  with no key field; enabled shows account/model, exact preview,
+  one-shot send, cancel, results. Real-provider smoke with a real
+  key was NOT run (no disposable key); CI uses a fake provider.
+  This does not close G8 external validation.
