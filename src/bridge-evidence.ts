@@ -113,6 +113,12 @@ export type RepoState = {
     vercelReadonly?: boolean
     vercelProject?: string | null
     vercelTeam?: string | null
+    /** Spec assistant (bridge custody): operator-bound account
+     * label + fixed model; the provider key never reaches the
+     * workspace and there is no add-key UI. */
+    specAssistant?: boolean
+    specAssistantAccount?: string | null
+    specAssistantModel?: string | null
   }
   /** Existing handoff files at the repo root, for write preview. */
   handoffFiles?: ResultFileMeta[]

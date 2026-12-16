@@ -27,7 +27,7 @@ fixed: accept() checks the plan fingerprint at the mutation boundary.
 
 **Author:** gpt-6.2-sol, effort high (see header comment for routing/attribution)  
 **Target:** `ther12k/bikinpakeai`, `main` at `203a2fe`  
-**Status:** Deferred for real keys (Dot P2 @ be12a07) · logic built/tested, UI disabled · Astra M4 conditional P1 · not an M4 exit gate
+**Status:** Bridge/server custody implemented (feat/byok-bridge-custody) · no add-key UI, no browser-direct transport · manual planning default · not an M4 exit gate; G8 remains OPEN
 
 PR24 is merged (Dot 94, Gemini 97, 351 tests). External dogfood gate G8 remains **OPEN**; this PR does not close it.
 
@@ -65,6 +65,8 @@ Add an opt-in assistant to **Planning**. It reviews a user-previewed subset of t
 - Failure, cancellation, staleness, or an invalid response leaves workspace state unchanged. Pending and rejected suggestions are not persisted.
 
 ## 2. Provider and transport
+
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
 
 Use **OpenAI Chat Completions**, browser-direct:
 
@@ -183,6 +185,8 @@ Before append, recheck that the result is current and the criterion is not alrea
 
 ## 5. Planning UX and key lifecycle
 
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
+
 Place a collapsed **Spec assistant (optional)** panel in Planning alongside the plan editor. It does not change the manual controls or stage progression.
 
 | State | What the user sees or can do |
@@ -253,9 +257,81 @@ For the App wiring test, use the available harness if it can mount Planning. If 
 
 ## 8. Implementation checklist
 
+> **HISTORICAL / SUPERSEDED — do not follow.** Browser key entry and direct-CORS transport were removed. The authoritative path is section 0 + section 9 (bridge custody, terminal approval code). Text below is retained only as design history.
+
 - [ ] Verify the actual Planning step type, `updatePlan` wiring, and persistence/export test seams; smoke-test direct provider CORS before committing to the UI.
 - [ ] Implement the typed context projection, caps, frozen request, response schema, validator, and pure append helper with unit tests.
 - [ ] Implement bounded transport and the transient session controller; test consent, aborts, races, key clearing, and safe errors with mock fetch.
 - [ ] Add the Planning panel, exact preview and one-shot send, then route individual criterion acceptance through `updatePlan`.
 - [ ] Cover invalidation, no-mutation cases, key-canary persistence/export surfaces, and the no-key manual flow.
 - [ ] Run `bun test`, complete desktop/mobile and real-provider smoke checks, and record the results without credentials or private context. Leave G8 open.
+
+## 9. Bridge custody implementation (supersedes sections 2/5 transport)
+
+Design: gpt-6.2-sol via PiRouter (`gpt-6.2-sol:free`, genuine, no
+fallback) + Luna worker checklist (`gpt-6-luna` via CCS, genuine).
+Implementation by Muse, attributed honestly.
+
+- Operator config only: `--spec-assistant-account <label>` plus
+  `BIKINPAKEAI_OPENAI_API_KEY` in the bridge environment
+  (capture-then-delete; never a CLI arg, never to the workspace,
+  logs, snapshots, exports, or child processes — git/verify envs
+  are allowlist-scrubbed). Missing either half = capability off;
+  key without account binding refuses startup.
+- Preview is local-only: **Review context** sends nothing; the
+  separate explicit **Register with bridge** action is what
+  transfers exactly the shown preview to the paired bridge
+  (provider still gated). Collapsing the panel retires the
+  preview and cancels any in-flight review.
+- Bridge-owned approval (Dot PR #27 P2): registering the exact
+  preview at `POST /api/spec-assistant/preview` mints a one-time
+  6-digit code and a bridge-served trusted approval page link,
+  both printed only in the bridge terminal, bound to the context
+  sha256 digest, account, and live pairing session (5-minute
+  expiry, 5 attempts, max 5 outstanding). The operator inspects
+  the exact registered bytes on the bridge page (rendered by the
+  bridge, escaped, loopback host only, one-time token) and
+  approves there; propose requires both that approval and the
+  terminal code. The page is served on its own loopback origin
+  (separate port, never the workspace origin) with frame-ancestors 'none' /
+  X-Frame-Options DENY, Referrer-Policy no-referrer, and a
+  default-src 'none' CSP so the same-origin workspace cannot frame
+  it or receive its token via Referer. Honest scope: this is a
+  bridge-rendered surface in the operator's browser, not an
+  isolated device — a compromised browser/profile is out of scope. A client-asserted confirmed flag alone, or a
+  workspace-rendered preview alone, never dispatches. Abandoned
+  previews retire via the cancel endpoint, freeing slots.
+- Endpoint: `POST /api/spec-assistant/propose` on the paired,
+  origin-bound bridge session. Body is exactly
+  `{confirmed:true, requestId, contextJson, approvalCode}` — strict key allowlist;
+  any key/account/model/endpoint/prompt field is refused.
+  `contextJson` must validate as the exact allowlisted projection
+  in canonical form only (duplicate keys, ill-formed Unicode, or
+  non-canonical serialization refused, so validated = approved =
+  forwarded bytes; propose also compares against the registered
+  approval bytes directly) (12 KiB cap) and is forwarded byte-for-byte as the provider user
+  message; endpoint/model/system prompt/schema are fixed in
+  `bridge/spec-assistant.ts`, which the workspace bundle never
+  imports. The dormant browser-direct transport was removed.
+- Spend guards: one in-flight call (synchronous slot reservation),
+  requestIds claimed per pairing session (replay refused even after
+  failure), per-process dispatch cap (default 20) and rate limit
+  (default 3s) that survive re-pairing; bridge restart is the
+  operator's explicit reset. No retries, 30s timeout, 64 KiB
+  bounded provider response, stable error codes, raw provider
+  bodies never read on error/returned/logged. Disconnect aborts
+  upstream and no proposals issue to a changed session.
+  Cancel/close/edit propagates via `POST /api/spec-assistant/cancel`
+  (requestId-bound, recorded from approval through settlement) to
+  the bridge without unpairing: cancel before dispatch prevents
+  dispatch entirely, cancel during the provider call aborts it
+  and rejects any late result, and the slot releases. Provider
+  work already accepted may still count toward cost.
+- Client revalidates proposals before display; per-item
+  accept/reject; accept checks the plan fingerprint at the
+  mutation boundary and appends via normal `updatePlan`.
+- UI states: unpaired/capability-off shows manual-planning copy
+  with no key field; enabled shows account/model, exact preview,
+  one-shot send, cancel, results. Real-provider smoke with a real
+  key was NOT run (no disposable key); CI uses a fake provider.
+  This does not close G8 external validation.

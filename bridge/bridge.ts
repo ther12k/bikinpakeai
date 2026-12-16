@@ -11,6 +11,10 @@
 // M4 PR #23 adds a fourth, separate opt-in capability, also off by
 // default: Vercel read-only deployment observation (fixed GET
 // endpoints on api.vercel.com; token env-only, same rules).
+// BYOK bridge custody adds a fifth, separate opt-in capability,
+// also off by default: spec assistant proposals (operator account
+// + provider key env-only in this process; the workspace sends
+// only its exact previewed context, never a key — see below).
 //
 //   bun bridge/bridge.ts --repo <path> [--port 4317] [--workspace <html>]
 //                        [--allow-handoff-write]
@@ -21,6 +25,9 @@
 //                        [--vercel-project <idOrName>
 //                         [--vercel-team <teamIdOrSlug>]]  (token via
 //                         env BIKINPAKEAI_VERCEL_TOKEN, never a CLI arg)
+//                        [--spec-assistant-account <label>]  (key via
+//                         env BIKINPAKEAI_OPENAI_API_KEY, never a CLI
+//                         arg; no add-key UI exists)
 //
 // Security contract (RFC, non-negotiable):
 // - Loopback bind only (127.0.0.1), never 0.0.0.0.
@@ -79,6 +86,16 @@
 //   pointer — never inferred from the latest ready deployment, and
 //   ready is not application health. Disconnect/revocation/stale
 //   invalidate current evidence. Manual/offline is permanent.
+// - Spec assistant: none unless the operator bound a specific
+//   account label with --spec-assistant-account AND supplied the
+//   provider key via BIKINPAKEAI_OPENAI_API_KEY (never a CLI arg,
+//   never sent to the workspace, never logged, never persisted,
+//   never inherited by child processes). The paired workspace may
+//   send only its exact user-previewed, explicitly confirmed plan
+//   context; endpoint/model/prompt/schema are fixed here, one
+//   request at a time, duplicate requestIds refused, per-process
+//   request cap + rate limit bound spend. Proposals are advisory
+//   only and never mutate the plan. Manual planning is permanent.
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process'
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
@@ -112,6 +129,12 @@ import {
   summarizeCi,
   type GithubObservation,
 } from '../src/github-observation'
+import {
+  SPEC_ASSISTANT_MODEL,
+  isSpecRequestId,
+  validateSpecContext,
+} from '../src/spec-assistant'
+import { fetchSpecProposals } from './spec-assistant'
 import {
   mapVercelObservation,
   parseVercelBinding,
@@ -170,6 +193,21 @@ export type BridgeOptions = {
   /** Test seam only: stand in for api.vercel.com fetch. Production
    * always uses the fixed https://api.vercel.com host. */
   vercelFetch?: typeof fetch
+  /** Spec assistant account binding: explicit operator label for
+   * the specific provider account. Absent = no assistant; pairing
+   * never enables it and the workspace can never choose/change it. */
+  specAssistantAccount?: string
+  /** Provider key, supplied by the operator via environment only.
+   * Held in this process's memory; never returned, logged, or
+   * persisted. Required iff specAssistantAccount is set. */
+  specAssistantKey?: string
+  /** Test seam only: stand in for the provider fetch. Production
+   * always uses the fixed provider host in bridge/spec-assistant. */
+  specAssistantFetch?: typeof fetch
+  /** Test/operator spend bounds; clamped to hard caps. */
+  specAssistantMaxRequests?: number
+  specAssistantMinIntervalMs?: number
+  specAssistantTimeoutMs?: number
   log?: (line: string) => void
 }
 
@@ -1673,6 +1711,49 @@ export async function observeVercel(
   })
 }
 
+type BoundedBody =
+  | { ok: true; raw: string }
+  | { ok: false; status: number; code: string; error: string }
+
+/** Bounded request-body read with deadline; never unbounded. */
+async function readBoundedBody(req: Request, wireCap: number): Promise<BoundedBody> {
+  let raw = ''
+  if (!req.body) return { ok: true, raw }
+  const reader = req.body.getReader()
+  const decoder = new TextDecoder()
+  let total = 0
+  const deadline = Date.now() + 5_000
+  for (;;) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 408, code: 'timeout', error: 'request body read timed out' }
+    }
+    let raceTimer: ReturnType<typeof setTimeout> | undefined
+    const read = await Promise.race([
+      reader.read(),
+      new Promise<null>((resolveRace) => {
+        raceTimer = setTimeout(() => resolveRace(null), remaining)
+      }),
+    ])
+    if (raceTimer) clearTimeout(raceTimer)
+    if (read === null) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 408, code: 'timeout', error: 'request body read timed out' }
+    }
+    const { done, value } = read
+    if (done) break
+    total += value.byteLength
+    if (total > wireCap) {
+      await reader.cancel().catch(() => {})
+      return { ok: false, status: 413, code: 'too-large', error: 'request body too large' }
+    }
+    raw += decoder.decode(value, { stream: true })
+  }
+  raw += decoder.decode()
+  return { ok: true, raw }
+}
+
 export function createBridge(options: BridgeOptions) {
   const repo = resolveRepoRoot(options.repo)
   const verifyCommands = validateVerifyCommands(options.verifyCommands)
@@ -1714,6 +1795,34 @@ export function createBridge(options: BridgeOptions) {
   const vercelBinding: VercelBinding | null = vercelProject
     ? { project: vercelProject, team: vercelTeam }
     : null
+  const specAccount = options.specAssistantAccount ?? null
+  if (
+    specAccount !== null &&
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(specAccount)
+  )
+    throw new Error(
+      '--spec-assistant-account must be an explicit account label (letters, digits, dot, dash, underscore)',
+    )
+  const specKey = options.specAssistantKey ?? ''
+  if (specAccount && (!specKey || /\s/.test(specKey) || specKey.length > 512))
+    throw new Error(
+      'Spec assistant requires a provider key via the BIKINPAKEAI_OPENAI_API_KEY environment variable (never a CLI arg)',
+    )
+  if (!specAccount && specKey)
+    throw new Error(
+      'Spec assistant key supplied without --spec-assistant-account binding',
+    )
+  const specLimits = {
+    maxRequests: Math.min(
+      Math.max(options.specAssistantMaxRequests ?? 20, 1),
+      100,
+    ),
+    minIntervalMs: Math.min(
+      Math.max(options.specAssistantMinIntervalMs ?? 3_000, 0),
+      60_000,
+    ),
+    timeoutMs: options.specAssistantTimeoutMs,
+  }
   const verifyBounds = {
     timeoutMs: Math.min(
       Math.max(options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS, 1),
@@ -1751,6 +1860,51 @@ export function createBridge(options: BridgeOptions) {
   let sessionId: string | null = null
   let connectedAt: string | null = null
   let vercelInFlight = false
+  // Spec assistant spend/duplicate guards: one in-flight call,
+  // requestIds claimed for the pairing session, and a per-process
+  // dispatch counter + last-dispatch time that survive re-pairing
+  // (restarting the bridge is the operator's explicit reset).
+  let specInFlight = false
+  let specAbort: AbortController | null = null
+  let specActiveRequestId: string | null = null
+  const specRequestIds = new Set<string>()
+  // Bridge-owned approval (Dot PR #27 P2): a client-asserted
+  // confirmed flag is not proof of preview approval at the paid
+  // boundary. Registering a preview mints a one-time code printed
+  // only in this terminal, bound to the exact context digest,
+  // account, and live pairing session; propose must present it.
+  const specApprovals = new Map<string, {
+    code: string
+    /** One-time token for the bridge-served trusted approval page;
+     * printed only in this terminal, never returned to workspace. */
+    pageToken: string
+    contextJson: string
+    contextDigest: string
+    sessionToken: string
+    expiresAt: number
+    attempts: number
+    /** Set only by the operator approving on the bridge page. */
+    approved: boolean
+  }>()
+  // Request-scoped cancellation from approval through settlement
+  // (Dot PR #27 P2): cancel before dispatch prevents dispatch;
+  // cancel during provider call rejects any late result.
+  // Cancelled requestIds with expiry; never bulk-cleared (Dot PR
+  // #27 P2: clearing at a cap could resurrect a late success).
+  // The active request's cancellation is additionally held in
+  // specActiveCancelled until settlement, outside any eviction.
+  const specCancelled = new Map<string, number>()
+  let specActiveCancelled = false
+  const pruneSpecCancelled = () => {
+    const now = Date.now()
+    for (const [id, expiresAt] of specCancelled)
+      if (expiresAt <= now && id !== specActiveRequestId)
+        specCancelled.delete(id)
+    // Unexpired cancellations are never evicted (Dot PR #27 P3):
+    // admission is refused under pressure instead (see preview).
+  }
+  let specDispatches = 0
+  let specLastDispatchAt = 0
   // Result watching (slice 2): fs.watch on the repo root, filtered to
   // the allowlisted result filenames (v3 + legacy v1), debounced. The version counter rides on
   // repo state so the workspace notices between polls; metadata is
@@ -1784,6 +1938,9 @@ export function createBridge(options: BridgeOptions) {
       vercelReadonly: vercelBinding !== null,
       vercelProject: vercelBinding?.project ?? null,
       vercelTeam: vercelBinding?.team ?? null,
+      specAssistant: specAccount !== null,
+      specAssistantAccount: specAccount,
+      specAssistantModel: specAccount ? SPEC_ASSISTANT_MODEL : null,
     },
     handoffFiles: readHandoffFiles(repo),
   })
@@ -1802,6 +1959,64 @@ export function createBridge(options: BridgeOptions) {
         'cache-control': 'no-store',
       },
     })
+
+
+  // Trusted approval surface on its OWN loopback origin (separate
+  // port = separate origin from the workspace, Dot PR #27 P2):
+  // the operator opens the terminal link and sees the exact
+  // registered context rendered by the bridge, not workspace JS.
+  // One-time page token exists only in the terminal log line.
+  const handleApprovalPage = (req: Request): Response => {
+    const url = new URL(req.url)
+    const host = req.headers.get('host') ?? ''
+    const match = url.pathname.match(/^\/spec-approval\/([0-9a-f]{32})(\/approve)?$/)
+    const html = (body: string, status = 200) =>
+      new Response(
+        `<!doctype html><meta charset="utf-8"><title>Spec review approval</title>` +
+          `<body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px">${body}</body>`,
+        {
+          status,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-frame-options': 'DENY',
+            'referrer-policy': 'no-referrer',
+            'content-security-policy':
+              "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            'x-content-type-options': 'nosniff',
+          },
+        },
+      )
+    if (!match) return html('<h1>Not found</h1>', 404)
+    const hostOk = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
+    const entry = [...specApprovals.entries()].find(
+      ([, a]) => a.pageToken === match[1],
+    )
+    if (!hostOk || !entry || entry[1].expiresAt <= Date.now())
+      return html('<h1>Approval link expired or invalid</h1>', 404)
+    const [, approval] = entry
+    const escapeHtml = (text: string) =>
+      text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    if (req.method === 'POST' && match[2]) {
+      approval.approved = true
+      return html(
+        '<h1>Approved</h1><p>Return to the workspace and enter the terminal approval code to send exactly this preview.</p>',
+      )
+    }
+    if (req.method !== 'GET') return html('<h1>Method not allowed</h1>', 405)
+    return html(
+      `<h1>Approve spec review?</h1>` +
+        `<p>Account <strong>${escapeHtml(specAccount ?? '')}</strong> · context sha256:${approval.contextDigest.slice(0, 12)} · expires in 5 minutes. ` +
+        `This is the exact context that will be sent to the provider. Approving here plus the terminal code in the workspace sends it; proposals never mutate the plan.</p>` +
+        `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#faf8fd;border:1px solid #e9e4ef;border-radius:8px;padding:12px">${escapeHtml(approval.contextJson)}</pre>` +
+        (approval.approved
+          ? '<p><strong>Already approved.</strong></p>'
+          : `<form method="post" action="/spec-approval/${approval.pageToken}/approve"><button type="submit">Approve exactly this context</button></form>`),
+    )
+  }
+  // Started after the main listener (below) so a main-port
+  // startup failure cannot leak an approval listener (Dot P3).
+  let approvalServer: ReturnType<typeof Bun.serve> | null = null
 
   const server = Bun.serve({
     hostname: '127.0.0.1',
@@ -1840,6 +2055,9 @@ export function createBridge(options: BridgeOptions) {
           headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
         })
       }
+      // Approval page is NOT served here: it lives on a separate
+      // loopback origin (own port) so workspace content never
+      // shares an origin with operator approval (Dot PR #27 P2).
       if (!url.pathname.startsWith('/api/'))
         return json({ error: 'not found' }, 404, origin)
       // Fail-closed: opaque/unknown origins never reach pairing or data.
@@ -2301,8 +2519,262 @@ export function createBridge(options: BridgeOptions) {
           vercelInFlight = false
         }
       }
+      if (
+        req.method === 'POST' &&
+        (url.pathname === '/api/spec-assistant/preview' ||
+          url.pathname === '/api/spec-assistant/propose' ||
+          url.pathname === '/api/spec-assistant/cancel')
+      ) {
+        // Separate capability: pairing/token/origin are necessary
+        // but never sufficient — the operator must have bound a
+        // specific account + provider key at startup. The workspace
+        // supplies only its exact previewed context; it can never
+        // supply a key, account, model, endpoint, or prompt.
+        if (!specAccount)
+          return json(
+            { code: 'not-enabled', error: 'spec assistant is not enabled on this bridge (restart with --spec-assistant-account <label> and BIKINPAKEAI_OPENAI_API_KEY set); manual planning still works' },
+            403, origin,
+          )
+        const sessionToken = token
+        const sessionOrigin = pairedOrigin
+        const sessionAlive = () =>
+          Boolean(token) && token === sessionToken &&
+          pairedOrigin === sessionOrigin && origin === pairedOrigin &&
+          safeEqual(auth, `Bearer ${token}`)
+        // Wire cap accounts for worst-case JSON escaping of a
+        // max-size context string.
+        const bounded = await readBoundedBody(req, 80 * 1024)
+        if (!bounded.ok)
+          return json({ code: bounded.code, error: bounded.error }, bounded.status, origin)
+        if (!sessionAlive())
+          return json(
+            { code: 'cancelled', error: 'session changed during spec review; nothing sent' },
+            401, origin,
+          )
+        let body: Record<string, unknown> | null = null
+        try {
+          body = JSON.parse(bounded.raw) as Record<string, unknown>
+        } catch {
+          return json({ code: 'invalid-context', error: 'spec review requires a JSON body' }, 400, origin)
+        }
+        if (!body || typeof body !== 'object' || Array.isArray(body))
+          return json({ code: 'invalid-context', error: 'spec review requires a JSON object body' }, 400, origin)
+
+        if (url.pathname === '/api/spec-assistant/cancel') {
+          if (
+            Object.keys(body).some((k) => k !== 'requestId') ||
+            !isSpecRequestId(body.requestId)
+          )
+            return json({ code: 'invalid-context', error: 'cancel requires a requestId only' }, 400, origin)
+          // Request-scoped from approval through settlement: record
+          // the cancellation even if dispatch has not started yet
+          // (body-read/validation), retire any approval, and abort
+          // an active provider call. Already-accepted provider
+          // work may still count toward cost.
+          // Admission bound (Dot PR #27 P2): cancellation state is
+          // allocated only for already-admitted work (live approval,
+          // active dispatch, or dispatched request). Unknown IDs
+          // allocate nothing, so cancel floods cannot grow state.
+          const admitted =
+            specApprovals.has(body.requestId) ||
+            specActiveRequestId === body.requestId ||
+            specRequestIds.has(body.requestId)
+          if (!admitted)
+            return json(
+              { code: 'busy', error: 'no such admitted spec review to cancel' },
+              409, origin,
+            )
+          pruneSpecCancelled()
+          specCancelled.set(body.requestId, Date.now() + 10 * 60_000)
+          if (specActiveRequestId === body.requestId)
+            specActiveCancelled = true
+          specApprovals.delete(body.requestId)
+          if (specInFlight && specActiveRequestId === body.requestId)
+            specAbort?.abort()
+          return json({ ok: true, cancelling: true }, 200, origin)
+        }
+
+        const isPreview = url.pathname === '/api/spec-assistant/preview'
+        const allowedKeys = new Set(
+          isPreview
+            ? ['requestId', 'contextJson']
+            : ['confirmed', 'requestId', 'contextJson', 'approvalCode'],
+        )
+        if (
+          Object.keys(body).some((k) => !allowedKeys.has(k)) ||
+          (!isPreview && body.confirmed !== true) ||
+          !isSpecRequestId(body.requestId) ||
+          typeof body.contextJson !== 'string' ||
+          (!isPreview && typeof body.approvalCode !== 'string')
+        )
+          return json(
+            { code: 'invalid-context', error: 'spec review requires a requestId and the exact previewed context only' },
+            400, origin,
+          )
+        const context = validateSpecContext(body.contextJson)
+        if (!context)
+          return json(
+            { code: 'invalid-context', error: 'previewed context is not a valid allowlisted plan projection' },
+            400, origin,
+          )
+        // Defense in depth: the operator key must never ride out
+        // inside user context.
+        if (specKey && body.contextJson.includes(specKey))
+          return json(
+            { code: 'invalid-context', error: 'previewed context cannot be sent' },
+            400, origin,
+          )
+        const contextDigest = createHash('sha256').update(body.contextJson).digest('hex')
+
+        if (isPreview) {
+          if (
+            specRequestIds.has(body.requestId) ||
+            specApprovals.has(body.requestId) ||
+            specCancelled.has(body.requestId)
+          )
+            return json({ code: 'duplicate', error: 'that spec review was already registered' }, 409, origin)
+          // Bound outstanding approvals; expired ones are pruned.
+          const now = Date.now()
+          for (const [id, approval] of specApprovals)
+            if (approval.expiresAt <= now) specApprovals.delete(id)
+          if (specApprovals.size >= 5)
+            return json({ code: 'busy', error: 'too many pending spec review approvals' }, 409, origin)
+          pruneSpecCancelled()
+          if (specCancelled.size > 1000)
+            return json({ code: 'busy', error: 'too many pending spec review cancellations; try again shortly' }, 409, origin)
+          const code = String(randomBytes(3).readUIntBE(0, 3) % 1_000_000).padStart(6, '0')
+          const pageToken = randomBytes(16).toString('hex')
+          const expiresAt = now + 5 * 60_000
+          specApprovals.set(body.requestId, {
+            code,
+            pageToken,
+            contextJson: body.contextJson,
+            contextDigest,
+            sessionToken: sessionToken!,
+            expiresAt,
+            attempts: 0,
+            approved: false,
+          })
+          log(
+            `Spec review approval: open http://127.0.0.1:${approvalServer?.port}/spec-approval/${pageToken} to inspect and approve the exact context (account ${specAccount}, sha256:${contextDigest.slice(0, 12)}), then enter approval code ${code} in the workspace. Expires in 5 minutes.`,
+          )
+          return json(
+            { requestId: body.requestId, contextDigest, expiresAt: new Date(expiresAt).toISOString() },
+            200, origin,
+          )
+        }
+
+        // Propose: reserve the slot synchronously from here — no
+        // await between the busy check and dispatch bookkeeping
+        // except the provider call itself.
+        if (specInFlight)
+          return json({ code: 'busy', error: 'a spec review is already running' }, 409, origin)
+        if (specCancelled.has(body.requestId))
+          return json(
+            { code: 'cancelled', error: 'that spec review was cancelled; nothing sent' },
+            409, origin,
+          )
+        const approval = specApprovals.get(body.requestId)
+        if (
+          !approval ||
+          !approval.approved ||
+          approval.sessionToken !== sessionToken ||
+          approval.contextDigest !== contextDigest ||
+          approval.contextJson !== body.contextJson ||
+          approval.expiresAt <= Date.now()
+        ) {
+          if (approval && approval.expiresAt <= Date.now())
+            specApprovals.delete(body.requestId)
+          return json(
+            { code: 'invalid-context', error: 'no live bridge approval for exactly this preview (approve it on the bridge page first); review again' },
+            403, origin,
+          )
+        }
+        if (!safeEqual(body.approvalCode as string, approval.code)) {
+          approval.attempts++
+          if (approval.attempts >= 5) specApprovals.delete(body.requestId)
+          return json(
+            { code: 'invalid-context', error: 'approval code does not match the bridge terminal code' },
+            403, origin,
+          )
+        }
+        // Approval is one-time: consumed before dispatch, even on
+        // provider failure/timeout.
+        specApprovals.delete(body.requestId)
+        if (specRequestIds.has(body.requestId))
+          return json({ code: 'duplicate', error: 'that spec review was already sent' }, 409, origin)
+        if (specDispatches >= specLimits.maxRequests)
+          return json(
+            { code: 'budget', error: 'spec review limit for this bridge process is reached; restart the bridge or plan manually' },
+            429, origin,
+          )
+        const now = Date.now()
+        if (now - specLastDispatchAt < specLimits.minIntervalMs)
+          return json({ code: 'rate-limited', error: 'spec reviews are rate limited; try again shortly' }, 429, origin)
+        specRequestIds.add(body.requestId)
+        specDispatches++
+        specLastDispatchAt = now
+        specInFlight = true
+        specActiveRequestId = body.requestId
+        specActiveCancelled = false
+        const abort = new AbortController()
+        specAbort = abort
+        try {
+          const result = await fetchSpecProposals({
+            contextJson: body.contextJson,
+            apiKey: specKey,
+            existingCriteria: context.criteria,
+            fetchFn: options.specAssistantFetch ?? fetch,
+            signal: abort.signal,
+            timeoutMs: specLimits.timeoutMs,
+          })
+          if (specActiveCancelled || specCancelled.has(body.requestId as string))
+            return json(
+              { code: 'cancelled', error: 'spec review was cancelled; no proposals issued (accepted provider work may still count)' },
+              409, origin,
+            )
+          if (!sessionAlive())
+            return json(
+              { code: 'cancelled', error: 'session changed during spec review; no proposals issued' },
+              401, origin,
+            )
+          // Metadata-only log: outcome code, never context/key/body.
+          log(`Spec review ${result.ok ? 'ok' : result.error} (account ${specAccount})`)
+          if (!result.ok) {
+            const status =
+              result.error === 'timeout'
+                ? 504
+                : result.error === 'rate-limited'
+                  ? 429
+                  : result.error === 'cancelled'
+                    ? 409
+                    : 502
+            return json({ code: result.error, error: 'spec review failed; nothing was changed' }, status, origin)
+          }
+          return json(
+            {
+              proposals: {
+                gaps: result.proposals.gaps,
+                criteria: result.proposals.criteria.map((criterion) => ({ criterion })),
+              },
+              account: specAccount,
+              model: SPEC_ASSISTANT_MODEL,
+            },
+            200, origin,
+          )
+        } finally {
+          specInFlight = false
+          specActiveRequestId = null
+          specActiveCancelled = false
+          if (specAbort === abort) specAbort = null
+        }
+      }
       if (req.method === 'POST' && url.pathname === '/api/disconnect') {
         activeVerify?.cancel()
+        specAbort?.abort()
+        specRequestIds.clear()
+        specApprovals.clear()
+        specCancelled.clear()
         token = null
         pairedOrigin = null
         sessionId = null
@@ -2314,13 +2786,30 @@ export function createBridge(options: BridgeOptions) {
     },
   })
 
+  try {
+    approvalServer = specAccount
+      ? Bun.serve({
+          hostname: '127.0.0.1',
+          port: 0,
+          fetch: (req) => handleApprovalPage(req),
+        })
+      : null
+  } catch (e) {
+    server.stop(true)
+    watcher?.close()
+    throw e
+  }
+
   return {
     server,
+    approvalPort: approvalServer?.port ?? null,
     repo,
     pairingCode: () => pairingCode,
     stop: () => {
       activeVerify?.cancel()
+      specAbort?.abort()
       watcher?.close()
+      approvalServer?.stop(true)
       if (watchTimer) clearTimeout(watchTimer)
       server.stop(true)
     },
@@ -2359,6 +2848,10 @@ if (import.meta.main) {
   const vercelToken = process.env.BIKINPAKEAI_VERCEL_TOKEN
   // Capture-then-delete: no child process can inherit it afterwards.
   delete process.env.BIKINPAKEAI_VERCEL_TOKEN
+  const specAssistantAccount = flag('--spec-assistant-account')
+  const specAssistantKey = process.env.BIKINPAKEAI_OPENAI_API_KEY
+  // Capture-then-delete: no child process can inherit it afterwards.
+  delete process.env.BIKINPAKEAI_OPENAI_API_KEY
   const allowVerifyTrustedRepo = args.includes('--allow-verify-trusted-repo')
   const verifyCommands: string[][] = []
   for (let i = 0; i < args.length; i++) {
@@ -2376,6 +2869,7 @@ if (import.meta.main) {
       repo, port, workspaceFile: workspace, allowHandoffWrite, verifyCommands,
       allowVerifyTrustedRepo, githubRepo, githubToken,
       vercelProject, vercelTeam, vercelToken,
+      specAssistantAccount, specAssistantKey,
     })
   } catch (e) {
     console.error(e instanceof Error ? e.message : 'invalid bridge options')
@@ -2386,6 +2880,7 @@ if (import.meta.main) {
     verifyCommands.length ? 'locally verified runner' : null,
     githubRepo ? 'GitHub read-only observation' : null,
     vercelProject ? 'Vercel read-only deployment observation' : null,
+    specAssistantAccount ? 'spec assistant (bridge custody)' : null,
   ].filter(Boolean)
   console.log(`bikinpakeai bridge (${caps.length ? `read-only + ${caps.join(' + ')}` : 'read-only'}) bound to ${bridge.repo} — watching ${RESULT_FILENAMES.join(' + ')}`)
   if (allowHandoffWrite)
@@ -2396,6 +2891,8 @@ if (import.meta.main) {
     console.log(`GitHub observation ENABLED (read-only): paired workspace may observe ${githubRepo} commit/PR/CI state for the exact local HEAD. Token stays in this process; nothing is written to GitHub.`)
   if (vercelProject)
     console.log(`Vercel observation ENABLED (read-only): paired workspace may observe deployments of project ${vercelProject}${vercelTeam ? ` in team ${vercelTeam}` : ' in the token owner personal account'}. Token stays in this process; no deployment is created, promoted, or mutated.`)
+  if (specAssistantAccount)
+    console.log(`Spec assistant ENABLED (bridge custody): paired workspace may send its exact previewed plan context for proposals under account ${specAssistantAccount} (${SPEC_ASSISTANT_MODEL}). The provider key stays in this process; there is no add-key UI and proposals never mutate the plan.`)
   console.log(`Listening on http://127.0.0.1:${bridge.server.port} — loopback only`)
   console.log(`Pairing code: ${bridge.pairingCode()}`)
   console.log('In bikinpakeai Development, connect the local bridge and enter this code.')

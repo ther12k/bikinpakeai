@@ -1478,6 +1478,7 @@ function Workspace({
               taskCount={boardTasks.length}
               screens={screens}
               notify={notify}
+              bridge={bridge}
             />
           )}
           {activeStage === 1 && (

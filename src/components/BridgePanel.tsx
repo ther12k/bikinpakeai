@@ -47,6 +47,10 @@ import {
   type VercelObservationBundle,
 } from '../vercel-observation'
 import {
+  isSpecAssistantErrorCode,
+  type SpecTransport,
+} from '../spec-assistant'
+import {
   DEPLOYMENT_FRESHNESS_MS,
   type DeploymentConnection,
 } from '../deployment-evidence'
@@ -124,6 +128,18 @@ export type BridgeConnection = {
   vercelRunning: boolean
   observeVercel: () => Promise<void>
   cancelVerification: () => Promise<void>
+  /** Spec assistant transport (bridge custody): sends only the
+   * exact previewed context to the paired bridge; the workspace
+   * never sees a key/account/model choice. */
+  proposeSpec: SpecTransport
+  /** Register the exact preview with the bridge; it prints a
+   * one-time approval code in its terminal (never returned here). */
+  /** Retire an abandoned preview approval (frees its slot). */
+  retireSpecPreview: (requestId: string) => Promise<void>
+  registerSpecPreview: (input: {
+    requestId: string
+    contextJson: string
+  }) => Promise<{ ok: boolean; contextDigest?: string; error?: string }>
   connect: (baseUrl: string, code: string) => Promise<void>
   disconnect: () => Promise<void>
   refresh: () => Promise<RepoState | null>
@@ -902,6 +918,94 @@ export function useBridgeConnection(
     }
   }, [repo, observe])
 
+  const registerSpecPreview = useCallback(
+    async ({ requestId, contextJson }: { requestId: string; contextJson: string }) => {
+      const active = session.current
+      if (!active) return { ok: false, error: 'not-enabled' }
+      try {
+        const res = await fetch(`${active.baseUrl}/api/spec-assistant/preview`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ requestId, contextJson }),
+        })
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen) return { ok: false, error: 'cancelled' }
+        if (!res.ok)
+          return { ok: false, error: isSpecAssistantErrorCode(body?.code) ? body.code : 'network' }
+        return { ok: true, contextDigest: body?.contextDigest as string | undefined }
+      } catch {
+        return { ok: false, error: 'network' }
+      }
+    },
+    [],
+  )
+
+  const retireSpecPreview = useCallback(async (requestId: string) => {
+    const active = session.current
+    if (!active) return
+    await fetch(`${active.baseUrl}/api/spec-assistant/cancel`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${active.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ requestId }),
+    }).catch(() => {})
+  }, [])
+
+  const proposeSpec: SpecTransport = useCallback(
+    async ({ requestId, contextJson, approvalCode, signal }) => {
+      const active = session.current
+      if (!active) return { ok: false, error: 'not-enabled' }
+      // Cancel/close/edit must propagate to the bridge, not just
+      // stop the browser wait (Dot PR #27 P2). Fire-and-forget with
+      // a fresh request; already-accepted provider work may count.
+      const onAbort = () => {
+        void fetch(`${active.baseUrl}/api/spec-assistant/cancel`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ requestId }),
+        }).catch(() => {})
+      }
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort, { once: true })
+      try {
+        const res = await fetch(`${active.baseUrl}/api/spec-assistant/propose`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${active.token}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ confirmed: true, requestId, contextJson, approvalCode }),
+          signal,
+        })
+        const body = await res.json().catch(() => null)
+        if (session.current?.gen !== active.gen)
+          return { ok: false, error: 'cancelled' }
+        if (!res.ok)
+          return {
+            ok: false,
+            error: isSpecAssistantErrorCode(body?.code) ? body.code : 'network',
+          }
+        return { ok: true, proposals: body?.proposals }
+      } catch {
+        return {
+          ok: false,
+          error: signal.aborted ? 'cancelled' : 'network',
+        }
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+      }
+    },
+    [],
+  )
+
   const fetchObservedDiff = useCallback(
     async (result: ImportedResult): Promise<DiffSummary | null> => {
       const active = session.current
@@ -1008,6 +1112,9 @@ export function useBridgeConnection(
     vercelConnection,
     vercelRunning,
     observeVercel,
+    proposeSpec,
+    registerSpecPreview,
+    retireSpecPreview,
     cancelVerification,
     writeHandoff,
     connect,

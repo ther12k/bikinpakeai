@@ -18,6 +18,7 @@ import { MindMap } from './planning/MindMap'
 import { DetailedPlan } from './planning/DetailedPlan'
 import { PlanningEditor, type PlanningDraft } from './planning/PlanningEditor'
 import { SpecAssistant } from './planning/SpecAssistant'
+import type { BridgeConnection } from './BridgePanel'
 import { CheckLine, IconButton, Modal } from './UI'
 
 type Props = {
@@ -29,6 +30,7 @@ type Props = {
   notify: (message: string) => void
   onTasks: () => void
   taskCount: number
+  bridge: BridgeConnection
 }
 const planningViews = [
   ['map', 'Mind map', GitFork],
@@ -46,6 +48,7 @@ export function PlanningWorkspace({
   notify,
   onTasks,
   taskCount,
+  bridge,
 }: Props) {
   const [view, setView] = useStored<PlanningView>(projectKey('planning-view', project), 'map')
   const [editor, setEditor] = useState<Editor | null>(null)
@@ -393,7 +396,16 @@ export function PlanningWorkspace({
               <ArrowRight size={10} />
             </button>
           </div>
-          <SpecAssistant />
+          <SpecAssistant
+            plan={plan}
+            onChange={onChange}
+            transport={bridge.repo ? bridge.proposeSpec : null}
+            registerPreview={bridge.repo ? bridge.registerSpecPreview : null}
+            retirePreview={bridge.repo ? bridge.retireSpecPreview : null}
+            enabled={Boolean(bridge.repo?.capabilities?.specAssistant)}
+            account={bridge.repo?.capabilities?.specAssistantAccount ?? null}
+            model={bridge.repo?.capabilities?.specAssistantModel ?? null}
+          />
         </section>
         {editor && (
           <PlanningEditor
