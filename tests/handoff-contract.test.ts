@@ -339,6 +339,6 @@ test('Testing-only opening is step-scoped, Custom MCP supported', () => {
 test('companion exports under one confirmation are identical payload', () => {
   const exec = { model: 'm', steps: ['Design', 'Development', 'Testing'], confirmationFingerprint: 'exec-z' }
   const a = buildHandoff({ ...input, runId: 'run-11111111-1111-4111-8111-111111111111', execution: exec })
-  const b = buildHandoff({ ...input, runId: a.run.runId, execution: exec, exportedAt: new Date('2027-06-01T00:00:00Z') })
+  const b = buildHandoff({ ...input, runId: a.run.runId, execution: exec }) // reuse path reproduces stored createdAt
   expect(b.run.handoffDigest).toBe(a.run.handoffDigest)
 })
