@@ -304,3 +304,17 @@ test('handoff validator rejects fixture minus each required field', () => {
     expect(validateHandoff(broken).ok).toBe(false)
   }
 })
+
+test('confirmed execution binding rides in payload + digest, ctx unchanged', () => {
+  const plain = buildHandoff(input)
+  const bound = buildHandoff({ ...input, execution: { model: 'user-model', steps: ['Design'], confirmationFingerprint: 'exec-abc' } })
+  expect(bound.ctxId).toBe(plain.ctxId)
+  expect(bound.agent).toMatchObject({ model: 'user-model', steps: ['Design'], confirmationFingerprint: 'exec-abc' })
+  expect(bound.run.handoffDigest).not.toBe(plain.run.handoffDigest)
+  expect(validateHandoff(bound).ok).toBe(true)
+  expect(renderHandoffMarkdown(bound)).toContain('Confirmed execution')
+  const tampered = { ...bound, agent: { ...bound.agent, steps: ['Testing'] } }
+  expect(validateHandoff(tampered).ok).toBe(false)
+  const partial = { ...bound, agent: { preferred: 'Pi', supported: bound.agent.supported, model: 'm' } }
+  expect(validateHandoff(partial).ok).toBe(false)
+})

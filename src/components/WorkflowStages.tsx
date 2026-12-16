@@ -198,6 +198,7 @@ export function DevelopmentWorkspace({
     repoHead: string
     markdown: string
     json: string
+    confirmationFingerprint: string
     expectedExisting: Record<string, string | null>
     existing: { name: string; exists: boolean; sha256: string | null; refused?: string }[]
   } | null>(null)
@@ -273,6 +274,7 @@ export function DevelopmentWorkspace({
   // this workspace owner; a delayed copy finishing after a newer
   // export must not overwrite that export's run record (Dot P2).
   const exportGuard = useRef(new ExportOrderGuard())
+  useEffect(() => { if (!execConfirmed) setWritePreview(null) }, [execConfirmed])
   useEffect(() => {
     mounted.current = true
     const guard = exportGuard.current
@@ -304,6 +306,7 @@ export function DevelopmentWorkspace({
         settings,
         // Bridge-observed identity when connected; explicit nulls in
         // the handoff when not (unknown/new repo is stated, not omitted).
+        execution: execConfirmation && execConfirmed ? { model: execConfirmation.model, steps: [...execConfirmation.steps], confirmationFingerprint: execConfirmation.fingerprint } : undefined,
         repositoryId: bridge.repo?.repoId ?? null,
         baseCommit: bridge.repo?.head ?? null,
       },
@@ -410,6 +413,7 @@ export function DevelopmentWorkspace({
       repoHead: bridge.repo.head,
       markdown: renderHandoffMarkdown(handoff),
       json: JSON.stringify(handoff, null, 2),
+      confirmationFingerprint: execConfirmation?.fingerprint ?? '',
       expectedExisting,
       existing: existing.map((f) => ({
         name: f.name, exists: f.exists, sha256: f.sha256, refused: f.refused,
@@ -420,6 +424,8 @@ export function DevelopmentWorkspace({
     const preview = writePreview
     if (!preview) return
     const stale =
+      !execConfirmed ||
+      execConfirmation?.fingerprint !== preview.confirmationFingerprint ||
       !mounted.current ||
       latestImport.current.project !== project ||
       specIdentityOf(latestImport.current.specInput).ctxId !== preview.ctxId ||
@@ -563,7 +569,8 @@ export function DevelopmentWorkspace({
           <p className="handoff-note">
             Plan → Tasks detail: our model — {resolvePlanTasksModel(true).label},
             GLM fallback only if Sol is unavailable and always labeled
-            (no silent swap). Design → Testing: your own harness + model,
+            (no silent swap; generation wiring lands with the MCP PR,
+            manual planning stays default until then). Design → Testing: your own harness + model,
             or Luna.
           </p>
           {agent !== 'Luna' && (
