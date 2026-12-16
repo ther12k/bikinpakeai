@@ -205,6 +205,18 @@ try {
   await page.getByRole('button', { name: /confirm design/i }).click()
   await page.waitForTimeout(300)
   await shot('04a-confirmation-gate')
+  // Stale preview: prepare, invalidate confirmation, assert zero bridge write
+  await writeBtn.click()
+  await page.waitForTimeout(800)
+  await page.getByLabel('Your execution model').fill('stale-model')
+  await page.waitForTimeout(500)
+  const staleGone = await page.getByRole('button', { name: /confirm (write|overwrite)/i }).count() === 0
+  const noFileYet = !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.v3.json'))
+  record('Stale preview zero write', staleGone && noFileYet, `preview gone=${staleGone} no handoff file=${noFileYet}`)
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.waitForTimeout(300)
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(300)
   await writeBtn.click()
   await page.waitForTimeout(1200)
   await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()

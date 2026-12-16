@@ -229,7 +229,7 @@ export function DevelopmentWorkspace({
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
+    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
     steps: normalizeSteps(execSteps),
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'
@@ -597,7 +597,7 @@ export function DevelopmentWorkspace({
           <p className="handoff-note" role="status">
             Scope: {execRequest.scope}. Harness/model: {execRequest.harness}
             {execRequest.model ? ` · ${execRequest.model}` : ' · (enter your model)'}.
-            Steps: {execSteps.join(' → ') || 'none'}. {execRequest.costRisk}
+            Steps: {execRequest.steps.join(' → ') || 'none'}. {execRequest.costRisk}
             {' '}Cancel dispatches nothing; changing scope, harness, model or
             steps requires re-confirmation.
           </p>
