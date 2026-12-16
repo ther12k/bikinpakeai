@@ -94,6 +94,11 @@ import {
   type DeploymentScope,
 } from '../deployment-evidence'
 import type { VercelObservationBundle } from '../vercel-observation'
+import {
+  confirmExecution, isExecutionConfirmed,
+  resolvePlanTasksModel, EXECUTION_STEPS,
+  type ExecutionConfirmation, type ExecutionRequest, type ExecutionStep,
+} from '../routing'
 
 export type { Release }
 
@@ -197,6 +202,10 @@ export function DevelopmentWorkspace({
     existing: { name: string; exists: boolean; sha256: string | null; refused?: string }[]
   } | null>(null)
   const [writeError, setWriteError] = useState('')
+  const [execModel, setExecModel] = useState('')
+  const [execSteps, setExecSteps] = useState<ExecutionStep[]>([...EXECUTION_STEPS])
+  const [execConfirmation, setExecConfirmation] = useState<ExecutionConfirmation | null>(null)
+  const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
@@ -212,6 +221,19 @@ export function DevelopmentWorkspace({
   const currentSpec = specIdentityOf(specInput)
   // A newer export of the same spec supersedes the accepted result at
   // use time: it becomes history, not evidence for the new run (P1).
+  const execRequest: ExecutionRequest = {
+    project,
+    runId: activeExportedRun(handoffRun, currentSpec.ctxId)?.runId ?? `pending-${currentSpec.ctxId}`,
+    sessionId: execSession,
+    harness: agent,
+    model: agent === 'Luna' ? 'Luna' : execModel.trim(),
+    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · branch ${branch}`,
+    steps: execSteps,
+    costRisk: agent === 'Luna'
+      ? 'Luna worker usage may cost money; no deploy is authorized.'
+      : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
+  }
+  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest)
   const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId)
   const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun)
   const expiryMessage = resultExpiryMessage(
@@ -300,6 +322,7 @@ export function DevelopmentWorkspace({
   // The persisted record includes repositoryId + baseCommit observed
   // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
+    if (!execConfirmed) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
@@ -339,6 +362,7 @@ export function DevelopmentWorkspace({
     }
   }
   const exportHandoff = (format: 'markdown' | 'json') => {
+    if (!execConfirmed) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
@@ -363,6 +387,7 @@ export function DevelopmentWorkspace({
   // existing digests), write only on the confirm click. The bridge
   // capability is operator-authorized; manual download stays above.
   const prepareWrite = () => {
+    if (!execConfirmed) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     setWriteError('')
     if (!bridge.repo?.capabilities?.handoffWrite) {
       setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
@@ -511,6 +536,7 @@ export function DevelopmentWorkspace({
                 ['Claude Code', Sparkles],
                 ['Codex', Boxes],
                 ['OpenCode', Code2],
+                ['Luna', Sparkles],
               ] as const
             ).map(([name, Icon]) => (
               <button
@@ -533,6 +559,61 @@ export function DevelopmentWorkspace({
             <GitBranch size={14} />
             {branch}
           </div>
+          <div className="section-eyebrow section-gap">MODEL ROUTING</div>
+          <p className="handoff-note">
+            Plan → Tasks detail: our model — {resolvePlanTasksModel(true).label},
+            GLM fallback only if Sol is unavailable and always labeled
+            (no silent swap). Design → Testing: your own harness + model,
+            or Luna.
+          </p>
+          {agent !== 'Luna' && (
+            <label className="handoff-note">
+              Your model for {agent}
+              <input
+                value={execModel}
+                onChange={(e) => setExecModel(e.target.value)}
+                placeholder="e.g. your-model-name"
+                aria-label="Your execution model"
+                style={{ width: '100%', marginTop: 4 }}
+              />
+            </label>
+          )}
+          <div className="section-eyebrow section-gap">CONFIRM EXECUTION</div>
+          <p className="handoff-note" role="status">
+            Scope: {execRequest.scope}. Harness/model: {execRequest.harness}
+            {execRequest.model ? ` · ${execRequest.model}` : ' · (enter your model)'}.
+            Steps: {execSteps.join(' → ') || 'none'}. {execRequest.costRisk}
+            {' '}Cancel dispatches nothing; changing scope, harness, model or
+            steps requires re-confirmation.
+          </p>
+          <div>
+            {EXECUTION_STEPS.map((step) => (
+              <label key={step} className="handoff-note" style={{ display: 'block' }}>
+                <input
+                  type="checkbox"
+                  checked={execSteps.includes(step)}
+                  onChange={(e) => setExecSteps((prev) => e.target.checked ? [...prev, step] : prev.filter((x) => x !== step))}
+                />{' '}{step}
+              </label>
+            ))}
+          </div>
+          {execConfirmed ? (
+            <>
+              <p className="handoff-note">Confirmed for this project, run and session.</p>
+              <button type="button" className="secondary-btn full-width" onClick={() => { setExecConfirmation(null); notify('Execution confirmation cancelled — nothing dispatched.') }}>
+                Cancel confirmation
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="secondary-btn full-width"
+              disabled={!execRequest.model || execSteps.length === 0}
+              onClick={() => { try { setExecConfirmation(confirmExecution(execRequest)); notify('Execution confirmed for Design → Testing.') } catch (e) { notify(e instanceof Error ? e.message : 'Cannot confirm execution') } }}
+            >
+              Confirm Design → Testing with {execRequest.harness}
+            </button>
+          )}
           <div className="section-eyebrow section-gap">AGENT HANDOFF</div>
           <p className="handoff-note">
             Export the approved plan, tasks, and design for {agent}. The agent
@@ -543,6 +624,7 @@ export function DevelopmentWorkspace({
           <button
             type="button"
             className="secondary-btn full-width"
+            disabled={!execConfirmed}
             onClick={() => void copyPrompt()}
           >
             <Copy size={13} />
@@ -551,6 +633,7 @@ export function DevelopmentWorkspace({
           <button
             type="button"
             className="secondary-btn full-width"
+            disabled={!execConfirmed}
             onClick={() => exportHandoff('markdown')}
           >
             <FileText size={13} />
@@ -559,6 +642,7 @@ export function DevelopmentWorkspace({
           <button
             type="button"
             className="secondary-btn full-width"
+            disabled={!execConfirmed}
             onClick={() => exportHandoff('json')}
           >
             <Braces size={13} />
@@ -567,7 +651,7 @@ export function DevelopmentWorkspace({
           <button
             type="button"
             className="secondary-btn full-width"
-            disabled={!bridge.repo?.capabilities?.handoffWrite || bridge.busy}
+            disabled={!execConfirmed || !bridge.repo?.capabilities?.handoffWrite || bridge.busy}
             onClick={prepareWrite}
           >
             <Upload size={13} />

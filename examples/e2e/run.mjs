@@ -184,7 +184,16 @@ try {
   let panel = await page.locator('.bridge-panel').innerText()
   record('Development bridge', /clean tree|changed file/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 220))
 
-  await page.getByRole('button', { name: /write handoff to repository/i }).click()
+  // Confirmation gate: dispatch is disabled until the user confirms
+  // Design -> Testing with their harness/model (zero dispatch before).
+  const writeBtn = page.getByRole('button', { name: /write handoff to repository/i })
+  record('Confirmation gate', await writeBtn.isDisabled(), 'handoff dispatch disabled before confirmation')
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  await page.waitForTimeout(500)
+  record('Confirmation accepted', await writeBtn.isEnabled(), 'dispatch enabled after explicit confirmation')
+  await shot('04a-confirmation-gate')
+  await writeBtn.click()
   await page.waitForTimeout(1200)
   await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
   await page.waitForTimeout(1800)
@@ -259,7 +268,7 @@ try {
   // must say Not ready, deployment must be Not observed, and no enabled
   // publish/deploy action may exist.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
-  await page.getByRole('heading', { name: 'Deploy' }).waitFor({ timeout: 10000 })
+  await page.getByRole('heading', { name: 'Deploy', exact: true }).waitFor({ timeout: 10000 })
   for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
     const box = page.getByLabel(label)
     if (!(await box.isChecked())) await box.check()
@@ -271,7 +280,7 @@ try {
     if (await publishButtons.nth(i).isEnabled()) enabledPublish++
   }
   const deployChecks = {
-    heading: await page.getByRole('heading', { name: 'Deploy' }).isVisible(),
+    heading: await page.getByRole('heading', { name: 'Deploy', exact: true }).isVisible(),
     notReady: await page.getByText('Not ready to deploy').isVisible(),
     readyToReleaseNo: await page.getByText(/No — preflight gate/).isVisible(),
     deploymentNotObserved: await page.getByText('Not observed', { exact: true }).isVisible(),
