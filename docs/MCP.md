@@ -4,7 +4,7 @@ Local stdio MCP server: `bun mcp/server.ts` (script: `bun run mcp`).
 Bind it to one project root and require a token in shared setups:
 
 ```sh
-BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> bun run mcp
+BIKINPAKEAI_MCP_ROOT=/path/to/project BIKINPAKEAI_MCP_TOKEN=<local-secret> BIKINPAKEAI_MCP_OPERATOR_CODE=<operator-code> bun run mcp
 ```
 
 Client passes the token as `params.token` on `initialize`. The server
@@ -19,7 +19,12 @@ Path/symlink escapes from the bound root are refused.
   (`plan_tasks_route`). No live generation call by this server;
   manual planning remains default — no claim otherwise.
 - Design → Development → Testing: user's own harness + model or
-  Luna. `execution_confirm` requires explicit user `confirmed=true`
+  Luna. Harness authentication is **not** operator consent:
+  `execution_confirm` additionally requires the operator code the
+  operator set in their own terminal env, presented per confirmation
+  and never stored/logged; without it configured MCP cannot record
+  consent at all (use the app confirmation gate). It requires
+  explicit user `confirmed=true`
   with scope/harness/model/steps/cost-risk; decline/cancel clears
   confirmation, zero dispatch. Any change invalidates the fingerprint
   (`execution_status` false) and requires re-confirmation.
