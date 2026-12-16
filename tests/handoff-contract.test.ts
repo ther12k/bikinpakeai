@@ -335,3 +335,10 @@ test('Testing-only opening is step-scoped, Custom MCP supported', () => {
   expect(bound.instructions.join('\n')).not.toContain('Implement the tasks')
   expect(renderHandoffMarkdown(bound)).not.toContain('You are implementing')
 })
+
+test('companion exports under one confirmation are identical payload', () => {
+  const exec = { model: 'm', steps: ['Design', 'Development', 'Testing'], confirmationFingerprint: 'exec-z' }
+  const a = buildHandoff({ ...input, runId: 'run-11111111-1111-4111-8111-111111111111', execution: exec })
+  const b = buildHandoff({ ...input, runId: a.run.runId, execution: exec, exportedAt: new Date('2027-06-01T00:00:00Z') })
+  expect(b.run.handoffDigest).toBe(a.run.handoffDigest)
+})

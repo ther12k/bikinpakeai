@@ -207,11 +207,11 @@ try {
   await shot('04a-confirmation-gate')
   // Stale preview: prepare, invalidate confirmation, assert zero bridge write
   await writeBtn.click()
-  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).waitFor({ timeout: 10000 })
   await page.getByLabel('Your execution model').fill('stale-model')
   await page.waitForTimeout(500)
   const staleGone = await page.getByRole('button', { name: /confirm (write|overwrite)/i }).count() === 0
-  const noFileYet = !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.v3.json'))
+  const noFileYet = !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.v3.json')) && !fs.existsSync(path.join(bound, 'bikinpakeai-handoff.md'))
   record('Stale preview zero write', staleGone && noFileYet, `preview gone=${staleGone} no handoff file=${noFileYet}`)
   await page.getByLabel('Your execution model').fill('e2e-fixture-model')
   await page.waitForTimeout(300)
@@ -261,6 +261,7 @@ try {
   panel = await page.locator('.bridge-panel').innerText()
   record('Result v3 accept + Repo matched', panel.includes('Repo matched'), panel.replace(/\n+/g, ' | ').slice(0, 300))
   await shot('05-development-result')
+  record('Consent ends at acceptance', await writeBtn.isDisabled(), 'dispatch disabled after result accepted until new confirmation')
 
   // Locally verified runner
   const verifyBtn = page.getByRole('button', { name: /run verification/i })

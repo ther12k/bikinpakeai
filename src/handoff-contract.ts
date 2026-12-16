@@ -305,7 +305,7 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
   const baseCommit = input.baseCommit ?? null
   const instructions = [
     `You are working on "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId})${input.execution ? ` — confirmed steps only: ${input.execution.steps.join(', ')}` : ''}.`,
-    `Read ${HANDOFF_FILENAME} for the machine-readable task list; task ids are stable — report results against them.`,
+    `If ${HANDOFF_FILENAME} is present, use it ONLY when its run.runId is exactly "${runId}" and its run.handoffDigest matches this handoff; otherwise ignore it as a stale companion file — this prompt/markdown is self-contained for task ids and scope.`,
     ...(input.execution ? [`Confirmed execution scope: only these steps — ${input.execution.steps.join(', ')} — with harness ${input.agent} / model ${input.execution.model} (confirmation ${input.execution.confirmationFingerprint}). Do not run steps outside this scope.`] : []),
     ...(!input.execution || input.execution.steps.includes('Design') ? ['Review/produce the design screens within the approved plan; do not change product scope.'] : []),
     ...(!input.execution || input.execution.steps.includes('Development') ? ['Implement the tasks in order, keeping changes scoped to the approved plan and design screens.'] : []),

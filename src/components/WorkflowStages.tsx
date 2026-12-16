@@ -276,6 +276,14 @@ export function DevelopmentWorkspace({
   // export must not overwrite that export's run record (Dot P2).
   const exportGuard = useRef(new ExportOrderGuard())
   useEffect(() => { if (!execConfirmed) { setWritePreview(null); if (execConfirmation) setExecConfirmation(null) } }, [execConfirmed, execConfirmation])
+  // Acceptance boundary: consent ends when its run's result is
+  // accepted/imported. Further copy/download/write needs a new
+  // confirmation, which mints a fresh run ID (never same ID, new digest).
+  useEffect(() => {
+    if (execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId) {
+      setExecConfirmation(null); setWritePreview(null); setReservedRunId(newRunId())
+    }
+  }, [importedResult, execConfirmation])
   useEffect(() => {
     mounted.current = true
     const guard = exportGuard.current

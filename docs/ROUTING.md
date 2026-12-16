@@ -30,3 +30,8 @@ Canonical decision (Rizky, 2026-12-16):
 HOLDs unchanged: real-provider enablement needs disposable-key smoke
 + operator approval; G8 external validation remains OPEN; no add-key
 UI; manual planning remains the default.
+
+Repeat copy/download/write under one confirmation are alternate
+formats of the SAME run (same runId/digest); a new confirmation
+mints a fresh run. Companion JSON with a different runId/digest
+must be ignored as stale (stated in handoff instructions).
