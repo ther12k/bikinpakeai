@@ -1875,11 +1875,21 @@ export function createBridge(options: BridgeOptions) {
   // account, and live pairing session; propose must present it.
   const specApprovals = new Map<string, {
     code: string
+    /** One-time token for the bridge-served trusted approval page;
+     * printed only in this terminal, never returned to workspace. */
+    pageToken: string
+    contextJson: string
     contextDigest: string
     sessionToken: string
     expiresAt: number
     attempts: number
+    /** Set only by the operator approving on the bridge page. */
+    approved: boolean
   }>()
+  // Request-scoped cancellation from approval through settlement
+  // (Dot PR #27 P2): cancel before dispatch prevents dispatch;
+  // cancel during provider call rejects any late result.
+  const specCancelled = new Set<string>()
   let specDispatches = 0
   let specLastDispatchAt = 0
   // Result watching (slice 2): fs.watch on the repo root, filtered to
@@ -1973,6 +1983,47 @@ export function createBridge(options: BridgeOptions) {
         return new Response(readFileSync(options.workspaceFile), {
           headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
         })
+      }
+      // Trusted approval surface (Dot PR #27 P2): the operator
+      // opens this bridge-served page from the terminal link and
+      // sees the exact registered context bytes rendered by the
+      // bridge itself — not by workspace JavaScript. The one-time
+      // page token exists only in the terminal log line.
+      const approvalPage = url.pathname.match(
+        /^\/spec-approval\/([0-9a-f]{32})(\/approve)?$/,
+      )
+      if (approvalPage) {
+        const hostOk = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
+        const entry = [...specApprovals.entries()].find(
+          ([, a]) => a.pageToken === approvalPage[1],
+        )
+        const html = (body: string, status = 200) =>
+          new Response(
+            `<!doctype html><meta charset="utf-8"><title>Spec review approval</title>` +
+              `<body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px">${body}</body>`,
+            { status, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
+          )
+        if (!hostOk || !entry || entry[1].expiresAt <= Date.now())
+          return html('<h1>Approval link expired or invalid</h1>', 404)
+        const [, approval] = entry
+        const escapeHtml = (text: string) =>
+          text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        if (req.method === 'POST' && approvalPage[2]) {
+          approval.approved = true
+          return html(
+            '<h1>Approved</h1><p>Return to the workspace and enter the terminal approval code to send exactly this preview.</p>',
+          )
+        }
+        if (req.method !== 'GET') return html('<h1>Method not allowed</h1>', 405)
+        return html(
+          `<h1>Approve spec review?</h1>` +
+            `<p>Account <strong>${escapeHtml(specAccount ?? '')}</strong> · context sha256:${approval.contextDigest.slice(0, 12)} · expires in 5 minutes. ` +
+            `This is the exact context that will be sent to the provider. Approving here plus the terminal code in the workspace sends it; proposals never mutate the plan.</p>` +
+            `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#faf8fd;border:1px solid #e9e4ef;border-radius:8px;padding:12px">${escapeHtml(approval.contextJson)}</pre>` +
+            (approval.approved
+              ? '<p><strong>Already approved.</strong></p>'
+              : `<form method="post" action="/spec-approval/${approval.pageToken}/approve"><button type="submit">Approve exactly this context</button></form>`),
+        )
       }
       if (!url.pathname.startsWith('/api/'))
         return json({ error: 'not found' }, 404, origin)
@@ -2482,9 +2533,16 @@ export function createBridge(options: BridgeOptions) {
             !isSpecRequestId(body.requestId)
           )
             return json({ code: 'invalid-context', error: 'cancel requires a requestId only' }, 400, origin)
-          if (!specInFlight || specActiveRequestId !== body.requestId || !specAbort)
-            return json({ code: 'busy', error: 'no such spec review is running' }, 409, origin)
-          specAbort.abort()
+          // Request-scoped from approval through settlement: record
+          // the cancellation even if dispatch has not started yet
+          // (body-read/validation), retire any approval, and abort
+          // an active provider call. Already-accepted provider
+          // work may still count toward cost.
+          if (specCancelled.size >= 100) specCancelled.clear()
+          specCancelled.add(body.requestId)
+          specApprovals.delete(body.requestId)
+          if (specInFlight && specActiveRequestId === body.requestId)
+            specAbort?.abort()
           return json({ ok: true, cancelling: true }, 200, origin)
         }
 
@@ -2521,7 +2579,11 @@ export function createBridge(options: BridgeOptions) {
         const contextDigest = createHash('sha256').update(body.contextJson).digest('hex')
 
         if (isPreview) {
-          if (specRequestIds.has(body.requestId) || specApprovals.has(body.requestId))
+          if (
+            specRequestIds.has(body.requestId) ||
+            specApprovals.has(body.requestId) ||
+            specCancelled.has(body.requestId)
+          )
             return json({ code: 'duplicate', error: 'that spec review was already registered' }, 409, origin)
           // Bound outstanding approvals; expired ones are pruned.
           const now = Date.now()
@@ -2530,16 +2592,20 @@ export function createBridge(options: BridgeOptions) {
           if (specApprovals.size >= 5)
             return json({ code: 'busy', error: 'too many pending spec review approvals' }, 409, origin)
           const code = String(randomBytes(3).readUIntBE(0, 3) % 1_000_000).padStart(6, '0')
+          const pageToken = randomBytes(16).toString('hex')
           const expiresAt = now + 5 * 60_000
           specApprovals.set(body.requestId, {
             code,
+            pageToken,
+            contextJson: body.contextJson,
             contextDigest,
             sessionToken: sessionToken!,
             expiresAt,
             attempts: 0,
+            approved: false,
           })
           log(
-            `Spec review approval code: ${code} (account ${specAccount}, context sha256:${contextDigest.slice(0, 12)}, expires in 5 minutes) — enter it in the workspace to send exactly this preview.`,
+            `Spec review approval: open http://127.0.0.1:${server.port}/spec-approval/${pageToken} to inspect and approve the exact context (account ${specAccount}, sha256:${contextDigest.slice(0, 12)}), then enter approval code ${code} in the workspace. Expires in 5 minutes.`,
           )
           return json(
             { requestId: body.requestId, contextDigest, expiresAt: new Date(expiresAt).toISOString() },
@@ -2552,9 +2618,15 @@ export function createBridge(options: BridgeOptions) {
         // except the provider call itself.
         if (specInFlight)
           return json({ code: 'busy', error: 'a spec review is already running' }, 409, origin)
+        if (specCancelled.has(body.requestId))
+          return json(
+            { code: 'cancelled', error: 'that spec review was cancelled; nothing sent' },
+            409, origin,
+          )
         const approval = specApprovals.get(body.requestId)
         if (
           !approval ||
+          !approval.approved ||
           approval.sessionToken !== sessionToken ||
           approval.contextDigest !== contextDigest ||
           approval.expiresAt <= Date.now()
@@ -2562,7 +2634,7 @@ export function createBridge(options: BridgeOptions) {
           if (approval && approval.expiresAt <= Date.now())
             specApprovals.delete(body.requestId)
           return json(
-            { code: 'invalid-context', error: 'no live bridge approval for exactly this preview; review again' },
+            { code: 'invalid-context', error: 'no live bridge approval for exactly this preview (approve it on the bridge page first); review again' },
             403, origin,
           )
         }
@@ -2603,6 +2675,11 @@ export function createBridge(options: BridgeOptions) {
             signal: abort.signal,
             timeoutMs: specLimits.timeoutMs,
           })
+          if (specCancelled.has(body.requestId as string))
+            return json(
+              { code: 'cancelled', error: 'spec review was cancelled; no proposals issued (accepted provider work may still count)' },
+              409, origin,
+            )
           if (!sessionAlive())
             return json(
               { code: 'cancelled', error: 'session changed during spec review; no proposals issued' },
@@ -2643,6 +2720,7 @@ export function createBridge(options: BridgeOptions) {
         specAbort?.abort()
         specRequestIds.clear()
         specApprovals.clear()
+        specCancelled.clear()
         token = null
         pairedOrigin = null
         sessionId = null

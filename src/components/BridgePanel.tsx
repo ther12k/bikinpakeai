@@ -134,6 +134,8 @@ export type BridgeConnection = {
   proposeSpec: SpecTransport
   /** Register the exact preview with the bridge; it prints a
    * one-time approval code in its terminal (never returned here). */
+  /** Retire an abandoned preview approval (frees its slot). */
+  retireSpecPreview: (requestId: string) => Promise<void>
   registerSpecPreview: (input: {
     requestId: string
     contextJson: string
@@ -941,6 +943,19 @@ export function useBridgeConnection(
     [],
   )
 
+  const retireSpecPreview = useCallback(async (requestId: string) => {
+    const active = session.current
+    if (!active) return
+    await fetch(`${active.baseUrl}/api/spec-assistant/cancel`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${active.token}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ requestId }),
+    }).catch(() => {})
+  }, [])
+
   const proposeSpec: SpecTransport = useCallback(
     async ({ requestId, contextJson, approvalCode, signal }) => {
       const active = session.current
@@ -1099,6 +1114,7 @@ export function useBridgeConnection(
     observeVercel,
     proposeSpec,
     registerSpecPreview,
+    retireSpecPreview,
     cancelVerification,
     writeHandoff,
     connect,

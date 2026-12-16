@@ -280,10 +280,16 @@ Implementation by Muse, attributed honestly.
   key without account binding refuses startup.
 - Bridge-owned approval (Dot PR #27 P2): registering the exact
   preview at `POST /api/spec-assistant/preview` mints a one-time
-  6-digit code printed only in the bridge terminal, bound to the
-  context sha256 digest, account, and live pairing session
-  (5-minute expiry, 5 attempts, max 5 outstanding). A
-  client-asserted confirmed flag alone never dispatches.
+  6-digit code and a bridge-served trusted approval page link,
+  both printed only in the bridge terminal, bound to the context
+  sha256 digest, account, and live pairing session (5-minute
+  expiry, 5 attempts, max 5 outstanding). The operator inspects
+  the exact registered bytes on the bridge page (rendered by the
+  bridge, escaped, loopback host only, one-time token) and
+  approves there; propose requires both that approval and the
+  terminal code. A client-asserted confirmed flag alone, or a
+  workspace-rendered preview alone, never dispatches. Abandoned
+  previews retire via the cancel endpoint, freeing slots.
 - Endpoint: `POST /api/spec-assistant/propose` on the paired,
   origin-bound bridge session. Body is exactly
   `{confirmed:true, requestId, contextJson, approvalCode}` — strict key allowlist;
@@ -302,9 +308,11 @@ Implementation by Muse, attributed honestly.
   bodies never read on error/returned/logged. Disconnect aborts
   upstream and no proposals issue to a changed session.
   Cancel/close/edit propagates via `POST /api/spec-assistant/cancel`
-  (requestId-bound) to the bridge provider controller without
-  unpairing; the slot releases and no late result is issued, but
-  provider work already accepted may still count toward cost.
+  (requestId-bound, recorded from approval through settlement) to
+  the bridge without unpairing: cancel before dispatch prevents
+  dispatch entirely, cancel during the provider call aborts it
+  and rejects any late result, and the slot releases. Provider
+  work already accepted may still count toward cost.
 - Client revalidates proposals before display; per-item
   accept/reject; accept checks the plan fingerprint at the
   mutation boundary and appends via normal `updatePlan`.

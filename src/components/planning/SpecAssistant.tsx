@@ -27,6 +27,7 @@ export function SpecAssistant({
   onChange,
   transport,
   registerPreview,
+  retirePreview,
   enabled,
   account,
   model,
@@ -41,6 +42,7 @@ export function SpecAssistant({
         error?: string
       }>)
     | null
+  retirePreview: ((requestId: string) => Promise<void>) | null
   enabled: boolean
   account: string | null
   model: string | null
@@ -54,11 +56,21 @@ export function SpecAssistant({
   const planRef = useRef(plan)
   planRef.current = plan
 
-  // Plan edits outside an accepted append discard preview/results
-  // and abort in-flight sends (accept moves the fingerprint first).
+  const previewRequestId = useRef<string | null>(null)
+  const retire = () => {
+    const id = previewRequestId.current
+    previewRequestId.current = null
+    if (id && retirePreview) void retirePreview(id)
+  }
+  // Plan edits outside an accepted append discard preview/results,
+  // abort in-flight sends, and retire the bridge approval slot
+  // (accept moves the fingerprint first).
   useEffect(() => {
+    const before = session.current?.state.phase
     session.current?.planChanged(plan)
+    if (before === 'preview' && session.current?.state.phase !== 'preview') retire()
     refresh()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [plan])
 
   // Bridge disconnect / capability loss discards transient state.
@@ -69,7 +81,14 @@ export function SpecAssistant({
     }
   }, [enabled])
 
-  useEffect(() => () => session.current?.reset(), [])
+  useEffect(
+    () => () => {
+      retire()
+      session.current?.reset()
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  )
 
   const [approvalCode, setApprovalCode] = useState('')
   const [contextDigest, setContextDigest] = useState<string | null>(null)
@@ -78,13 +97,18 @@ export function SpecAssistant({
     setApprovalCode('')
     setContextDigest(null)
     setRegisterError('')
+    retire()
     const state = session.current?.review(planRef.current)
     refresh()
     if (state?.phase !== 'preview' || !registerPreview) return
+    previewRequestId.current = state.preview.requestId
     const registered = await registerPreview({
       requestId: state.preview.requestId,
       contextJson: state.preview.contextJson,
     })
+    // Late registration for a superseded preview must not set
+    // digest/error state for the current one.
+    if (previewRequestId.current !== state.preview.requestId) return
     if (!registered.ok) {
       setRegisterError(
         'Could not register this preview with the bridge. Nothing was sent.',
@@ -165,10 +189,12 @@ export function SpecAssistant({
                   </p>
                   <pre className="spec-assistant-context">{state.preview.contextJson}</pre>
                   <p className="spec-assistant-note">
-                    The bridge printed a one-time approval code in its
-                    terminal for exactly this preview
+                    The bridge terminal shows an approval link and a
+                    one-time code for exactly this preview
                     {contextDigest ? ` (sha256:${contextDigest.slice(0, 12)})` : ''}.
-                    Enter it to send — the code never appears in this app.
+                    Open the link to inspect and approve the exact
+                    context on the bridge page, then enter the code
+                    here — neither appears in this app.
                   </p>
                   {registerError && (
                     <p className="spec-assistant-error" role="alert">{registerError}</p>
@@ -196,6 +222,7 @@ export function SpecAssistant({
                       type="button"
                       className="secondary-btn small-btn"
                       onClick={() => {
+                        retire()
                         session.current?.reset()
                         refresh()
                       }}

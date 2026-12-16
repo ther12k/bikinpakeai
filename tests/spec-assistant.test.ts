@@ -328,9 +328,18 @@ async function approvedBody(
   const regBody = await reg.json()
   expect(regBody.contextDigest).toMatch(/^[0-9a-f]{64}$/)
   expect(JSON.stringify(regBody)).not.toMatch(/approval code/i)
-  const line = [...ctx.logs].reverse().find((l) => l.includes('Spec review approval code:'))
-  const code = line?.match(/approval code: (\d{6})/)?.[1]
-  if (!code) throw new Error('no approval code in bridge log')
+  const line = [...ctx.logs].reverse().find((l) => l.includes('Spec review approval:'))
+  const code = line?.match(/approval code (\d{6})/)?.[1]
+  const pageUrl = line?.match(/(http:\/\/127\.0\.0\.1:\d+\/spec-approval\/[0-9a-f]{32})/)?.[1]
+  if (!code || !pageUrl) throw new Error('no approval link/code in bridge log')
+  // Trusted surface: bridge page shows exact context; approve there.
+  const page = await fetch(pageUrl)
+  expect(page.status).toBe(200)
+  const html = await page.text()
+  expect(html).toContain('Approve exactly this context')
+  expect(html).toContain('Inventory for a small shop')
+  const approve = await fetch(`${pageUrl}/approve`, { method: 'POST' })
+  expect(approve.status).toBe(200)
   return JSON.stringify({
     confirmed: true, requestId,
     contextJson: preview.preview.contextJson, approvalCode: code, ...extra,
@@ -566,6 +575,60 @@ test('bridge: approval bound to exact bytes — wrong code and swapped context r
       })
       expect(ok.status).toBe(200)
       expect(calls.length).toBe(1)
+    } finally { ctx.bridge.stop() }
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('bridge: propose before bridge-page approval refused; cancel pre-dispatch = zero dispatch', async () => {
+  const dir = makeRepo()
+  const { calls, fetchFn } = mockFetch(() => new Response(providerBody(validContent), { status: 200 }))
+  try {
+    const ctx = await pairedBridge(enabledOptions(dir, fetchFn))
+    try {
+      // Register but do NOT approve on bridge page.
+      const preview = buildSpecPreview(plan, 'req-unapproved-page1')
+      if (!preview.ok) throw new Error('preview')
+      const reg = await ctx.call('/api/spec-assistant/preview', {
+        method: 'POST',
+        body: JSON.stringify({ requestId: 'req-unapproved-page1', contextJson: preview.preview.contextJson }),
+      })
+      expect(reg.status).toBe(200)
+      const line = [...ctx.logs].reverse().find((l) => l.includes('Spec review approval:'))
+      const code = line?.match(/approval code (\d{6})/)?.[1] ?? ''
+      const refused = await ctx.call('/api/spec-assistant/propose', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmed: true, requestId: 'req-unapproved-page1',
+          contextJson: preview.preview.contextJson, approvalCode: code,
+        }),
+      })
+      expect(refused.status).toBe(403)
+      expect(calls.length).toBe(0)
+      // Cancel before dispatch, then propose with full approval:
+      // recorded cancellation wins, zero provider dispatch.
+      const body = await approvedBody(ctx, 'req-cancel-predispatch1')
+      const cancel = await ctx.call('/api/spec-assistant/cancel', {
+        method: 'POST', body: JSON.stringify({ requestId: 'req-cancel-predispatch1' }),
+      })
+      expect(cancel.status).toBe(200)
+      const after = await ctx.call('/api/spec-assistant/propose', { method: 'POST', body })
+      expect(after.status).toBe(409)
+      expect((await after.json()).code).toBe('cancelled')
+      expect(calls.length).toBe(0)
+      // Abandoned approvals retire via cancel, freeing slots.
+      for (let i = 0; i < 6; i++) {
+        const id = `req-abandoned-${i}000`
+        const p = buildSpecPreview(plan, id)
+        if (!p.ok) throw new Error('preview')
+        const r = await ctx.call('/api/spec-assistant/preview', {
+          method: 'POST',
+          body: JSON.stringify({ requestId: id, contextJson: p.preview.contextJson }),
+        })
+        expect(r.status).toBe(200)
+        await ctx.call('/api/spec-assistant/cancel', {
+          method: 'POST', body: JSON.stringify({ requestId: id }),
+        })
+      }
     } finally { ctx.bridge.stop() }
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
