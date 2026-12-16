@@ -1900,14 +1900,8 @@ export function createBridge(options: BridgeOptions) {
     for (const [id, expiresAt] of specCancelled)
       if (expiresAt <= now && id !== specActiveRequestId)
         specCancelled.delete(id)
-    // Bound memory by evicting oldest non-active entries only.
-    while (specCancelled.size > 1000) {
-      const oldest = [...specCancelled.keys()].find(
-        (id) => id !== specActiveRequestId,
-      )
-      if (!oldest) break
-      specCancelled.delete(oldest)
-    }
+    // Unexpired cancellations are never evicted (Dot PR #27 P3):
+    // admission is refused under pressure instead (see preview).
   }
   let specDispatches = 0
   let specLastDispatchAt = 0
@@ -1966,6 +1960,68 @@ export function createBridge(options: BridgeOptions) {
       },
     })
 
+
+  // Trusted approval surface on its OWN loopback origin (separate
+  // port = separate origin from the workspace, Dot PR #27 P2):
+  // the operator opens the terminal link and sees the exact
+  // registered context rendered by the bridge, not workspace JS.
+  // One-time page token exists only in the terminal log line.
+  const handleApprovalPage = (req: Request): Response => {
+    const url = new URL(req.url)
+    const host = req.headers.get('host') ?? ''
+    const match = url.pathname.match(/^\/spec-approval\/([0-9a-f]{32})(\/approve)?$/)
+    const html = (body: string, status = 200) =>
+      new Response(
+        `<!doctype html><meta charset="utf-8"><title>Spec review approval</title>` +
+          `<body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px">${body}</body>`,
+        {
+          status,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-frame-options': 'DENY',
+            'referrer-policy': 'no-referrer',
+            'content-security-policy':
+              "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+            'x-content-type-options': 'nosniff',
+          },
+        },
+      )
+    if (!match) return html('<h1>Not found</h1>', 404)
+    const hostOk = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
+    const entry = [...specApprovals.entries()].find(
+      ([, a]) => a.pageToken === match[1],
+    )
+    if (!hostOk || !entry || entry[1].expiresAt <= Date.now())
+      return html('<h1>Approval link expired or invalid</h1>', 404)
+    const [, approval] = entry
+    const escapeHtml = (text: string) =>
+      text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    if (req.method === 'POST' && match[2]) {
+      approval.approved = true
+      return html(
+        '<h1>Approved</h1><p>Return to the workspace and enter the terminal approval code to send exactly this preview.</p>',
+      )
+    }
+    if (req.method !== 'GET') return html('<h1>Method not allowed</h1>', 405)
+    return html(
+      `<h1>Approve spec review?</h1>` +
+        `<p>Account <strong>${escapeHtml(specAccount ?? '')}</strong> · context sha256:${approval.contextDigest.slice(0, 12)} · expires in 5 minutes. ` +
+        `This is the exact context that will be sent to the provider. Approving here plus the terminal code in the workspace sends it; proposals never mutate the plan.</p>` +
+        `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#faf8fd;border:1px solid #e9e4ef;border-radius:8px;padding:12px">${escapeHtml(approval.contextJson)}</pre>` +
+        (approval.approved
+          ? '<p><strong>Already approved.</strong></p>'
+          : `<form method="post" action="/spec-approval/${approval.pageToken}/approve"><button type="submit">Approve exactly this context</button></form>`),
+    )
+  }
+  const approvalServer = specAccount
+    ? Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        fetch: (req) => handleApprovalPage(req),
+      })
+    : null
+
   const server = Bun.serve({
     hostname: '127.0.0.1',
     port: options.port ?? 4317,
@@ -2003,61 +2059,9 @@ export function createBridge(options: BridgeOptions) {
           headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
         })
       }
-      // Trusted approval surface (Dot PR #27 P2): the operator
-      // opens this bridge-served page from the terminal link and
-      // sees the exact registered context bytes rendered by the
-      // bridge itself — not by workspace JavaScript. The one-time
-      // page token exists only in the terminal log line.
-      const approvalPage = url.pathname.match(
-        /^\/spec-approval\/([0-9a-f]{32})(\/approve)?$/,
-      )
-      if (approvalPage) {
-        const hostOk = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(host)
-        const entry = [...specApprovals.entries()].find(
-          ([, a]) => a.pageToken === approvalPage[1],
-        )
-        const html = (body: string, status = 200) =>
-          new Response(
-            `<!doctype html><meta charset="utf-8"><title>Spec review approval</title>` +
-              `<body style="font-family:system-ui;max-width:760px;margin:40px auto;padding:0 16px">${body}</body>`,
-            {
-              status,
-              headers: {
-                'content-type': 'text/html; charset=utf-8',
-                'cache-control': 'no-store',
-                // Isolated operator surface (Dot PR #27 P2): the
-                // workspace (same loopback origin) must not frame
-                // this page or receive its token via Referer.
-                'x-frame-options': 'DENY',
-                'referrer-policy': 'no-referrer',
-                'content-security-policy':
-                  "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
-                'x-content-type-options': 'nosniff',
-              },
-            },
-          )
-        if (!hostOk || !entry || entry[1].expiresAt <= Date.now())
-          return html('<h1>Approval link expired or invalid</h1>', 404)
-        const [, approval] = entry
-        const escapeHtml = (text: string) =>
-          text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-        if (req.method === 'POST' && approvalPage[2]) {
-          approval.approved = true
-          return html(
-            '<h1>Approved</h1><p>Return to the workspace and enter the terminal approval code to send exactly this preview.</p>',
-          )
-        }
-        if (req.method !== 'GET') return html('<h1>Method not allowed</h1>', 405)
-        return html(
-          `<h1>Approve spec review?</h1>` +
-            `<p>Account <strong>${escapeHtml(specAccount ?? '')}</strong> · context sha256:${approval.contextDigest.slice(0, 12)} · expires in 5 minutes. ` +
-            `This is the exact context that will be sent to the provider. Approving here plus the terminal code in the workspace sends it; proposals never mutate the plan.</p>` +
-            `<pre style="white-space:pre-wrap;overflow-wrap:anywhere;background:#faf8fd;border:1px solid #e9e4ef;border-radius:8px;padding:12px">${escapeHtml(approval.contextJson)}</pre>` +
-            (approval.approved
-              ? '<p><strong>Already approved.</strong></p>'
-              : `<form method="post" action="/spec-approval/${approval.pageToken}/approve"><button type="submit">Approve exactly this context</button></form>`),
-        )
-      }
+      // Approval page is NOT served here: it lives on a separate
+      // loopback origin (own port) so workspace content never
+      // shares an origin with operator approval (Dot PR #27 P2).
       if (!url.pathname.startsWith('/api/'))
         return json({ error: 'not found' }, 404, origin)
       // Fail-closed: opaque/unknown origins never reach pairing or data.
@@ -2626,6 +2630,9 @@ export function createBridge(options: BridgeOptions) {
             if (approval.expiresAt <= now) specApprovals.delete(id)
           if (specApprovals.size >= 5)
             return json({ code: 'busy', error: 'too many pending spec review approvals' }, 409, origin)
+          pruneSpecCancelled()
+          if (specCancelled.size > 1000)
+            return json({ code: 'busy', error: 'too many pending spec review cancellations; try again shortly' }, 409, origin)
           const code = String(randomBytes(3).readUIntBE(0, 3) % 1_000_000).padStart(6, '0')
           const pageToken = randomBytes(16).toString('hex')
           const expiresAt = now + 5 * 60_000
@@ -2640,7 +2647,7 @@ export function createBridge(options: BridgeOptions) {
             approved: false,
           })
           log(
-            `Spec review approval: open http://127.0.0.1:${server.port}/spec-approval/${pageToken} to inspect and approve the exact context (account ${specAccount}, sha256:${contextDigest.slice(0, 12)}), then enter approval code ${code} in the workspace. Expires in 5 minutes.`,
+            `Spec review approval: open http://127.0.0.1:${approvalServer?.port}/spec-approval/${pageToken} to inspect and approve the exact context (account ${specAccount}, sha256:${contextDigest.slice(0, 12)}), then enter approval code ${code} in the workspace. Expires in 5 minutes.`,
           )
           return json(
             { requestId: body.requestId, contextDigest, expiresAt: new Date(expiresAt).toISOString() },
@@ -2771,12 +2778,14 @@ export function createBridge(options: BridgeOptions) {
 
   return {
     server,
+    approvalPort: approvalServer?.port ?? null,
     repo,
     pairingCode: () => pairingCode,
     stop: () => {
       activeVerify?.cancel()
       specAbort?.abort()
       watcher?.close()
+      approvalServer?.stop(true)
       if (watchTimer) clearTimeout(watchTimer)
       server.stop(true)
     },

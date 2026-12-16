@@ -343,6 +343,9 @@ async function approvedBody(
   expect(html).toContain('Inventory for a small shop')
   const approve = await fetch(`${pageUrl}/approve`, { method: 'POST' })
   expect(approve.status).toBe(200)
+  // Approval surface is a separate origin from the bridge/workspace.
+  expect(new URL(pageUrl).port).not.toBe(String(ctx.bridge.server.port))
+  expect(ctx.bridge.approvalPort).toBe(Number(new URL(pageUrl).port))
   return JSON.stringify({
     confirmed: true, requestId,
     contextJson: preview.preview.contextJson, approvalCode: code, ...extra,
