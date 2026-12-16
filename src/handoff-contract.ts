@@ -133,7 +133,7 @@ export type Validation<T> =
   | { ok: true; value: T }
   | { ok: false; errors: string[] }
 
-export const SUPPORTED_AGENTS = ['Pi', 'Claude Code', 'Codex', 'OpenCode', 'ZCode', 'Luna']
+export const SUPPORTED_AGENTS = ['Pi', 'Claude Code', 'Codex', 'OpenCode', 'ZCode', 'Luna', 'Custom MCP']
 
 export const slugify = (name: string) =>
   name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'
@@ -304,7 +304,7 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
   const runId = input.runId ?? generateRunId()
   const baseCommit = input.baseCommit ?? null
   const instructions = [
-    `You are implementing "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId}).`,
+    `You are working on "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId})${input.execution ? ` — confirmed steps only: ${input.execution.steps.join(', ')}` : ''}.`,
     `Read ${HANDOFF_FILENAME} for the machine-readable task list; task ids are stable — report results against them.`,
     ...(input.execution ? [`Confirmed execution scope: only these steps — ${input.execution.steps.join(', ')} — with harness ${input.agent} / model ${input.execution.model} (confirmation ${input.execution.confirmationFingerprint}). Do not run steps outside this scope.`] : []),
     ...(!input.execution || input.execution.steps.includes('Design') ? ['Review/produce the design screens within the approved plan; do not change product scope.'] : []),

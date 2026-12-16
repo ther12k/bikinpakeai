@@ -327,3 +327,11 @@ test('Design-only confirmed scope emits no implement/verify instructions', () =>
   expect(text).not.toContain('Implement the tasks')
   expect(text).not.toContain('Run the project verification')
 })
+
+test('Testing-only opening is step-scoped, Custom MCP supported', () => {
+  const bound = buildHandoff({ ...input, agent: 'Custom MCP', execution: { model: 'm', steps: ['Testing'], confirmationFingerprint: 'exec-y' } })
+  expect(bound.agent.supported).toContain('Custom MCP')
+  expect(bound.instructions[0]).toContain('confirmed steps only: Testing')
+  expect(bound.instructions.join('\n')).not.toContain('Implement the tasks')
+  expect(renderHandoffMarkdown(bound)).not.toContain('You are implementing')
+})

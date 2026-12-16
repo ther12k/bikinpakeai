@@ -207,7 +207,7 @@ export function DevelopmentWorkspace({
   const [execSteps, setExecSteps] = useState<ExecutionStep[]>([...EXECUTION_STEPS])
   const [execConfirmation, setExecConfirmation] = useState<ExecutionConfirmation | null>(null)
   const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
-  const [reservedRunId] = useState(() => `run-${crypto.randomUUID()}`)
+  const [reservedRunId, setReservedRunId] = useState(() => `run-${crypto.randomUUID()}`)
   const resultInput = useRef<HTMLInputElement>(null)
   const count = tasks.filter(Boolean).length
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
@@ -225,11 +225,11 @@ export function DevelopmentWorkspace({
   // use time: it becomes history, not evidence for the new run (P1).
   const execRequest: ExecutionRequest = {
     project,
-    runId: activeExportedRun(handoffRun, currentSpec.ctxId)?.runId ?? reservedRunId,
+    runId: execConfirmation?.runId ?? reservedRunId,
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · branch ${branch}`,
+    scope: `${boardTasks.length} board tasks · ${currentSpec.ctxId} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
     steps: execSteps,
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'
@@ -624,7 +624,7 @@ export function DevelopmentWorkspace({
               type="button"
               className="secondary-btn full-width"
               disabled={!execRequest.model || execSteps.length === 0}
-              onClick={() => { try { setExecConfirmation(confirmExecution(execRequest)); notify('Execution confirmed for Design → Testing.') } catch (e) { notify(e instanceof Error ? e.message : 'Cannot confirm execution') } }}
+              onClick={() => { try { const runId = `run-${crypto.randomUUID()}`; setReservedRunId(runId); setExecConfirmation(confirmExecution({ ...execRequest, runId })); notify('Execution confirmed for Design → Testing.') } catch (e) { notify(e instanceof Error ? e.message : 'Cannot confirm execution') } }}
             >
               Confirm Design → Testing with {execRequest.harness}
             </button>
