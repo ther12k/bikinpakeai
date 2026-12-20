@@ -398,3 +398,15 @@ describe('handoff write original-inode rollback (Dot 89)', () => {
     expect(fs.readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8')).toBe('{"local":2}\n')
   }, 30_000)
 })
+
+describe('startup failure cleanup', () => {
+  test('occupied main port throws, first bridge intact, zero watcher acquisition on failed bind', async () => {
+    let watcherStarts = 0
+    expect(() =>
+      createBridge({ repo: dir, port: bridge.server.port, pairingCode: '999999', log: () => {}, onWatcherStart: () => watcherStarts++ }),
+    ).toThrow()
+    expect(watcherStarts).toBe(0)
+    const res = await call('/api/pair', { method: 'POST', body: JSON.stringify({ code: '000000' }) })
+    expect(res.status).not.toBe(404) // first bridge still serving
+  })
+})

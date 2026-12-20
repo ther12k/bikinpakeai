@@ -1,6 +1,15 @@
 # bikinpakeai
 
-A workspace for taking a software project from Planning through Deploy. New projects start blank by default. Choose **Klinik Gigi** on the creation page to explore the optional sample project. Project state lives in the browser; there is no hosted backend or database, and no real agent execution or deployment is enabled. Optional local-only components (bridge/ pairing, mcp/ advisory server) run on the operator's own machine; real-provider use and external dogfood (G8) remain on HOLD, and Vercel evidence is operator-run prep only.
+A workspace for taking a software project from Planning through Deploy. New projects start blank by default. Choose **Klinik Gigi** on the creation page to explore the optional sample project.
+
+## Modes (what runs where)
+
+- **Manual (default):** project state lives in the browser (IndexedDB + localStorage cache); no backend, database, account, or key. Planning/Tasks can be done fully manually; simulated surfaces are labeled Simulated.
+- **Local bridge (optional, operator-run):** `bun bridge/bridge.ts --repo <path>` pairs the workspace to one local repo, read-only by default. Handoff write, verification runner, GitHub/Vercel read-only observation, and the spec assistant (bridge/server key custody, no add-key UI) are separate operator-authorized capabilities, off by default — see `docs/LOCAL-BRIDGE.md`.
+- **MCP (optional, trusted-local):** `bun mcp/server.ts` exposes status/routing/advisory-confirmation/handoff/result/evidence to your own harness+model (BYO); it never dispatches, spends, or deploys — see `docs/MCP.md`.
+- **Routing:** Plan→Tasks detail uses the operator's primary model route with a labeled fallback; Design→Testing execution uses your harness/model only after explicit in-app confirmation.
+
+Real-provider enablement and external (G8) validation are open gates, not shipped claims.
 
 After the MVP, trace the six working stages against their stored data and review the schema before deciding whether to redesign it.
 

@@ -113,8 +113,15 @@ export function SpecAssistant({
       contextJson: state.preview.contextJson,
     })
     // Late registration for a superseded preview must not set
-    // digest/error state for the current one.
-    if (previewRequestId.current !== state.preview.requestId) return
+    // digest/error state for the current one — and must retire the
+    // slot it just created: retire() during the in-flight register
+    // could not know registration would land (Gemini PR #27 P3),
+    // otherwise the approval slot leaks until its 5-minute expiry.
+    if (previewRequestId.current !== state.preview.requestId) {
+      if (registered.ok && retirePreview)
+        void retirePreview(state.preview.requestId)
+      return
+    }
     if (!registered.ok) {
       setRegisterError(
         'Could not register this preview with the bridge. Nothing was sent.',

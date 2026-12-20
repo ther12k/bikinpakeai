@@ -115,6 +115,7 @@ import {
 import {
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
+  pickTransportFile,
   renderHandoffMarkdown,
   validateHandoff,
 } from '../src/handoff-contract'
@@ -209,6 +210,8 @@ export type BridgeOptions = {
   specAssistantMinIntervalMs?: number
   specAssistantTimeoutMs?: number
   log?: (line: string) => void
+  /** Test seam: invoked when the result watcher is acquired. */
+  onWatcherStart?: () => void
 }
 
 const MAX_PAIR_ATTEMPTS = 5
@@ -826,15 +829,15 @@ export function readResultFile(repo: string): {
   meta: ResultFileMeta
   content: string | null
 } {
+  // Shared v3-first selection (src/handoff-contract pickTransportFile):
+  // fail closed on refused v3, legacy v1 only when v3 absent.
   const v3 = readTransportFileNamed(repo, RESULT_FILENAME_V3)
-  // Fail closed: a refused v3 (symlink/non-regular/unreadable) must
-  // never fall back to a legacy v1 file hiding behind it, and a
-  // refused v1 must surface instead of reading as absent (Gemini
-  // PR #16 P2). `refused` is checked explicitly, not only `exists`.
-  if (v3.meta.exists || v3.meta.refused) return v3
+  if (v3.meta.exists || v3.meta.refused) return v3 // lazy: no legacy read
   const v1 = readTransportFileNamed(repo, RESULT_FILENAME_V1)
-  if (v1.meta.exists || v1.meta.refused) return v1
-  return v3 // neither exists: report the preferred v3 name as absent
+  return pickTransportFile([
+    { ...v3, exists: v3.meta.exists, refused: v3.meta.refused },
+    { ...v1, exists: v1.meta.exists, refused: v1.meta.refused },
+  ])
 }
 
 export type HandoffFileMeta = ResultFileMeta
@@ -1913,16 +1916,6 @@ export function createBridge(options: BridgeOptions) {
   let resultVersion = 0
   let watchTimer: ReturnType<typeof setTimeout> | null = null
   let watcher: ReturnType<typeof watch> | null = null
-  try {
-    watcher = watch(repo, (_event, filename) => {
-      if (!filename || !isResultFilename(filename)) return
-      if (watchTimer) clearTimeout(watchTimer)
-      watchTimer = setTimeout(() => { resultVersion++ }, 150)
-    })
-    watcher.on('error', () => { watcher = null })
-  } catch {
-    watcher = null // polling metadata remains the transport
-  }
   const repoState = () => ({
     ...readRepoState(repo),
     resultVersion,
@@ -2785,6 +2778,19 @@ export function createBridge(options: BridgeOptions) {
       return json({ error: 'not found' }, 404, origin)
     },
   })
+
+  // Watcher starts after the main listener bound successfully.
+  try {
+    watcher = watch(repo, (_event, filename) => {
+      if (!filename || !isResultFilename(filename)) return
+      if (watchTimer) clearTimeout(watchTimer)
+      watchTimer = setTimeout(() => { resultVersion++ }, 150)
+    })
+    options.onWatcherStart?.()
+    watcher.on('error', () => { watcher = null })
+  } catch {
+    watcher = null // polling metadata remains the transport
+  }
 
   try {
     approvalServer = specAccount

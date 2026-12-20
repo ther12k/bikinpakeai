@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -30,6 +30,8 @@ describe('mcp server', () => {
       { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req } } },
       { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'execution_confirm', arguments: { confirmed: true, ...req, steps: ['Deploy'] } } },
       { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'execution_status', arguments: req } },
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'project_status', arguments: {} } },
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'evidence_read', arguments: {} } },
     ])
     const text = (i: number) => JSON.parse(ok[i].result.content[0].text)
     expect(ok[1].result.tools.map((t: { name: string }) => t.name)).toContain('execution_confirm')
@@ -41,6 +43,13 @@ describe('mcp server', () => {
     expect(JSON.parse(ok[7].result.content[0].text).consent).toContain('advisory')
     expect(ok[8].error.message).toContain('steps')
     expect(text(9).harnessReportedConfirmed).toBe(true) // invalid attempts left state unchanged
+    // Positive advisory record: present, but operator consent stays
+    // unknown and no unqualified confirmed field leaks (Dot PR #29 P3).
+    for (const i of [10, 11]) {
+      expect(text(i)).toMatchObject({ advisoryRecordPresent: true, operatorConsent: 'unknown-not-established-by-mcp' })
+      expect(text(i)).not.toHaveProperty('executionConfirmed')
+      expect(text(i)).not.toHaveProperty('confirmed')
+    }
     const audit = readFileSync(join(root, '.bikinpakeai-mcp-audit.jsonl'), 'utf8')
     expect(audit).toContain('execution_confirm')
     expect(audit).not.toContain('secret')
@@ -80,5 +89,47 @@ describe('mcp protocol hardening', () => {
     expect(ok).toHaveLength(3)
     expect(JSON.parse(ok[1].result.content[0].text).advisoryRecordPresent).toBe(false)
     expect(JSON.parse(ok[2].result.content[0].text)).toMatchObject({ present: true, valid: false })
+  })
+})
+
+describe('mcp transport selection v3-first (shared with bridge)', () => {
+  const call = async (root: string, name: string) => {
+    const ok = await rpc(root, '', [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: {} } },
+    ])
+    return JSON.parse(ok[1].result.content[0].text)
+  }
+  test('v3 wins over legacy v1; empty v3 fails closed, never v1 fallback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-result.v1.json'), '{"legacy":true}')
+    writeFileSync(join(root, 'bikinpakeai-result.v3.json'), '{"current":true}')
+    expect(await call(root, 'result_read')).toMatchObject({ present: true, valid: false, file: 'bikinpakeai-result.v3.json' })
+    expect((await call(root, 'project_status')).resultFile).toBe('bikinpakeai-result.v3.json')
+    writeFileSync(join(root, 'bikinpakeai-result.v3.json'), '')
+    expect((await call(root, 'project_status')).result).toBe('present-empty-invalid')
+    expect((await call(root, 'evidence_read')).resultFile).toBe('bikinpakeai-result.v3.json')
+  })
+  test('legacy v1 read only when v3 absent (result + handoff)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-result.v1.json'), '{"legacy":true}')
+    writeFileSync(join(root, 'bikinpakeai-handoff.v1.json'), '{truncated')
+    expect(await call(root, 'result_read')).toMatchObject({ present: true, file: 'bikinpakeai-result.v1.json' })
+    expect(await call(root, 'handoff_read')).toMatchObject({ present: true, valid: false, file: 'bikinpakeai-handoff.v1.json' })
+  })
+})
+
+describe('mcp dangling v3 link fails closed', () => {
+  test('broken v3 symlink + stale v1: refused v3, no legacy fallback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-result.v1.json'), '{"legacy":true}')
+    symlinkSync(join(root, 'gone.json'), join(root, 'bikinpakeai-result.v3.json'))
+    const ok = await rpc(root, '', [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'result_read', arguments: {} } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'project_status', arguments: {} } },
+    ])
+    expect(JSON.parse(ok[1].result.content[0].text)).toMatchObject({ present: true, valid: false, file: 'bikinpakeai-result.v3.json' })
+    expect(JSON.parse(ok[2].result.content[0].text)).toMatchObject({ result: 'present-refused', resultFile: 'bikinpakeai-result.v3.json' })
   })
 })
