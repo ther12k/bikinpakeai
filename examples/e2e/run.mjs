@@ -140,7 +140,16 @@ try {
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   const page = await ctx.newPage()
   page.on('pageerror', (e) => { pageErrors.push(e.message); console.log('PAGEERROR', e.message) })
-  page.on('console', (m) => { if (m.type() === 'error') { consoleErrors.push(m.text()); console.log('CONSOLE ERROR', m.text()) } })
+  page.on('console', (m) => {
+    if (m.type() !== 'error') return
+    const url = m.location()?.url ?? ''
+    // Single-file artifact: /favicon.svg is not inlined, so the browser's
+    // favicon fetch 404s on every load. That one known resource is
+    // allowlisted by exact path; every other console error fails.
+    if (url.endsWith('/favicon.svg')) { console.log('CONSOLE ERROR (allowlisted favicon)', m.text(), url); return }
+    consoleErrors.push(url ? m.text() + ' @ ' + url : m.text())
+    console.log('CONSOLE ERROR', m.text(), url)
+  })
   const bodyText = () => page.locator('body').innerText()
 
   async function shot(name) {
