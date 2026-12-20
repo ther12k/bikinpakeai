@@ -38,7 +38,7 @@ const run = (label: string, prod: unknown, now = '2026-12-15T12:00:00.000Z', ext
     connection: disconnect ? markVercelStale(bundle.connection) : bundle.connection, now: new Date(now),
   })
   console.log(`[MOCK dry-run] ${label}: correlation=${r.correlation} delivered=${r.acceptedRevisionDelivered} freshness=${r.freshness}`)
-  return r
+  return { ...r, scopedObservations: bundle.observations.length }
 }
 const exact = run('production = accepted revision', dep(ACCEPTED))
 const different = run('production = other revision', dep(OTHER))
@@ -54,8 +54,14 @@ const checks: [string, boolean][] = [
   ['different not delivered', different.correlation === 'different' && different.acceptedRevisionDelivered === false],
   ['meta-only unknown, not delivered', metaOnly.correlation === 'unknown' && metaOnly.acceptedRevisionDelivered === false],
   ['stale not delivered', stale.freshness === 'stale' && stale.acceptedRevisionDelivered === false],
-  ['preview match does not deliver production', previewOnly.acceptedRevisionDelivered === false],
-  ['disconnect not delivered', disconnected.acceptedRevisionDelivered === false],
+  // Both scoped rows survive mapping (preview row not dropped) and
+  // production correlation is independently 'different'.
+  ['preview match does not deliver production', previewOnly.scopedObservations === 2
+    && previewOnly.correlation === 'different' && previewOnly.acceptedRevisionDelivered === false],
+  // Disconnect reason asserted independently: exact revision but
+  // stale freshness after markVercelStale, so not delivered.
+  ['disconnect not delivered', disconnected.correlation === 'exact'
+    && disconnected.freshness === 'stale' && disconnected.acceptedRevisionDelivered === false],
 ]
 for (const [name, ok] of checks) console.log(`[MOCK dry-run] check ${name}: ${ok ? 'PASS' : 'FAIL'}`)
 if (checks.some(([, ok]) => !ok)) process.exit(1)
