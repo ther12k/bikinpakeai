@@ -118,6 +118,8 @@ const bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', Stri
   '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
 let code = ''
 let browser
+const pageErrors = []
+const mobileOverflows = []
 try {
   await new Promise((resolve, reject) => {
     let out = ''
@@ -134,7 +136,7 @@ try {
   browser = await chromium.launch({ executablePath: chromiumPath(), args: ['--no-sandbox'] })
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   const page = await ctx.newPage()
-  page.on('pageerror', (e) => console.log('PAGEERROR', e.message))
+  page.on('pageerror', (e) => { pageErrors.push(e.message); console.log('PAGEERROR', e.message) })
   const bodyText = () => page.locator('body').innerText()
 
   async function shot(name) {
@@ -149,6 +151,7 @@ try {
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.waitForTimeout(500)
     console.log('shot', name, 'mobile overflow', overflow)
+    mobileOverflows.push({ name, overflow })
     return overflow
   }
 
@@ -158,20 +161,18 @@ try {
   await page.evaluate(() => document.querySelector('input[value="blank"]').click())
   await page.getByRole('button', { name: /create project/i }).click()
   await page.waitForTimeout(1000)
-  let t = await bodyText()
-  record('Planning', /planning/i.test(t), 'blank project created, planning stage shown')
+  const activeStage = async () => (await page.locator('.stage-step.active').innerText()).replace(/\s+/g, ' ').trim()
+  record('Planning', (await activeStage()).includes('Planning'), `active stage: ${await activeStage()}`)
   await shot('01-planning')
 
   await page.getByRole('button', { name: /generate tasks & continue/i }).click()
   // Task generation is simulated with a delay; wait for the approve CTA.
   await page.getByRole('button', { name: /approve tasks & start design/i }).waitFor({ timeout: 30000 })
-  t = await bodyText()
-  record('Tasks', /approve tasks/i.test(t), 'tasks generated')
+  record('Tasks', (await activeStage()).includes('Tasks'), `active stage: ${await activeStage()}`)
   await shot('02-tasks')
   await page.getByRole('button', { name: /approve tasks & start design/i }).click()
   await page.waitForTimeout(1000)
-  t = await bodyText()
-  record('Design', /design/i.test(t), 'design stage shown')
+  record('Design', (await activeStage()).includes('Design'), `active stage: ${await activeStage()}`)
   await shot('03-design')
   await page.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
   await page.waitForTimeout(1000)
@@ -227,6 +228,12 @@ try {
   const handoff = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
   fs.copyFileSync(handoffPath, path.join(outputDir, 'handoff.v3.json'))
   console.log('ctx', handoff.ctxId, 'run', handoff.run?.runId, 'base', handoff.run?.baseCommit)
+  const bindingOk = handoff.run?.baseCommit === baseHead
+    && /^run-[0-9a-f-]{8,}$/.test(handoff.run?.runId ?? '')
+    && typeof handoff.run?.specDigest === 'string' && handoff.run.specDigest.length >= 16
+    && typeof handoff.run?.handoffDigest === 'string' && handoff.run.handoffDigest.length >= 16
+    && handoff.project?.name === 'Greet Feature E2E'
+  record('Handoff binding', bindingOk, `base=${handoff.run?.baseCommit?.slice(0, 7)} expected=${baseHead.slice(0, 7)} project=${handoff.project?.name}`)
   await shot('04-development-handoff')
 
   // Worker fixture applied, committed, result v3 written
@@ -256,13 +263,19 @@ try {
 
   await page.getByRole('button', { name: /refresh repo state/i }).click()
   await page.waitForTimeout(2000)
-  const enabledBefore = await writeBtn.isEnabled()
-    && await page.getByRole('button', { name: /copy agent prompt/i }).isEnabled()
-  record('Head drift invalidates consent', !enabledBefore, 'worker commit moved HEAD, dispatch disabled before accept')
+  // Each dispatch control individually disabled (Dot PR #30 R1 P2:
+  // negating an AND passes when only one control wrongly stays enabled).
+  const driftDisabled = {
+    write: await writeBtn.isDisabled(),
+    copy: await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled(),
+    downloadMd: await page.getByRole('button', { name: /download handoff\.md/i }).isDisabled(),
+    downloadJson: await page.getByRole('button', { name: /download bikinpakeai-handoff/i }).isDisabled(),
+  }
+  record('Head drift invalidates consent', Object.values(driftDisabled).every(Boolean), `worker commit moved HEAD, each dispatch disabled: ${JSON.stringify(driftDisabled)}`)
   await page.getByRole('button', { name: /accept result/i }).click()
   await page.waitForTimeout(2200)
   panel = await page.locator('.bridge-panel').innerText()
-  record('Result v3 accept + Repo matched', panel.includes('Repo matched'), panel.replace(/\n+/g, ' | ').slice(0, 300))
+  record('Result v3 accept + Repo matched', await page.getByText(/Evidence: Repo matched/).isVisible(), panel.replace(/\n+/g, ' | ').slice(0, 300))
   await shot('05-development-result')
   const allDisabled = await writeBtn.isDisabled()
     && await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled()
@@ -276,7 +289,7 @@ try {
     await verifyBtn.first().click()
     await page.waitForTimeout(4000)
     panel = await page.locator('.bridge-panel').innerText()
-    record('Locally verified', /locally verified/i.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 300))
+    record('Locally verified', await page.getByText(/Locally verified.*exit 0/).isVisible(), panel.replace(/\n+/g, ' | ').slice(0, 300))
   } else record('Locally verified', false, 'no run verification button')
 
   // Testing stage (index 4): stage-scoped, visible assertions — the exact
@@ -287,8 +300,9 @@ try {
   const testingChecks = {
     heading: await page.getByRole('heading', { name: 'Testing' }).isVisible(),
     allPassed: await page.getByText('All test cases passed').isVisible(),
-    rowPassed: await page.getByText('node --test test/greet.test.mjs').first().isVisible()
-      && await page.getByText('passed', { exact: true }).first().isVisible(),
+    // Same rendered row must carry command AND passed (Dot PR #30 R1 P2).
+    rowPassed: await page.locator('.test-list button', { hasText: 'node --test test/greet.test.mjs' })
+      .filter({ has: page.locator('.small-tag.green', { hasText: /^passed$/ }) }).first().isVisible(),
     locallyVerified: await page.getByText(/Locally verified.*exit 0/).isVisible(),
     repoMatched: await page.getByText(/Evidence: Repo matched/).isVisible(),
   }
@@ -334,7 +348,9 @@ try {
   await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
   await page.waitForTimeout(1500)
   const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
-  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId, `A=${handoff.run.runId.slice(0,12)} B=${handoffB.run.runId.slice(0,12)}`)
+  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, `A=${handoff.run.runId.slice(0,12)} B=${handoffB.run.runId.slice(0,12)} Bbase=${handoffB.run.baseCommit?.slice(0,7)} head=${head.slice(0,7)}`)
+  record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
+  record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
 
 
   fs.writeFileSync(path.join(outputDir, 'report.json'),
@@ -346,7 +362,10 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const failed = stages.filter((s) => !s.pass)
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Locally verified','Testing','Deploy (no publish)','New confirmation fresh run B','Mobile overflow zero','No page errors']
+const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
+if (missing.length) console.error(`E2E MISSING STAGES: ${missing.join(', ')}`)
+const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]
 if (failed.length) {
   console.error(`E2E FAILED: ${failed.map((s) => s.stage).join(', ')}`)
   process.exit(1)
