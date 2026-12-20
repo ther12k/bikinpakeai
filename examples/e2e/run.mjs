@@ -263,9 +263,15 @@ try {
 
   await page.getByRole('button', { name: /refresh repo state/i }).click()
   await page.waitForTimeout(2000)
-  const enabledBefore = await writeBtn.isEnabled()
-    && await page.getByRole('button', { name: /copy agent prompt/i }).isEnabled()
-  record('Head drift invalidates consent', !enabledBefore, 'worker commit moved HEAD, dispatch disabled before accept')
+  // Each dispatch control individually disabled (Dot PR #30 R1 P2:
+  // negating an AND passes when only one control wrongly stays enabled).
+  const driftDisabled = {
+    write: await writeBtn.isDisabled(),
+    copy: await page.getByRole('button', { name: /copy agent prompt/i }).isDisabled(),
+    downloadMd: await page.getByRole('button', { name: /download handoff\.md/i }).isDisabled(),
+    downloadJson: await page.getByRole('button', { name: /download bikinpakeai-handoff/i }).isDisabled(),
+  }
+  record('Head drift invalidates consent', Object.values(driftDisabled).every(Boolean), `worker commit moved HEAD, each dispatch disabled: ${JSON.stringify(driftDisabled)}`)
   await page.getByRole('button', { name: /accept result/i }).click()
   await page.waitForTimeout(2200)
   panel = await page.locator('.bridge-panel').innerText()
@@ -294,8 +300,9 @@ try {
   const testingChecks = {
     heading: await page.getByRole('heading', { name: 'Testing' }).isVisible(),
     allPassed: await page.getByText('All test cases passed').isVisible(),
-    rowPassed: await page.getByText('node --test test/greet.test.mjs').first().isVisible()
-      && await page.getByText('passed', { exact: true }).first().isVisible(),
+    // Same rendered row must carry command AND passed (Dot PR #30 R1 P2).
+    rowPassed: await page.locator('.test-list button', { hasText: 'node --test test/greet.test.mjs' })
+      .filter({ has: page.locator('.small-tag.green', { hasText: /^passed$/ }) }).first().isVisible(),
     locallyVerified: await page.getByText(/Locally verified.*exit 0/).isVisible(),
     repoMatched: await page.getByText(/Evidence: Repo matched/).isVisible(),
   }
