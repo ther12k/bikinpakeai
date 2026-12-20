@@ -24,7 +24,8 @@ describe('g8/vercel prep labels', () => {
     expect(pack).not.toContain('45-min')
   })
   test('vercel dry-run is mock, not operator evidence', () => {
-    expect(mock).toContain('MOCK dry-run only')
+    expect(mock).toContain('worked MOCK record only')
+    expect(mock).toContain('not an executed')
     expect(mock).toContain('not operator evidence')
     expect(mock).toContain('gate stays OPEN')
     expect(mock).not.toMatch(/correlation rendered `exact`/)
