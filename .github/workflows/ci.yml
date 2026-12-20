@@ -17,8 +17,8 @@ jobs:
       - run: bun test tests/
       - run: bun run build
   e2e:
-    # Optional/manual: browser scenario is slower than verify; run on demand.
-    if: github.event_name == 'workflow_dispatch'
+    # Browser scenario gates PRs too: oracle regressions must not merge
+    # ungated. Still runnable on demand via workflow_dispatch.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

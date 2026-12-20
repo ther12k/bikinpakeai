@@ -1,6 +1,6 @@
 # bikinpakeai
 
-A workspace for taking a software project from Planning through Deploy. New projects start blank by default. Choose **Klinik Gigi** on the creation page to explore the optional sample project. Project state lives in the browser; there is no backend, database, or real agent execution or deployment.
+A workspace for taking a software project from Planning through Deploy. New projects start blank by default. Choose **Klinik Gigi** on the creation page to explore the optional sample project. Project state lives in the browser; there is no hosted backend or database, and no real agent execution or deployment is enabled. Optional local-only components (bridge/ pairing, mcp/ advisory server) run on the operator's own machine; real-provider use and external dogfood (G8) remain on HOLD, and Vercel evidence is operator-run prep only.
 
 After the MVP, trace the six working stages against their stored data and review the schema before deciding whether to redesign it.
 
