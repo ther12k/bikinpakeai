@@ -5,7 +5,7 @@
 // never be recorded as the operator gate, which stays OPEN until
 // an operator runs it live on a project they own.
 import { canonicalEnvironment, reconcileDeployment } from '../../src/deployment-evidence'
-import { mapVercelObservation } from '../../src/vercel-observation'
+import { mapVercelObservation, markVercelStale } from '../../src/vercel-observation'
 
 const ACCEPTED = 'a'.repeat(40)
 const OTHER = 'b'.repeat(40)
@@ -21,11 +21,11 @@ const project = (prod: unknown) => ({
   link: { type: 'github', org: 'example', repo: 'mock-app', repoId: 12345, productionBranch: 'main' },
   targets: { production: prod },
 })
-const run = (label: string, prod: unknown, now = '2026-12-15T12:00:00.000Z') => {
+const run = (label: string, prod: unknown, now = '2026-12-15T12:00:00.000Z', extra: unknown[] = [], disconnect = false) => {
   const bundle = mapVercelObservation({
     binding: { project: 'mock-app', team: 'team_mock' },
     project: project(prod),
-    deploymentsPayload: { deployments: [prod], pagination: { count: 1, next: null, prev: null } },
+    deploymentsPayload: { deployments: [prod, ...extra], pagination: { count: 1 + extra.length, next: null, prev: null } },
     sessionId: 'mock-session', connectedAt: '2026-12-15T11:45:00.000Z',
     observedAt: '2026-12-15T11:58:00.000Z',
   })
@@ -35,7 +35,7 @@ const run = (label: string, prod: unknown, now = '2026-12-15T12:00:00.000Z') => 
     acceptedRevisionSha: ACCEPTED,
     intendedEnvironment: canonicalEnvironment('production'),
     intendedScope: bundle.scope, observations: bundle.observations,
-    connection: bundle.connection, now: new Date(now),
+    connection: disconnect ? markVercelStale(bundle.connection) : bundle.connection, now: new Date(now),
   })
   console.log(`[MOCK dry-run] ${label}: correlation=${r.correlation} delivered=${r.acceptedRevisionDelivered} freshness=${r.freshness}`)
   return r
@@ -44,11 +44,18 @@ const exact = run('production = accepted revision', dep(ACCEPTED))
 const different = run('production = other revision', dep(OTHER))
 const metaOnly = run('meta-only SHA, no git source', dep(ACCEPTED, { gitSource: undefined }))
 const stale = run('exact but observed >15min ago', dep(ACCEPTED), '2026-12-15T12:30:00.000Z')
+// Preview matches accepted, production serves other: preview evidence
+// must not make production delivered.
+const previewOnly = run('preview=accepted, production=other', dep(OTHER), '2026-12-15T12:00:00.000Z',
+  [dep(ACCEPTED, { uid: 'dpl_mock_preview', target: null, url: 'mock-app-preview.vercel.app' })])
+const disconnected = run('exact then disconnect/revoked', dep(ACCEPTED), '2026-12-15T12:00:00.000Z', [], true)
 const checks: [string, boolean][] = [
   ['exact delivered', exact.correlation === 'exact' && exact.acceptedRevisionDelivered === true],
   ['different not delivered', different.correlation === 'different' && different.acceptedRevisionDelivered === false],
   ['meta-only unknown, not delivered', metaOnly.correlation === 'unknown' && metaOnly.acceptedRevisionDelivered === false],
   ['stale not delivered', stale.freshness === 'stale' && stale.acceptedRevisionDelivered === false],
+  ['preview match does not deliver production', previewOnly.acceptedRevisionDelivered === false],
+  ['disconnect not delivered', disconnected.acceptedRevisionDelivered === false],
 ]
 for (const [name, ok] of checks) console.log(`[MOCK dry-run] check ${name}: ${ok ? 'PASS' : 'FAIL'}`)
 if (checks.some(([, ok]) => !ok)) process.exit(1)

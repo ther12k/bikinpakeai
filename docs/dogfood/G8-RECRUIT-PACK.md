@@ -21,9 +21,12 @@ replies, or scheduled sessions as validation.
 > (Claude Code / Codex / Pi / OpenCode / similar). Would you do a
 > 60–90 minute usability session on your own repo with your own
 > agent? It's a test of the product, not of you; you can stop
-> anytime. Nothing leaves your machine: no code, snapshots, or
-> secrets are collected, only anonymized task outcomes and quotes
-> (you'd be "P1"–"P5"). No production changes. [Compensation /
+> anytime. The study team does not collect your code, snapshots,
+> or secrets — only consented anonymized task outcomes and quotes
+> (you'd be "P1"–"P5"). Note your own CLI agent may send code/prompt
+> context to its configured provider under your settings; only
+> bring a repo you're allowed to use that way. No production
+> changes. [Compensation /
 > thanks, if any.] Happy to work around your schedule: [times].
 
 Send only to people who plausibly fit the criteria; record only
@@ -36,6 +39,9 @@ below — names/contact details stay out of the repo.
    (Yes = not independent for this gate.)
 3. Can you bring a repo you can safely run locally for an hour?
 4. Any secrets/production constraints we must design around?
+5. Are you allowed to use this repo with your agent's configured
+   provider (which may receive code/prompt context)? If not, pick
+   a repo that is allowed — the study cannot promise otherwise.
 
 ## Tracker (counts only, update as recruiting progresses)
 | Stage | Count |

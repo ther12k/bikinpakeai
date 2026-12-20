@@ -34,8 +34,9 @@ affordance, or correlation claiming exact from `meta` alone = stop,
 record as FAIL, do not retry with broader token scope.
 
 ## Mock dry-run (rehearsal only, not this gate)
-`bun examples/vercel-dryrun/run.ts` walks the sequence above against
-in-memory fixtures (exact/different/meta-only/stale), labeled
+`bun examples/vercel-dryrun/run.ts` rehearses six named branches against
+in-memory fixtures (exact, different, meta-only-unknown, stale,
+preview-matches/production-differs, disconnect), labeled
 `[MOCK dry-run]`, no network or credentials. Passing it proves the
 mapping/reconciliation path only; the operator gate below remains
 OPEN until a live run is recorded.
