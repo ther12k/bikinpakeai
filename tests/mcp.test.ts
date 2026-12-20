@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -116,5 +116,20 @@ describe('mcp transport selection v3-first (shared with bridge)', () => {
     writeFileSync(join(root, 'bikinpakeai-handoff.v1.json'), '{truncated')
     expect(await call(root, 'result_read')).toMatchObject({ present: true, file: 'bikinpakeai-result.v1.json' })
     expect(await call(root, 'handoff_read')).toMatchObject({ present: true, valid: false, file: 'bikinpakeai-handoff.v1.json' })
+  })
+})
+
+describe('mcp dangling v3 link fails closed', () => {
+  test('broken v3 symlink + stale v1: refused v3, no legacy fallback', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    writeFileSync(join(root, 'bikinpakeai-result.v1.json'), '{"legacy":true}')
+    symlinkSync(join(root, 'gone.json'), join(root, 'bikinpakeai-result.v3.json'))
+    const ok = await rpc(root, '', [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'result_read', arguments: {} } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'project_status', arguments: {} } },
+    ])
+    expect(JSON.parse(ok[1].result.content[0].text)).toMatchObject({ present: true, valid: false, file: 'bikinpakeai-result.v3.json' })
+    expect(JSON.parse(ok[2].result.content[0].text)).toMatchObject({ result: 'present-refused', resultFile: 'bikinpakeai-result.v3.json' })
   })
 })

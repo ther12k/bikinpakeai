@@ -210,6 +210,8 @@ export type BridgeOptions = {
   specAssistantMinIntervalMs?: number
   specAssistantTimeoutMs?: number
   log?: (line: string) => void
+  /** Test seam: invoked when the result watcher is acquired. */
+  onWatcherStart?: () => void
 }
 
 const MAX_PAIR_ATTEMPTS = 5
@@ -830,6 +832,7 @@ export function readResultFile(repo: string): {
   // Shared v3-first selection (src/handoff-contract pickTransportFile):
   // fail closed on refused v3, legacy v1 only when v3 absent.
   const v3 = readTransportFileNamed(repo, RESULT_FILENAME_V3)
+  if (v3.meta.exists || v3.meta.refused) return v3 // lazy: no legacy read
   const v1 = readTransportFileNamed(repo, RESULT_FILENAME_V1)
   return pickTransportFile([
     { ...v3, exists: v3.meta.exists, refused: v3.meta.refused },
@@ -2783,6 +2786,7 @@ export function createBridge(options: BridgeOptions) {
       if (watchTimer) clearTimeout(watchTimer)
       watchTimer = setTimeout(() => { resultVersion++ }, 150)
     })
+    options.onWatcherStart?.()
     watcher.on('error', () => { watcher = null })
   } catch {
     watcher = null // polling metadata remains the transport

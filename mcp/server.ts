@@ -2,7 +2,7 @@
 // Control plane only: status, Plan->Tasks routing label, execution
 // confirmation, handoff/result/evidence read. It never dispatches,
 // spends, deploys, or writes outside the bound root (audit log only).
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, writeSync, constants } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, writeSync, constants } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { confirmExecution, isExecutionConfirmed, resolvePlanTasksModel, EXECUTION_STEPS, type ExecutionConfirmation, type ExecutionRequest } from '../src/routing'
 import { parseResultJson, validateHandoff, pickTransportFile, RESULT_FILENAMES, HANDOFF_FILENAMES } from '../src/handoff-contract'
@@ -23,7 +23,9 @@ function audit(tool: string, ok: boolean) { tool = TOOLS.some((t) => t.name === 
 function safeRead(name: string): string | null {
   const p = resolve(ROOT, name)
   if (p !== ROOT && !p.startsWith(ROOT + sep)) throw new Error('path escapes bound root')
-  if (!existsSync(p)) return null
+  // lstat (not existsSync): a dangling symlink is present-but-refused,
+  // never absent — legacy fallback must not surface behind it (Dot R1 P2).
+  try { lstatSync(p) } catch (e) { if ((e as { code?: string }).code === 'ENOENT') return null; throw e }
   const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try { if (!fstatSync(fd).isFile()) throw new Error('not a regular file'); return readFileSync(fd, 'utf8') } finally { closeSync(fd) }
 }
@@ -33,7 +35,9 @@ function readTransport(names: readonly [string, string]): TransportRead {
     try { const text = safeRead(name); return { name, text, exists: text !== null, refused: false } }
     catch { return { name, text: null, exists: false, refused: true } } // symlink/non-regular: present-but-refused, fail closed
   }
-  return pickTransportFile([read(names[0]), read(names[1])])
+  const v3 = read(names[0])
+  if (v3.exists || v3.refused) return v3 // lazy: legacy read only if v3 conclusively absent
+  return pickTransportFile([v3, read(names[1])])
 }
 const readResult = () => readTransport(RESULT_FILENAMES)
 const readHandoff = () => readTransport(HANDOFF_FILENAMES)

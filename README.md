@@ -7,7 +7,7 @@ A workspace for taking a software project from Planning through Deploy. New proj
 - **Manual (default):** project state lives in the browser (IndexedDB + localStorage cache); no backend, database, account, or key. Planning/Tasks can be done fully manually; simulated surfaces are labeled Simulated.
 - **Local bridge (optional, operator-run):** `bun bridge/bridge.ts --repo <path>` pairs the workspace to one local repo, read-only by default. Handoff write, verification runner, GitHub/Vercel read-only observation, and the spec assistant (bridge/server key custody, no add-key UI) are separate operator-authorized capabilities, off by default — see `docs/LOCAL-BRIDGE.md`.
 - **MCP (optional, trusted-local):** `bun mcp/server.ts` exposes status/routing/advisory-confirmation/handoff/result/evidence to your own harness+model (BYO); it never dispatches, spends, or deploys — see `docs/MCP.md`.
-- **Routing:** Plan→Tasks detail uses our model route (Sol primary, GLM fallback, labeled); Design→Testing execution uses your harness/model or Luna only after explicit in-app confirmation.
+- **Routing:** Plan→Tasks detail uses the operator's primary model route with a labeled fallback; Design→Testing execution uses your harness/model only after explicit in-app confirmation.
 
 Real-provider enablement and external (G8) validation are open gates, not shipped claims.
 
