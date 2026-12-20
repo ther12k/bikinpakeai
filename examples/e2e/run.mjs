@@ -118,6 +118,11 @@ const bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', Stri
   '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
 let code = ''
 let browser
+const pageErrors = []
+const consoleErrors = []
+const mobileOverflows = []
+let reportWritten = false
+let runError = null
 try {
   await new Promise((resolve, reject) => {
     let out = ''
@@ -134,21 +139,22 @@ try {
   browser = await chromium.launch({ executablePath: chromiumPath(), args: ['--no-sandbox'] })
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   const page = await ctx.newPage()
-  page.on('pageerror', (e) => console.log('PAGEERROR', e.message))
+  page.on('pageerror', (e) => { pageErrors.push(e.message); console.log('PAGEERROR', e.message) })
+  page.on('console', (m) => { if (m.type() === 'error') { consoleErrors.push(m.text()); console.log('CONSOLE ERROR', m.text()) } })
   const bodyText = () => page.locator('body').innerText()
 
   async function shot(name) {
-    if (skipShots) return 0
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.waitForTimeout(500)
-    await page.screenshot({ path: path.join(outputDir, `${name}-desktop.png`), fullPage: true })
+    if (!skipShots) await page.screenshot({ path: path.join(outputDir, `${name}-desktop.png`), fullPage: true })
     await page.setViewportSize({ width: 390, height: 844 })
     await page.waitForTimeout(500)
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
-    await page.screenshot({ path: path.join(outputDir, `${name}-mobile.png`), fullPage: true })
+    if (!skipShots) await page.screenshot({ path: path.join(outputDir, `${name}-mobile.png`), fullPage: true })
     await page.setViewportSize({ width: 1440, height: 1000 })
     await page.waitForTimeout(500)
     console.log('shot', name, 'mobile overflow', overflow)
+    mobileOverflows.push({ name, overflow })
     return overflow
   }
 
@@ -158,20 +164,18 @@ try {
   await page.evaluate(() => document.querySelector('input[value="blank"]').click())
   await page.getByRole('button', { name: /create project/i }).click()
   await page.waitForTimeout(1000)
-  let t = await bodyText()
-  record('Planning', /planning/i.test(t), 'blank project created, planning stage shown')
+  const activeStage = async () => (await page.locator('.stage-step.active').innerText()).replace(/\s+/g, ' ').trim()
+  record('Planning', (await activeStage()).includes('Planning'), 'active stage: ' + await activeStage())
   await shot('01-planning')
 
   await page.getByRole('button', { name: /generate tasks & continue/i }).click()
   // Task generation is simulated with a delay; wait for the approve CTA.
   await page.getByRole('button', { name: /approve tasks & start design/i }).waitFor({ timeout: 30000 })
-  t = await bodyText()
-  record('Tasks', /approve tasks/i.test(t), 'tasks generated')
+  record('Tasks', (await activeStage()).includes('Tasks'), 'active stage: ' + await activeStage())
   await shot('02-tasks')
   await page.getByRole('button', { name: /approve tasks & start design/i }).click()
   await page.waitForTimeout(1000)
-  t = await bodyText()
-  record('Design', /design/i.test(t), 'design stage shown')
+  record('Design', (await activeStage()).includes('Design'), 'active stage: ' + await activeStage())
   await shot('03-design')
   await page.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
   await page.waitForTimeout(1000)
@@ -365,19 +369,35 @@ try {
   await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
   await page.waitForTimeout(1500)
   const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
-  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId, `A=${handoff.run.runId.slice(0,12)} B=${handoffB.run.runId.slice(0,12)}`)
+  record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, 'A=' + handoff.run.runId.slice(0,12) + ' B=' + handoffB.run.runId.slice(0,12) + ' Bbase=' + handoffB.run.baseCommit?.slice(0,7) + ' head=' + head.slice(0,7))
+  record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
+  record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
+  record('No console errors', consoleErrors.length === 0, consoleErrors.join('; ') || 'none')
 
 
   fs.writeFileSync(path.join(outputDir, 'report.json'),
-    JSON.stringify({ bound, baseHead, head, ctxId: handoff.ctxId, stages }, null, 2))
+    JSON.stringify({ bound, baseHead, head, ctxId: handoff.ctxId, stages, mobileOverflows, pageErrors, consoleErrors }, null, 2))
+  reportWritten = true
   console.log('STAGES', JSON.stringify(stages, null, 2))
+} catch (e) {
+  runError = e
+  throw e
 } finally {
+  if (!reportWritten) {
+    try {
+      fs.writeFileSync(path.join(outputDir, 'report.json'),
+        JSON.stringify({ stages, mobileOverflows, pageErrors, consoleErrors, error: runError ? String(runError.stack || runError) : 'run did not complete' }, null, 2))
+    } catch { /* diagnostics best-effort; exit code still fails */ }
+  }
   await browser?.close().catch(() => {})
   bridge.kill()
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const failed = stages.filter((s) => !s.pass)
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Locally verified','Testing','Deploy (no publish)','New confirmation fresh run B','Mobile overflow zero','No page errors','No console errors']
+const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
+if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
+const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]
 if (failed.length) {
   console.error(`E2E FAILED: ${failed.map((s) => s.stage).join(', ')}`)
   process.exit(1)
