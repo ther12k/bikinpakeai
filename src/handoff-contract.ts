@@ -54,6 +54,24 @@ export const RESULT_FILENAME_V3 = RESULT_FILENAME
 export const HANDOFF_FILENAME_V1 = 'bikinpakeai-handoff.v1.json'
 export const RESULT_FILENAME_V1 = 'bikinpakeai-result.v1.json'
 export const HANDOFF_MARKDOWN_FILENAME = 'handoff.md'
+/** Transport filenames, preferred (v3) first, legacy v1 second. */
+export const RESULT_FILENAMES = [RESULT_FILENAME_V3, RESULT_FILENAME_V1] as const
+export const HANDOFF_FILENAMES = [HANDOFF_FILENAME_V3, HANDOFF_FILENAME_V1] as const
+/**
+ * Shared v3-first transport selection (bridge + MCP, Dot M4 P2):
+ * a present-or-refused v3 always wins — never fall back to a legacy
+ * v1 hiding behind a bad v3; v1 is selected only when v3 is absent.
+ * Returns the chosen candidate, or the v3 candidate when neither
+ * exists (reported absent under the preferred name).
+ */
+export function pickTransportFile<T extends { exists?: boolean; refused?: boolean }>(
+  candidates: readonly [T, T],
+): T {
+  const [v3, v1] = candidates
+  if (v3.exists || v3.refused) return v3
+  if (v1.exists || v1.refused) return v1
+  return v3
+}
 
 export type HandoffTask = {
   id: string

@@ -5,7 +5,7 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, writeSync, constants } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { confirmExecution, isExecutionConfirmed, resolvePlanTasksModel, EXECUTION_STEPS, type ExecutionConfirmation, type ExecutionRequest } from '../src/routing'
-import { parseResultJson, validateHandoff } from '../src/handoff-contract'
+import { parseResultJson, validateHandoff, pickTransportFile, RESULT_FILENAMES, HANDOFF_FILENAMES } from '../src/handoff-contract'
 
 const ROOT = realpathSync(resolve(process.env.BIKINPAKEAI_MCP_ROOT || process.cwd()))
 const TOKEN = process.env.BIKINPAKEAI_MCP_TOKEN || ''
@@ -27,13 +27,23 @@ function safeRead(name: string): string | null {
   const fd = openSync(p, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try { if (!fstatSync(fd).isFile()) throw new Error('not a regular file'); return readFileSync(fd, 'utf8') } finally { closeSync(fd) }
 }
+type TransportRead = { name: string; text: string | null; exists: boolean; refused: boolean }
+function readTransport(names: readonly [string, string]): TransportRead {
+  const read = (name: string): TransportRead => {
+    try { const text = safeRead(name); return { name, text, exists: text !== null, refused: false } }
+    catch { return { name, text: null, exists: false, refused: true } } // symlink/non-regular: present-but-refused, fail closed
+  }
+  return pickTransportFile([read(names[0]), read(names[1])])
+}
+const readResult = () => readTransport(RESULT_FILENAMES)
+const readHandoff = () => readTransport(HANDOFF_FILENAMES)
 const TOOLS = [
   { name: 'project_status', description: 'Stage/evidence status from bound root handoff+result files (read-only)', inputSchema: { type: 'object', properties: {} } },
   { name: 'plan_tasks_route', description: 'Plan->Tasks model route: Sol primary, GLM fallback labeled. No live generation call; manual default.', inputSchema: { type: 'object', properties: { solAvailable: { type: 'boolean' } } } },
   { name: 'execution_confirm', description: 'ADVISORY mirror of a harness-asserted Design->Test confirmation. NOT operator consent and NOT a dispatch gate; real consent = app confirmation gate/trusted UI. Zero dispatch by this server.', inputSchema: { type: 'object', required: ['confirmed', 'project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { confirmed: { type: 'boolean' }, project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' } } } },
   { name: 'execution_status', description: 'Check whether a request is still confirmed unchanged (change = re-confirm)', inputSchema: { type: 'object', required: ['project', 'runId', 'sessionId', 'harness', 'model', 'scope', 'steps', 'costRisk'], properties: { project: { type: 'string' }, runId: { type: 'string' }, sessionId: { type: 'string' }, harness: { type: 'string' }, model: { type: 'string' }, scope: { type: 'string' }, steps: { type: 'array', items: { type: 'string', enum: [...EXECUTION_STEPS] } }, costRisk: { type: 'string' } } } },
-  { name: 'handoff_read', description: 'Read+validate bikinpakeai-handoff.v1.json in bound root', inputSchema: { type: 'object', properties: {} } },
-  { name: 'result_read', description: 'Read+validate bikinpakeai-result.v1.json in bound root; agent-reported, not verified', inputSchema: { type: 'object', properties: {} } },
+  { name: 'handoff_read', description: 'Read+validate bikinpakeai-handoff.v3.json (legacy v1 only when v3 absent) in bound root', inputSchema: { type: 'object', properties: {} } },
+  { name: 'result_read', description: 'Read+validate bikinpakeai-result.v3.json (legacy v1 only when v3 absent) in bound root; agent-reported, not verified', inputSchema: { type: 'object', properties: {} } },
   { name: 'evidence_read', description: 'Evidence summary: result validation + advisory record presence (not binding), labels kept separate', inputSchema: { type: 'object', properties: {} } },
 ]
 type Args = Record<string, unknown>
@@ -47,8 +57,9 @@ function callTool(name: string, args: Args): unknown {
   if (!authed) throw new Error('unauthorized: pass token in initialize params')
   switch (name) {
     case 'project_status': {
-      const h = safeRead('bikinpakeai-handoff.v1.json'); const r = safeRead('bikinpakeai-result.v1.json')
-      return { root: ROOT, handoff: h === null ? 'absent' : h === '' ? 'present-empty-invalid' : 'present', result: r === null ? 'absent' : r === '' ? 'present-empty-invalid' : 'present (agent-reported)', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
+      const h = readHandoff(); const r = readResult()
+      const state = (t: TransportRead) => t.refused ? 'present-refused' : !t.exists ? 'absent' : t.text === '' ? 'present-empty-invalid' : 'present'
+      return { root: ROOT, handoff: state(h), handoffFile: h.name, result: state(r) === 'present' ? 'present (agent-reported)' : state(r), resultFile: r.name, advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
     }
     case 'plan_tasks_route': return { ...resolvePlanTasksModel(args.solAvailable !== false), generation: 'manual-default; no live Sol/GLM call by MCP server', stages: ['Planning', 'Tasks'] }
     case 'execution_confirm': {
@@ -64,9 +75,9 @@ function callTool(name: string, args: Args): unknown {
       return { harnessReportedConfirmed: true, operatorConsent: 'unknown-not-established-by-mcp', dispatched: false, consent: 'advisory-harness-asserted; app gate required for dispatch', fingerprint: confirmation.fingerprint, harness: confirmation.harness, model: confirmation.model, steps: confirmation.steps, note: 'harness executes; bikinpakeai is control plane' }
     }
     case 'execution_status': return { harnessReportedConfirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)), operatorConsent: 'unknown-not-established-by-mcp' }
-    case 'handoff_read': { const t = safeRead('bikinpakeai-handoff.v1.json'); if (t === null) return { present: false }; let parsed: unknown; try { parsed = JSON.parse(t) } catch { return { present: true, valid: false, errors: ['invalid JSON'] } } const v = validateHandoff(parsed); return { present: true, valid: v.ok, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
-    case 'result_read': { const t = safeRead('bikinpakeai-result.v1.json'); if (t === null) return { present: false }; const v = parseResultJson(t); return { present: true, valid: v.ok, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
-    case 'evidence_read': { const t = safeRead('bikinpakeai-result.v1.json'); const v = t ? parseResultJson(t) : null; return { agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
+    case 'handoff_read': { const r = readHandoff(); if (!r.exists && !r.refused) return { present: false, file: r.name }; if (r.refused || r.text === null) return { present: true, valid: false, file: r.name, errors: ['refused: not a regular file'] }; let parsed: unknown; try { parsed = JSON.parse(r.text) } catch { return { present: true, valid: false, file: r.name, errors: ['invalid JSON'] } } const v = validateHandoff(parsed); return { present: true, valid: v.ok, file: r.name, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
+    case 'result_read': { const r = readResult(); if (!r.exists && !r.refused) return { present: false, file: r.name }; if (r.refused || r.text === null) return { present: true, valid: false, file: r.name, label: 'Agent reported', errors: ['refused: not a regular file'] }; const v = parseResultJson(r.text); return { present: true, valid: v.ok, file: r.name, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
+    case 'evidence_read': { const r = readResult(); const v = r.text ? parseResultJson(r.text) : null; return { resultFile: r.name, agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
     default: throw new Error(`unknown tool ${name}`)
   }
 }
