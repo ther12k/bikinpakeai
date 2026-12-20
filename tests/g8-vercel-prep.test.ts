@@ -16,6 +16,12 @@ describe('g8/vercel prep labels', () => {
     expect(pack).toContain('No fake users')
     expect(pack).toContain('explicit approval')
     expect(pack).not.toMatch(/participants? (completed|passed|validated)/i)
+    // Aligned with the fixed protocol: 60–90 min, S1–S2 own repo,
+    // cohort 5 repos / 3 agent families (Dot PR34 R1 P2).
+    expect(pack).toContain('60–90')
+    expect(pack).toContain('5 materially different repositories')
+    expect(pack).toContain('3 CLI')
+    expect(pack).not.toContain('45-min')
   })
   test('vercel dry-run is mock, not operator evidence', () => {
     expect(mock).toContain('MOCK dry-run only')

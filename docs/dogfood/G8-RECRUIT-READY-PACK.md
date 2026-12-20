@@ -16,6 +16,11 @@ participant, no incentive/spend is authorized by this pack.
   facilitator answer key, no stake in the outcome.
 - Uses an AI coding harness (any of the supported BYO harnesses) on
   their own machine/account; bikinpakeai never supplies credentials.
+- Screening records, anonymized: repository stack/domain and CLI
+  agent family. The fixed cohort target is 5 independent engineers
+  on 5 materially different repositories spanning at least 3 CLI
+  agent families; a candidate who would duplicate an already-filled
+  repo profile is waitlisted, not counted.
 - Can state, before the session, what "ready to release" should mean
   for a change they did not write (baseline decision-accuracy probe).
 - Exclude: anyone who has read `tests/m4-external-validation-prep`
@@ -23,13 +28,15 @@ participant, no incentive/spend is authorized by this pack.
 
 ## Invitation template (send only with operator approval)
 
-> Subject: 45-min study — can you tell if an AI-written change is
+> Subject: 60–90-min study — can you tell if an AI-written change is
 > actually ready to ship?
 >
 > We are validating bikinpakeai, a spec/evidence control plane for
-> AI-assisted development. You would run eight short scenarios in a
-> prepared workspace and answer, for each, whether the change is
-> ready to release and what evidence supports that. No account,
+> AI-assisted development. In a 60–90 minute session you would take
+> a change in your own repository through the core workflow with
+> your own agent, then interpret six prepared scenarios, answering
+> for each whether the change is ready to release and what evidence
+> supports that. No account,
 > payment, or credential is requested; you use your own machine and
 > harness. Sessions are recorded only with your consent, notes are
 > anonymized, and you may stop at any time. Reply with two times
@@ -41,7 +48,12 @@ participant, no incentive/spend is authorized by this pack.
 - [ ] Consent captured: recording yes/no, anonymized notes, stop-anytime.
 - [ ] No-secrets reminder sent: never paste tokens/keys into the
       workspace, snapshot, export, or chat during the session.
-- [ ] Fresh workspace prepared from the kit; facilitator key kept
+- [ ] Cohort-mix tracker updated before outreach: anonymized rows
+      P1–P5 with repo stack/domain + agent family; outreach stops
+      for profiles that would break the 5-repo/3-family target.
+- [ ] Setup per protocol: shipped build local, bridge available for
+      the participant's own repo (S1–S2), S3–S8 fixture states
+      prepared and labeled mock in results; facilitator key kept
       out of the participant's copy.
 - [ ] Results row created from `examples/dogfood-m4-prep/results-template.json`
       with participant id anonymized (P1, P2, …), never a real name
