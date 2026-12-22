@@ -204,13 +204,41 @@ try {
   if (!skipShots) await page.screenshot({ path: path.join(outputDir, '02-alpha-attached.png'), fullPage: true })
 
   // Malformed + identity-mismatch re-imports change nothing (AC3/AC5).
+  // Freshness oracle for the malformed case: dismiss any toast left
+  // from the valid import and prove neither the malformed-error alert
+  // nor the rejection toast exists yet, so the ones asserted after
+  // can only have been minted by this import — a silently ignored
+  // malformed file (state intact, no error surfaced) must FAIL here.
   const malformedPath = path.join(outputDir, 'result-malformed.json')
   fs.writeFileSync(malformedPath, '{not json')
-  await importResultFile(malformedPath)
+  const malformedAlert = page.locator('p.import-error[role="alert"]', { hasText: /not valid JSON/ })
+  const rejectedToast = page.locator('.toast[role="status"]', { hasText: 'Result import rejected — nothing changed' })
+  const dismissToast = page.getByRole('button', { name: 'Dismiss notification' })
+  if (await dismissToast.isVisible().catch(() => false)) await dismissToast.click()
+  await page.locator('.toast').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {})
+  const malformedBefore = await malformedAlert.count()
+  const rejectedBefore = await rejectedToast.count()
+  await page.getByLabel('Import run result JSON file').setInputFiles(malformedPath)
+  let malformedAlertText = ''
+  let rejectedToastText = ''
+  try {
+    await malformedAlert.first().waitFor({ state: 'visible', timeout: 10000 })
+    malformedAlertText = await malformedAlert.first().innerText()
+    await rejectedToast.first().waitFor({ state: 'visible', timeout: 5000 })
+    rejectedToastText = await rejectedToast.first().innerText()
+  } catch { /* missing fresh error is recorded as FAIL below */ }
+  const malformedAfter = await malformedAlert.count()
+  const rejectedAfter = await rejectedToast.count()
   const afterMalformed = await storedResult(PROJECT_A)
   record('Malformed import rejected, state intact',
-    JSON.stringify(afterMalformed) === JSON.stringify(alphaStored),
-    `summary=${afterMalformed?.summary}`)
+    malformedBefore === 0
+      && rejectedBefore === 0
+      && malformedAfter === 1
+      && rejectedAfter === 1
+      && /not valid JSON/.test(malformedAlertText)
+      && rejectedToastText.includes('Result import rejected — nothing changed')
+      && JSON.stringify(afterMalformed) === JSON.stringify(alphaStored),
+    `before=alert:${malformedBefore}/toast:${rejectedBefore} after=alert:${malformedAfter}/toast:${rejectedAfter} alert=${(malformedAlertText || 'none').slice(0, 160)} toast=${(rejectedToastText || 'none').slice(0, 120)} summary=${afterMalformed?.summary}`)
 
   const mismatch = structuredClone(result)
   mismatch.run.runId = 'run-00000000-0000-4000-8000-000000000099'
@@ -224,9 +252,11 @@ try {
       && JSON.stringify(afterMismatch) === JSON.stringify(alphaStored),
     `alert=${(alphaText.match(/[^\n]*runId mismatch[^\n]*/) ?? ['none'])[0].slice(0, 160)}`)
 
-  // Fresh reload: same project, same binding, still Agent reported,
-  // and B still has nothing (AC4). Wait past the store debounce so
-  // the IndexedDB write-through has landed before reloading.
+  // Fresh reload: same project, same binding, Agent reported badge
+  // retained with no stronger label (Repo matched / Locally
+  // verified) appearing, and B still has nothing (AC4). Wait past
+  // the store debounce so the IndexedDB write-through has landed
+  // before reloading.
   await page.waitForTimeout(1200)
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.locator('button.project-select').getByText(PROJECT_A, { exact: true }).waitFor({ timeout: 15000 })
@@ -238,7 +268,11 @@ try {
   record('Binding persists across reload, B still clean',
     alphaText.includes(`Agent-reported result attached: ${AGENT}`)
       && alphaText.includes(handoff.ctxId)
+      && alphaText.includes(`Agent reported · ${AGENT}`)
       && !alphaText.includes('Evidence: Repo matched')
+      && !alphaText.includes(`Repo matched · ${AGENT}`)
+      && !alphaText.includes(`Repo matched · partial binding · ${AGENT}`)
+      && !alphaText.includes('Locally verified ·')
       && reloadedStored?.ctxId === handoff.ctxId
       && reloadedStored?.run?.runId === handoff.run.runId
       && reloadedStored?.summary === SUMMARY
