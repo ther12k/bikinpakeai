@@ -15,6 +15,9 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun test tests/
+      # Offline mock rehearsal only (no network/credentials): pins
+      # deployment row identity in CI; operator gate stays OPEN.
+      - run: bun examples/vercel-dryrun/run.ts
       - run: bun run build
   e2e:
     # Browser scenario gates PRs too: oracle regressions must not merge
