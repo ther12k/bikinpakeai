@@ -37,10 +37,12 @@ JSON, and local test output land in `examples/e2e/output/` (gitignored).
 | `E2E_CHROMIUM_PATH` | playwright-core lookup, then `~/.cache/ms-playwright` |
 | `E2E_SKIP_SHOTS=1` | screenshots on |
 
-CI: the `e2e` job in `.github/workflows/ci.yml` is manual
-(`workflow_dispatch`) so the default verify job stays fast; it installs
-Chromium, builds, runs this scenario, and uploads `examples/e2e/output`
-as an artifact.
+CI: the `e2e` job in `.github/workflows/ci.yml` gates every pull
+request and push to `main` (and can also be run on demand via
+`workflow_dispatch`), alongside the `verify` job; it installs
+Chromium with its system dependencies, builds, runs this scenario
+and then the manual-binding scenario below, and uploads
+`examples/e2e/output` as an artifact.
 
 ## Manual binding scenario
 
