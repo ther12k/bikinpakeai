@@ -41,3 +41,17 @@ CI: the `e2e` job in `.github/workflows/ci.yml` is manual
 (`workflow_dispatch`) so the default verify job stays fast; it installs
 Chromium, builds, runs this scenario, and uploads `examples/e2e/output`
 as an artifact.
+
+## Manual binding scenario
+
+`bun run e2e:manual` runs `manual-binding.mjs` against the same
+single-file artifact with no bridge, provider, account, or key. Two
+projects share one browser profile: project A's exported handoff
+identity is the oracle for its result. Importing that result while
+project B is active must reject without touching B; importing it in A
+attaches as **Agent reported** (never Repo matched / Locally
+verified), malformed and run-identity-mismatch re-imports leave state
+intact, and the binding persists across a fresh reload with B still
+clean. Screenshots and `report-manual.json` land in the same
+`examples/e2e/output/` directory. CI's `e2e` job runs it after the
+bridge scenario.

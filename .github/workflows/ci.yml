@@ -32,6 +32,7 @@ jobs:
       - run: bunx playwright-core install --with-deps chromium
       - run: bun run build
       - run: bun run e2e
+      - run: bun run e2e:manual
       - if: always()
         uses: actions/upload-artifact@v4
         with:
