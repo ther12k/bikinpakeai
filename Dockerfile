@@ -1,4 +1,4 @@
-FROM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS dev
+FROM oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645 AS dev
 WORKDIR /app
 RUN chown bun:bun /app
 USER bun
@@ -11,7 +11,14 @@ EXPOSE 5173
 CMD ["bun", "run", "--bun", "dev", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
 
 FROM dev AS check
+USER root
+RUN apk add --no-cache git
+USER bun
 COPY --chown=bun:bun tests/ ./tests/
+COPY --chown=bun:bun bridge/ ./bridge/
+COPY --chown=bun:bun examples/ ./examples/
+COPY --chown=bun:bun docs/ ./docs/
+COPY --chown=bun:bun mcp/ ./mcp/
 CMD ["sh", "-ec", "bun run --bun check && bun test ./tests"]
 
 FROM dev AS build
