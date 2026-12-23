@@ -38,7 +38,7 @@ The second command serves the static build at [http://localhost:4173](http://loc
 
 ### Native alternative
 
-Use Bun 1.4.4 (the version pinned in Docker) or retain the previous npm workflow for this dependency baseline:
+Use Bun 1.5.0 (the version pinned in Docker) or retain the previous npm workflow for this dependency baseline:
 
 ```sh
 # Bun
