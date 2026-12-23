@@ -46,7 +46,7 @@ bun run --bun check
 bun run --bun dev
 ```
 
-`bun.lock` is the Docker build input. `package-lock.json` is retained but currently out of sync with `package.json` (missing `@fontsource-variable/dm-sans`, `@fontsource/instrument-serif`, and `playwright-core`), so `npm ci` does not work until the lockfile is regenerated. The two font files `dm-sans.ttf` and `editorial-italic.ttf` were missing from the original checkout; both builds use fallback fonts until the assets are supplied.
+`bun.lock` is the Docker build input. `package-lock.json` is retained but currently out of sync with `package.json` (missing `@fontsource-variable/dm-sans`, `@fontsource/instrument-serif`, and `playwright-core`), so `npm ci` does not work until the lockfile is regenerated. Fonts are bundled from the Fontsource packages imported in `src/main.tsx`.
 
 ## Explore the prototype
 

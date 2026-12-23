@@ -10,6 +10,14 @@
 !public/**
 !tests/
 !tests/**
+!bridge/
+!bridge/**
+!examples/
+!examples/**
+!docs/
+!docs/**
+!mcp/
+!mcp/**
 **/.env
 **/.env.*
 **/*.pem

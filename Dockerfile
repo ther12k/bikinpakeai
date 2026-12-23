@@ -12,6 +12,10 @@ CMD ["bun", "run", "--bun", "dev", "--host", "0.0.0.0", "--port", "5173", "--str
 
 FROM dev AS check
 COPY --chown=bun:bun tests/ ./tests/
+COPY --chown=bun:bun bridge/ ./bridge/
+COPY --chown=bun:bun examples/ ./examples/
+COPY --chown=bun:bun docs/ ./docs/
+COPY --chown=bun:bun mcp/ ./mcp/
 CMD ["sh", "-ec", "bun run --bun check && bun test ./tests"]
 
 FROM dev AS build
