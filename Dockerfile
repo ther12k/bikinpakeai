@@ -11,6 +11,9 @@ EXPOSE 5173
 CMD ["bun", "run", "--bun", "dev", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
 
 FROM dev AS check
+USER root
+RUN apk add --no-cache git
+USER bun
 COPY --chown=bun:bun tests/ ./tests/
 COPY --chown=bun:bun bridge/ ./bridge/
 COPY --chown=bun:bun examples/ ./examples/
