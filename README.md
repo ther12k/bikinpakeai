@@ -38,20 +38,15 @@ The second command serves the static build at [http://localhost:4173](http://loc
 
 ### Native alternative
 
-Use Bun 1.5.0 (the version pinned in Docker) or retain the previous npm workflow for this dependency baseline:
+Use Bun 1.5.0 (the version pinned in Docker) for this dependency baseline:
 
 ```sh
-# Bun
 bun install --frozen-lockfile --ignore-scripts
 bun run --bun check
 bun run --bun dev
-
-# Alternatively, npm on a compatible Node version (verified with 22.23.5)
-npm ci --ignore-scripts --no-audit --no-fund
-npm run dev
 ```
 
-`bun.lock` is the Docker build input. `package-lock.json` retains the same dependency versions and integrity hashes for the npm workflow. The two font files `dm-sans.ttf` and `editorial-italic.ttf` were missing from the original checkout; both builds use fallback fonts until the assets are supplied.
+`bun.lock` is the Docker build input. `package-lock.json` is retained but currently out of sync with `package.json` (missing `@fontsource-variable/dm-sans`, `@fontsource/instrument-serif`, and `playwright-core`), so `npm ci` does not work until the lockfile is regenerated. The two font files `dm-sans.ttf` and `editorial-italic.ttf` were missing from the original checkout; both builds use fallback fonts until the assets are supplied.
 
 ## Explore the prototype
 
