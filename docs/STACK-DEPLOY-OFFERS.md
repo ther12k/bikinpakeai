@@ -4,7 +4,7 @@ Limits verified **2026-12-24** against the official sources below. Vendor plans 
 
 | Offer | Status and fit | Free limits and operational caveats |
 | --- | --- | --- |
-| [Hostinger Free][hostinger] — Hono + Bun + `bun:sqlite` | **Recommended** for small fullstack CRUD and internal tools | 1 website, 1 CPU, 512 MB RAM, 1 GB storage, 20 entry processes; free for 12 months. Sleeps after 7 days without visitors; wake or keep active in the dashboard. No MySQL, cron, or managed backups assumed. Check commercial terms and verify card requirements at claim. **SQLite persistence across redeploy is NOT proven.** |
+| [Hostinger Free][hostinger] — Hono + Bun + `bun:sqlite` | **Recommended** for eligible small fullstack CRUD apps and internal tools. Only some accounts qualify; accounts that already have any hosting plan are excluded. One free claim per account. | 1 website, 1 CPU, 512 MB RAM, 1 GB storage, 20 entry processes. The free website goes offline after 12 months unless upgraded. Sleeps after 7 days without visitors; wake or keep active in the dashboard. No MySQL, cron, or managed backups assumed. Check commercial terms. No card required per the official page; recheck at claim. **SQLite persistence across redeploy is NOT proven.** |
 | Cloudflare Workers + D1 — Hono on Workers with managed SQLite | **Recommended** for small commercial APIs and edge apps | Commercial use allowed, no card, no edge sleep. [Workers limits][workers-limits]: 100,000 requests/day account-wide (reset 00:00 UTC), 10 ms CPU/invocation, 128 MB memory. [Pricing][workers-pricing]: requests served directly by the static asset handler are free and unlimited; asset requests routed through a Worker (e.g. `run_worker_first`) count against the Worker request quota. D1 Free: 5 GB total, 500 MB per DB, 5M rows read and 100k rows written per day. Verify export/Time Travel in the D1 docs. |
 | [Vercel Hobby][vercel] — Next.js / React + Turso or Neon | **Conditional**: personal or non-commercial only; paid client or commercial work requires Pro | Hobby is free. Approximate limits from pricing docs: 100 GB fast data transfer and 1M CDN requests/month. No sleep for the static/functions model. Use an external database, not a local SQLite file. |
 | Railway Free — container + SQLite volume | **Conditional**: small container app that fits the credit | [$5/month usage credit][railway-free], no card or rollover; services sleep when idle and stop when credit is exhausted until the next cycle. [Plan limits][railway-plans]: 1 project, up to 3 services, 1 vCPU and 0.5 GB RAM per service, 1 volume (0.5 GB). Keep SQLite on the volume and export your own backup. New accounts have a one-time $5 trial (30 days, higher limits). |
@@ -12,9 +12,11 @@ Limits verified **2026-12-24** against the official sources below. Vendor plans 
 | [Render Free][render] — web service | **Excluded** for local SQLite; external DB only, outside this offer | Spins down after 15 min idle (~1 min to wake). 750 free instance hours/workspace/month. Files lost on redeploy, restart or spin-down; persistent disks are paid only. Free Postgres expires after 30 days. |
 | [Koyeb][koyeb] — app hosting | **Excluded** for new free users | Starter removed for new signups in the February 2026 Mistral AI transition; new users start on Pro ($29/month and up). Existing Starter orgs are grandfathered. |
 
-### Recommendation by app type
+### Recommended candidates by app type
 
-- `crud-internal` → **Hostinger Free** with Hono + Bun + `bun:sqlite`, only after verifying the data directory survives the app lifecycle below.
+`recommendOffer` looks up a candidate by app type. Verify eligibility for the account before planning around the offer; a recommendation does not confirm that the account qualifies.
+
+- `crud-internal` → **Hostinger Free** with Hono + Bun + `bun:sqlite`, if the account qualifies. Verify that the data directory survives the app lifecycle below before storing real data. Plan for the free website to go offline after 12 months unless upgraded.
 - `commercial-api` → **Cloudflare Workers + D1**, if Workers and D1 quotas fit.
 - `personal-site` → **Vercel Hobby + external DB**, for personal or non-commercial use only.
 - `container-sqlite` → **Railway Free + volume**, if the data fits the volume and the workload stays within credit.

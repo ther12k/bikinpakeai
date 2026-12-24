@@ -1924,6 +1924,8 @@ function StackOffersPanel() {
                   {offer.limits.map((limit) => <li key={limit}>{limit}</li>)}
                 </ul>
                 <dl className="stack-offer-details">
+                  <dt>Eligibility</dt>
+                  <dd>{offer.eligibility}</dd>
                   <dt>Commercial</dt>
                   <dd>{offer.commercial}</dd>
                   <dt>Sleep</dt>

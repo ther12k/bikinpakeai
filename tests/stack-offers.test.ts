@@ -39,6 +39,21 @@ test('each offer has the verification date and HTTPS sources on its official hos
   }
 })
 
+test('every offer states its eligibility', () => {
+  for (const id of expectedIds) expect(offerById(id).eligibility.trim().length).toBeGreaterThan(0)
+})
+
+test('Hostinger Free discloses account restrictions, expiry, and the no-card claim', () => {
+  const { bestFor, eligibility, limits, card } = offerById('hostinger-free-hono-sqlite')
+  expect(bestFor).toContain('if the account is eligible for Free')
+  expect(eligibility).toContain('Only some accounts qualify.')
+  expect(eligibility).toContain('Accounts that already have any hosting plan are excluded.')
+  expect(eligibility).toContain('One free claim per account.')
+  expect(eligibility).toContain('Verify eligibility before planning to use this offer.')
+  expect(limits.some((limit) => limit.includes('The free website goes offline after 12 months unless upgraded.'))).toBe(true)
+  expect(card).toBe('No card required per official page; recheck at claim.')
+})
+
 test('Hostinger does not claim verified SQLite persistence', () => {
   const { persistence } = offerById('hostinger-free-hono-sqlite')
   expect(persistence).toContain('SQLite persistence across redeploy is NOT proven.')
@@ -67,7 +82,7 @@ test('Cloudflare only exempts requests served directly by the static asset handl
   expect(offerById('cloudflare-workers-d1').limits).toContain('Requests served directly by the static asset handler are free and unlimited. Asset requests routed through a Worker (e.g. run_worker_first) count against the Worker request quota.')
 })
 
-test('each app type recommends its intended eligible catalog offer', () => {
+test('each app type maps to its intended candidate, never to an excluded offer', () => {
   const expected = [
     ['crud-internal', 'hostinger-free-hono-sqlite'],
     ['commercial-api', 'cloudflare-workers-d1'],

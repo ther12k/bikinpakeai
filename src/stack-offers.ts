@@ -8,6 +8,7 @@ export type StackOffer = {
   stack: string
   status: 'recommended' | 'conditional' | 'excluded'
   bestFor: string
+  eligibility: string
   limits: string[]
   commercial: string
   sleep: string
@@ -41,10 +42,11 @@ export const STACK_OFFERS: StackOffer[] = [
     name: 'Hostinger Free',
     stack: 'Hono + Bun + bun:sqlite',
     status: 'recommended',
-    bestFor: 'Small fullstack CRUD apps and internal tools.',
+    bestFor: 'Small fullstack CRUD apps and internal tools, if the account is eligible for Free.',
+    eligibility: 'Only some accounts qualify. Accounts that already have any hosting plan are excluded. One free claim per account. Verify eligibility before planning to use this offer.',
     limits: [
       '1 website, 1 CPU, 512 MB RAM, 1 GB storage, and 20 entry processes.',
-      'Free for 12 months. Do not assume MySQL, cron, or managed backups on Free.',
+      'The free website goes offline after 12 months unless upgraded. Do not assume MySQL, cron, or managed backups on Free.',
       `Preset: ${HONO_SQLITE_PRESET.framework}, runtime ${HONO_SQLITE_PRESET.runtime}, entry ${HONO_SQLITE_PRESET.entry}, no build step, deploy from ${HONO_SQLITE_PRESET.deploySource}.`,
       HONO_SQLITE_PRESET.installerLock,
       `SQLite app settings: ${HONO_SQLITE_PRESET.sqlitePragmas.join(', ')}. ${HONO_SQLITE_PRESET.migrations}`,
@@ -54,7 +56,7 @@ export const STACK_OFFERS: StackOffer[] = [
     sleep: 'Sleeps after 7 days without visitors. Wake or keep active in the dashboard.',
     persistence: 'SQLite persistence across redeploy is NOT proven. Verify the persistent data directory before trusting real data; export backups off-host and use an external DB or VPS if persistence fails.',
     backup: HONO_SQLITE_PRESET.backup,
-    card: verifyCard,
+    card: 'No card required per official page; recheck at claim.',
     verifiedAt: STACK_OFFERS_VERIFIED_AT,
     sources: ['https://www.hostinger.com/support/hostinger-free-plan-limits-and-whats-included/'],
   },
@@ -64,6 +66,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'Hono on Workers + D1 (managed SQLite)',
     status: 'recommended',
     bestFor: 'Small commercial APIs and edge apps.',
+    eligibility: 'Available on Workers Free with D1 Free limits.',
     limits: [
       '100,000 requests/day account-wide, resetting at 00:00 UTC.',
       '10 ms CPU per invocation and 128 MB memory.',
@@ -87,6 +90,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'Next.js / React + Turso or Neon',
     status: 'conditional',
     bestFor: 'Personal sites and non-commercial projects only.',
+    eligibility: 'Hobby is for personal or non-commercial use only.',
     limits: ['Hobby is free. Approximate limits from the pricing docs: 100 GB fast data transfer and 1M CDN requests per month.'],
     commercial: 'Personal or non-commercial use only. Paid client or commercial work needs Pro.',
     sleep: 'No sleep for the static/functions model.',
@@ -102,6 +106,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'Container + SQLite on a volume',
     status: 'conditional',
     bestFor: 'Small containerized apps that can stay within the monthly credit.',
+    eligibility: 'Railway Free includes monthly usage credit; the new-account trial is separate.',
     limits: [
       '$5 usage credit per month, no rollover. Services stop when credit runs out until the next cycle.',
       '1 project with up to 3 services; 1 vCPU and 0.5 GB RAM per service; 1 volume of 0.5 GB.',
@@ -124,6 +129,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'Static site / functions + external DB if needed',
     status: 'conditional',
     bestFor: 'Small static sites or functions with low usage.',
+    eligibility: 'Available on the credit-based Free plan; credits are shared across the team.',
     limits: [
       '300 credits/month hard limit shared across the team. No recharge on Free. When the shared balance runs out, all projects sharing it pause.',
       'Production deploy: 15 credits. Bandwidth: 20 credits/GB.',
@@ -146,6 +152,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'Free web service (external DB only)',
     status: 'excluded',
     bestFor: 'Not offered here for local SQLite. Consider only with an external DB.',
+    eligibility: 'Excluded for local SQLite because the free filesystem is ephemeral.',
     limits: [
       '750 free instance hours per workspace per month.',
       'Persistent disks are paid only. Free Postgres expires after 30 days.',
@@ -164,6 +171,7 @@ export const STACK_OFFERS: StackOffer[] = [
     stack: 'App hosting (no Starter plan for new signups)',
     status: 'excluded',
     bestFor: 'Not an option for new users looking for free hosting.',
+    eligibility: 'Starter is closed to new signups; only existing Starter organizations are grandfathered.',
     limits: [
       'Starter was removed for new signups in the February 2026 Mistral AI transition.',
       'New users start on Pro ($29/month and up). Existing Starter organizations are grandfathered.',
@@ -187,6 +195,7 @@ const offerByApp: Record<AppType, string> = {
   'container-sqlite': 'railway-free-volume',
 }
 
+// Looks up a candidate by app type; verify eligibility before relying on it.
 export function recommendOffer(appType: AppType): StackOffer {
   const offer = STACK_OFFERS.find(({ id }) => id === offerByApp[appType])
   if (!offer || offer.status === 'excluded') throw new Error(`No eligible offer for ${appType}`)
