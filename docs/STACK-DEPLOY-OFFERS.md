@@ -5,10 +5,10 @@ Limits verified **2026-12-24** against the official sources below. Vendor plans 
 | Offer | Status and fit | Free limits and operational caveats |
 | --- | --- | --- |
 | [Hostinger Free][hostinger] — Hono + Bun + `bun:sqlite` | **Recommended** for small fullstack CRUD and internal tools | 1 website, 1 CPU, 512 MB RAM, 1 GB storage, 20 entry processes; free for 12 months. Sleeps after 7 days without visitors; wake or keep active in the dashboard. No MySQL, cron, or managed backups assumed. Check commercial terms and verify card requirements at claim. **SQLite persistence across redeploy is NOT proven.** |
-| Cloudflare Workers + D1 — Hono on Workers with managed SQLite | **Recommended** for small commercial APIs and edge apps | Commercial use allowed, no card, no edge sleep. [Workers limits][workers-limits]: 100,000 requests/day account-wide (reset 00:00 UTC), 10 ms CPU/invocation, 128 MB memory. [Pricing][workers-pricing]: static assets free/unlimited; D1 Free 5 GB total, 500 MB per DB, 5M rows read and 100k rows written per day. Verify export/Time Travel in the D1 docs. |
+| Cloudflare Workers + D1 — Hono on Workers with managed SQLite | **Recommended** for small commercial APIs and edge apps | Commercial use allowed, no card, no edge sleep. [Workers limits][workers-limits]: 100,000 requests/day account-wide (reset 00:00 UTC), 10 ms CPU/invocation, 128 MB memory. [Pricing][workers-pricing]: requests served directly by the static asset handler are free and unlimited; asset requests routed through a Worker (e.g. `run_worker_first`) count against the Worker request quota. D1 Free: 5 GB total, 500 MB per DB, 5M rows read and 100k rows written per day. Verify export/Time Travel in the D1 docs. |
 | [Vercel Hobby][vercel] — Next.js / React + Turso or Neon | **Conditional**: personal or non-commercial only; paid client or commercial work requires Pro | Hobby is free. Approximate limits from pricing docs: 100 GB fast data transfer and 1M CDN requests/month. No sleep for the static/functions model. Use an external database, not a local SQLite file. |
 | Railway Free — container + SQLite volume | **Conditional**: small container app that fits the credit | [$5/month usage credit][railway-free], no card or rollover; services sleep when idle and stop when credit is exhausted until the next cycle. [Plan limits][railway-plans]: 1 project, up to 3 services, 1 vCPU and 0.5 GB RAM per service, 1 volume (0.5 GB). Keep SQLite on the volume and export your own backup. New accounts have a one-time $5 trial (30 days, higher limits). |
-| [Netlify Free][netlify] — static/functions | **Conditional**: small sites/functions; commercial use allowed | Hard cap of 300 credits/month, no recharge on Free; site pauses when exhausted. Production deploy 15 credits, bandwidth 20 credits/GB, web requests 2 credits/10k, compute 10 credits/GB-hour. Functions are ephemeral; use an external database, not local SQLite. |
+| [Netlify Free][netlify] — static/functions | **Conditional**: small sites/functions; commercial use allowed | Hard cap of 300 credits/month [shared across the team][netlify-shared-credits], with no recharge on Free. When the shared balance runs out, all projects sharing it pause, not just the one that used the credits. Production deploy 15 credits, bandwidth 20 credits/GB, web requests 2 credits/10k, compute 10 credits/GB-hour. Functions are ephemeral; use an external database, not local SQLite. |
 | [Render Free][render] — web service | **Excluded** for local SQLite; external DB only, outside this offer | Spins down after 15 min idle (~1 min to wake). 750 free instance hours/workspace/month. Files lost on redeploy, restart or spin-down; persistent disks are paid only. Free Postgres expires after 30 days. |
 | [Koyeb][koyeb] — app hosting | **Excluded** for new free users | Starter removed for new signups in the February 2026 Mistral AI transition; new users start on Pro ($29/month and up). Existing Starter orgs are grandfathered. |
 
@@ -30,7 +30,7 @@ PerpusKu proved the deploy/runtime and installer page on **2026-12-23**. It did 
 | Entry | `src/server.js` |
 | Build command | None |
 | Deploy source | GitHub |
-| First open | Set the admin password first; setup closes once initialized. |
+| First open | Restrict setup to the operator over HTTPS before opening the app publicly so the first visitor cannot claim admin. Setup closes once the operator sets the admin password. |
 
 ### `src/server.js` skeleton
 
@@ -121,5 +121,6 @@ Export the snapshot off-host and verify a restore with a test copy. Do not rely 
 [railway-free]: https://docs.railway.com/pricing/free-plan
 [railway-plans]: https://docs.railway.com/pricing/plans
 [netlify]: https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/credit-based-pricing-plans/
+[netlify-shared-credits]: https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/how-credits-work/
 [render]: https://render.com/docs/faq
 [koyeb]: https://www.koyeb.com/blog/koyeb-is-joining-mistral-ai-to-build-the-future-of-ai-infrastructure

@@ -1,17 +1,20 @@
 import { expect, test } from 'bun:test'
 import { HONO_SQLITE_PRESET, STACK_OFFERS, recommendOffer } from '../src/stack-offers'
 
-const expectedStatuses = {
-  'hostinger-free-hono-sqlite': 'recommended',
-  'cloudflare-workers-d1': 'recommended',
-  'vercel-hobby-external-db': 'conditional',
-  'railway-free-volume': 'conditional',
-  'netlify-free-credits': 'conditional',
-  'render-free': 'excluded',
-  koyeb: 'excluded',
+const expectedOffers = {
+  'hostinger-free-hono-sqlite': { status: 'recommended', hostname: 'www.hostinger.com' },
+  'cloudflare-workers-d1': { status: 'recommended', hostname: 'developers.cloudflare.com' },
+  'vercel-hobby-external-db': { status: 'conditional', hostname: 'vercel.com' },
+  'railway-free-volume': { status: 'conditional', hostname: 'docs.railway.com' },
+  'netlify-free-credits': { status: 'conditional', hostname: 'docs.netlify.com' },
+  'render-free': { status: 'excluded', hostname: 'render.com' },
+  koyeb: { status: 'excluded', hostname: 'www.koyeb.com' },
 } as const
 
-function offerById(id: keyof typeof expectedStatuses) {
+type OfferId = keyof typeof expectedOffers
+const expectedIds = Object.keys(expectedOffers) as OfferId[]
+
+function offerById(id: OfferId) {
   const offer = STACK_OFFERS.find((offer) => offer.id === id)
   if (!offer) throw new Error(`Missing offer: ${id}`)
   return offer
@@ -19,25 +22,49 @@ function offerById(id: keyof typeof expectedStatuses) {
 
 test('catalog has exactly the seven unique offers with their intended statuses', () => {
   const ids = STACK_OFFERS.map((offer) => offer.id)
-  expect(new Set(ids).size).toBe(ids.length)
-  expect(Object.fromEntries(STACK_OFFERS.map(({ id, status }) => [id, status]))).toEqual(expectedStatuses)
+  expect(ids.sort()).toEqual([...expectedIds].sort())
+  for (const id of expectedIds) expect(offerById(id).status).toBe(expectedOffers[id].status)
 })
 
-test('each offer has the verification date and at least one HTTPS source', () => {
-  for (const { verifiedAt, sources } of STACK_OFFERS) {
+test('each offer has the verification date and HTTPS sources on its official hostname', () => {
+  for (const id of expectedIds) {
+    const { verifiedAt, sources } = offerById(id)
     expect(verifiedAt).toBe('2026-12-24')
     expect(sources.length).toBeGreaterThan(0)
-    for (const source of sources) expect(new URL(source).protocol).toBe('https:')
+    for (const source of sources) {
+      const url = new URL(source)
+      expect(url.protocol).toBe('https:')
+      expect(url.hostname).toBe(expectedOffers[id].hostname)
+    }
   }
 })
 
 test('Hostinger does not claim verified SQLite persistence', () => {
-  expect(offerById('hostinger-free-hono-sqlite').persistence).toMatch(/not proven|unverified/i)
+  const { persistence } = offerById('hostinger-free-hono-sqlite')
+  expect(persistence).toContain('SQLite persistence across redeploy is NOT proven.')
+  expect(persistence).not.toMatch(/guaranteed/i)
   expect(HONO_SQLITE_PRESET.persistenceVerified).toBe(false)
 })
 
+test('Hostinger preset and card require operator-only setup before public access', () => {
+  const installerLock = 'Restrict initial setup to the operator over HTTPS before opening the app publicly. Otherwise, the first visitor could become admin. Once the operator sets the admin password, setup closes.'
+  expect(HONO_SQLITE_PRESET.installerLock).toBe(installerLock)
+  expect(offerById('hostinger-free-hono-sqlite').limits).toContain(installerLock)
+})
+
 test('Vercel Hobby is explicitly non-commercial', () => {
-  expect(offerById('vercel-hobby-external-db').commercial).toContain('non-commercial')
+  expect(offerById('vercel-hobby-external-db').commercial).toBe('Personal or non-commercial use only. Paid client or commercial work needs Pro.')
+})
+
+test('Netlify Free exhausting the 300 shared credits pauses all projects sharing the balance', () => {
+  const { limits, sleep, sources } = offerById('netlify-free-credits')
+  expect(limits).toContain('300 credits/month hard limit shared across the team. No recharge on Free. When the shared balance runs out, all projects sharing it pause.')
+  expect(sleep).toBe('All projects sharing the team’s credit balance pause when it is exhausted.')
+  expect(sources).toContain('https://docs.netlify.com/manage/billing/billing-for-credit-based-plans/how-credits-work/')
+})
+
+test('Cloudflare only exempts requests served directly by the static asset handler', () => {
+  expect(offerById('cloudflare-workers-d1').limits).toContain('Requests served directly by the static asset handler are free and unlimited. Asset requests routed through a Worker (e.g. run_worker_first) count against the Worker request quota.')
 })
 
 test('each app type recommends its intended eligible catalog offer', () => {
@@ -51,6 +78,17 @@ test('each app type recommends its intended eligible catalog offer', () => {
     const recommended = recommendOffer(appType)
     expect(recommended).toBe(offerById(id))
     expect(recommended.status).not.toBe('excluded')
+  }
+})
+
+test('recommendOffer refuses to return a mapped offer that becomes excluded', () => {
+  const offer = offerById('hostinger-free-hono-sqlite')
+  const originalStatus = offer.status
+  try {
+    offer.status = 'excluded'
+    expect(() => recommendOffer('crud-internal')).toThrow('No eligible offer for crud-internal')
+  } finally {
+    offer.status = originalStatus
   }
 })
 
