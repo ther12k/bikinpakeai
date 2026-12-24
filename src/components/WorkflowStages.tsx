@@ -94,6 +94,7 @@ import {
   type DeploymentScope,
 } from '../deployment-evidence'
 import type { VercelObservationBundle } from '../vercel-observation'
+import { STACK_OFFERS, STACK_OFFERS_VERIFIED_AT } from '../stack-offers'
 import {
   confirmExecution, dispatchConfirmed, isExecutionConfirmed, newRunId, normalizeSteps,
   resolvePlanTasksModel, EXECUTION_STEPS,
@@ -1118,8 +1119,8 @@ export function DevelopmentWorkspace({
           >
             {[
               ['Frontend', ['React + Vite', 'Next.js', 'Vue']],
-              ['Services', ['Local services', 'Node.js', 'Python']],
-              ['Database', ['Browser storage', 'PostgreSQL', 'SQLite']],
+              ['Services', ['Local services', 'Node.js', 'Python', 'Hono + Bun']],
+              ['Database', ['Browser storage', 'PostgreSQL', 'SQLite', 'SQLite (bun:sqlite)']],
               ['Styling', ['Tailwind CSS', 'CSS modules', 'Styled components']],
             ].map(([label, options], i) => (
               <SelectField
@@ -1890,6 +1891,74 @@ function DeploymentEvidencePanel({
   )
 }
 
+const offerStatus = {
+  recommended: { label: 'Recommended', style: 'green' },
+  conditional: { label: 'Conditional', style: 'purple' },
+  excluded: { label: 'Excluded', style: 'gray' },
+} as const
+
+function StackOffersPanel() {
+  return (
+    <section className="panel stack-offers-panel" aria-label="Free stack & deploy offers">
+      <div className="panel-heading">
+        <Boxes size={15} aria-hidden="true" />
+        <h2>Free stack &amp; deploy offers</h2>
+      </div>
+      <div className="workflow-padding">
+        <p className="stack-offers-note">
+          Limits verified <time dateTime={STACK_OFFERS_VERIFIED_AT}>{STACK_OFFERS_VERIFIED_AT}</time>.
+          {' '}Plans and terms can change; re-verify before deploying.
+        </p>
+        <ul className="stack-offers-list" role="list">
+          {STACK_OFFERS.map((offer) => {
+            const status = offerStatus[offer.status]
+            return (
+              <li key={offer.id} className="stack-offer-card" data-status={offer.status}>
+                <div className="stack-offer-heading">
+                  <h3>{offer.name}</h3>
+                  <span className={`small-tag ${status.style}`}>{status.label}</span>
+                </div>
+                <p><strong>{offer.stack}</strong></p>
+                <p>{offer.bestFor}</p>
+                <ul className="stack-offer-limits">
+                  {offer.limits.map((limit) => <li key={limit}>{limit}</li>)}
+                </ul>
+                <dl className="stack-offer-details">
+                  <dt>Eligibility</dt>
+                  <dd>{offer.eligibility}</dd>
+                  <dt>Commercial</dt>
+                  <dd>{offer.commercial}</dd>
+                  <dt>Sleep</dt>
+                  <dd>{offer.sleep}</dd>
+                  <dt>Persistence</dt>
+                  <dd>{offer.persistence}</dd>
+                  <dt>Backup</dt>
+                  <dd>{offer.backup}</dd>
+                  <dt>Card</dt>
+                  <dd>{offer.card}</dd>
+                </dl>
+                <p><strong>Official sources</strong> (open in a new tab)</p>
+                <ul role="list">
+                  {offer.sources.map((source) => {
+                    const { hostname, pathname } = new URL(source)
+                    const page = pathname.split('/').filter(Boolean).at(-1)
+                    const label = offer.sources.length > 1 && page ? `${hostname} · ${page}` : hostname
+                    return (
+                      <li key={source}>
+                        <a href={source} target="_blank" rel="noreferrer">{label}</a>
+                      </li>
+                    )
+                  })}
+                </ul>
+              </li>
+            )
+          })}
+        </ul>
+      </div>
+    </section>
+  )
+}
+
 export function DeployWorkspace({
   project,
   template = 'clinic',
@@ -2237,6 +2306,7 @@ export function DeployWorkspace({
           </div>
         </section>
       </div>
+      <StackOffersPanel />
       {editing && (
         <Modal
           title="Environment variables"
