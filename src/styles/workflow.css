@@ -632,8 +632,75 @@
   color: var(--purple);
   margin-top: 13px;
 }
+.workspace-grid.deploy-grid {
+  height: auto;
+}
 .deploy-grid {
   grid-template-columns: 0.85fr 1.7fr 1fr;
+}
+.stack-offers-panel {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.stack-offers-note {
+  margin-bottom: 12px;
+  color: #5d576a;
+}
+.stack-offers-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+  gap: 12px;
+}
+.stack-offer-card {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.stack-offer-card[data-status='excluded'] {
+  background: #f7f7fa;
+  color: #514e5e;
+}
+.stack-offer-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+.stack-offer-heading h3 {
+  font-size: 14px;
+  font-weight: 700;
+}
+.stack-offer-heading .small-tag {
+  color: inherit;
+}
+.stack-offer-limits {
+  list-style: disc;
+  padding-inline-start: 16px;
+}
+.stack-offer-limits li + li {
+  margin-top: 4px;
+}
+.stack-offer-details {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 10px;
+  padding-block: 8px;
+  border-block: 1px solid var(--line);
+}
+.stack-offer-details dt {
+  font-weight: 650;
+}
+.stack-offer-details dd {
+  margin: 0;
+}
+.stack-offer-card a {
+  color: var(--purple-deep);
+  text-decoration: underline;
 }
 .deploy-column {
   display: flex;
@@ -966,7 +1033,7 @@
   .deploy-grid {
     grid-template-columns: 0.85fr 1.4fr;
   }
-  .deploy-column:last-child {
+  .deploy-column:last-of-type {
     grid-column: 1/-1;
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -1104,7 +1171,7 @@
   .deploy-column .checklist-panel label {
     font-size: 9px;
   }
-  .deploy-column:last-child {
+  .deploy-column:last-of-type {
     display: flex;
   }
   .deploy-column .panel-heading h2 {
