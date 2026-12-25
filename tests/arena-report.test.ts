@@ -117,6 +117,12 @@ test('partial rubric never becomes a headline number; markdown escapes pipes', (
   const validated = validateArenaReport(partial)
   expect(arenaWeightedScore(validated.entries[0])).toBeNull()
   expect(renderArenaReportMarkdown(validated)).toContain('not measured \\| device busy')
+  const cited = structuredClone(report)
+  cited.entries[0].rubric.codeStructure.basis =
+    'Scorer read src/app.ts | src/store.ts; boundaries clean.'
+  const md = renderArenaReportMarkdown(validateArenaReport(cited))
+  expect(md).toContain('| Basis |')
+  expect(md).toContain('Scorer read src/app.ts \\| src/store.ts; boundaries clean.')
 })
 
 test('unknown keys, bad digests, duplicate blind ids are rejected', () => {
@@ -127,6 +133,15 @@ test('unknown keys, bad digests, duplicate blind ids are rejected', () => {
   const badDigest = structuredClone(report) as unknown as Record<string, unknown>
   badDigest.prdDigest = 'not-a-digest'
   expect(() => validateArenaReport(badDigest)).toThrow(ArenaReportError)
+  const shortDigest = structuredClone(report) as unknown as Record<string, unknown>
+  shortDigest.prdDigest = 'a'.repeat(16)
+  expect(() => validateArenaReport(shortDigest)).toThrow(/SHA-256/)
+  const longDigest = structuredClone(report) as unknown as Record<string, unknown>
+  longDigest.promptDigest = 'b'.repeat(128)
+  expect(() => validateArenaReport(longDigest)).toThrow(/SHA-256/)
+  const upperDigest = structuredClone(report) as unknown as Record<string, unknown>
+  upperDigest.prdDigest = 'A'.repeat(64)
+  expect(() => validateArenaReport(upperDigest)).toThrow(/SHA-256/)
   const dup = structuredClone(report) as unknown as {
     entries: { blindId: string }[]
   }

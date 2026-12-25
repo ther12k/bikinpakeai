@@ -134,7 +134,7 @@ export function validateArenaReport(value: unknown): ArenaReport {
   const status = value.status
   const digest = (v: unknown, where: string) => {
     const s = str(v, where, 128)
-    if (!/^[0-9a-f]{16,128}$/.test(s)) fail(`${where}: expected lowercase hex digest`)
+    if (!/^[0-9a-f]{64}$/.test(s)) fail(`${where}: expected exactly 64 lowercase hex chars (SHA-256)`)
     return s
   }
   const runsPerEntry = numOrNull(value.runsPerEntry, 'report.runsPerEntry', true)
@@ -233,13 +233,13 @@ export function renderArenaReportMarkdown(report: ArenaReport): string {
       `- Tokens in/out: ${entry.tokensIn ?? 'not measured'} / ${entry.tokensOut ?? 'not measured'}; actual cost USD: ${entry.costUsd ?? 'not measured'}; real bugs counted: ${entry.bugCount ?? 'not counted'}`,
       `- Weighted score: ${weighted === null ? 'not scored (incomplete rubric)' : `${weighted}/100`}`,
       '',
-      '| Rubric | Weight | Score | Evidence | Measurement | Limitation |',
-      '| --- | ---: | ---: | --- | --- | --- |',
+      '| Rubric | Weight | Score | Evidence | Measurement | Basis | Limitation |',
+      '| --- | ---: | ---: | --- | --- | --- | --- |',
     )
     for (const r of ARENA_RUBRIC) {
       const e = entry.rubric[r.key]
       lines.push(
-        `| ${r.label} | ${r.weight}% | ${e.score ?? '—'} | ${e.label} | ${esc(e.measurement || 'not measured')} | ${esc(e.limitation)} |`,
+        `| ${r.label} | ${r.weight}% | ${e.score ?? '—'} | ${e.label} | ${esc(e.measurement || 'not measured')} | ${esc(e.basis)} | ${esc(e.limitation)} |`,
       )
     }
     lines.push('')
