@@ -95,6 +95,11 @@ test('feature parsing dedupes, strips bullets, and caps at eight', () => {
     '2FA login',
     '24/7 monitoring',
   ])
+  // Indented and comma-separated list markers strip like flush ones;
+  // indented ordinary leading digits stay content.
+  expect(
+    parseQaFeatures('  - Satu\n\t* dua, 3. Tiga;  4) Empat\n  2FA login, 24/7 monitoring'),
+  ).toEqual(['Satu', 'dua', 'Tiga', 'Empat', '2FA login', '24/7 monitoring'])
   const many = Array.from({ length: 12 }, (_, i) => `Fitur ${i + 1}`).join('\n')
   expect(parseQaFeatures(many)).toHaveLength(8)
   expect(parseQaFeatures('  \n , ; ')).toEqual([])
