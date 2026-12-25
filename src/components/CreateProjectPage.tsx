@@ -223,6 +223,15 @@ export function CreateProjectPage({
         {importError && (
           <p className="project-create-error" role="alert">{importError}</p>
         )}
+        <div className="project-create-import">
+          <span>Want to see a finished walkthrough first?</span>
+          <a
+            className="secondary-btn"
+            href={`${window.location.pathname}?view=examples`}
+          >
+            Explore public examples (read-only, no login)
+          </a>
+        </div>
         <p className="project-create-storage">Projects are saved in this browser.</p>
       </main>
     </div>

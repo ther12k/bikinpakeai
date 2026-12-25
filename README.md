@@ -62,6 +62,7 @@ bun run --bun dev
 - Add screens, change project colors and typography, or create a design branch.
 - Try a design request such as "Use a blue palette". Other feedback is saved in Review notes.
 - Select Share to create a self-contained design snapshot. Shared links include the screen definitions and styles, not chat messages or appointment data.
+- Open `?view=examples` for three public read-only example projects (Planning through Deploy, honest evidence labels, no login). Each example can be shared as a snapshot link (`?view=share#…`) or copied into your own browser workspace as a new local project; the example source cannot be edited from the link. BikinBisa is the working name for this surface; the repo/domain are unchanged.
 
 Project edits, plan changes, and task boards are stored in the browser. Task generation is a local, deterministic breakdown of your plan, not an external AI service. Agent replies, implementation progress, test results, and releases are also local prototype interactions. The app does not authenticate real patients or deploy to a hosting provider. Use sample data only.
 
