@@ -210,6 +210,8 @@ function validateOne(path: string): { path: string; kind: string; ok: boolean; e
     const rows = []
     let dirHandoff: Handoff | null = null
     let dirResult: Result | null = null
+    let dirHandoffName = ''
+    let dirResultName = ''
     for (const names of [HANDOFF_FILENAMES, RESULT_FILENAMES]) {
       const read = readTransport(root, names)
       if (read.state === 'absent') continue
@@ -222,8 +224,14 @@ function validateOne(path: string): { path: string; kind: string; ok: boolean; e
       // sitting in the handoff slot is invalid here, as in load.
       const slotKind = names === HANDOFF_FILENAMES ? 'handoff' : 'result'
       const slotOk = v.ok && v.kind === slotKind
-      if (slotOk && v.kind === 'handoff') dirHandoff = v.value
-      if (slotOk && v.kind === 'result') dirResult = v.value
+      if (slotOk && v.kind === 'handoff') {
+        dirHandoff = v.value
+        dirHandoffName = read.name
+      }
+      if (slotOk && v.kind === 'result') {
+        dirResult = v.value
+        dirResultName = read.name
+      }
       rows.push({
         path: join(path, read.name),
         kind: v.kind,
@@ -234,7 +242,9 @@ function validateOne(path: string): { path: string; kind: string; ok: boolean; e
     if (dirHandoff && dirResult) {
       const pairErrors = validatePair(dirHandoff, dirResult)
       rows.push({
-        path: `${join(path, HANDOFF_FILENAMES[0])} + ${join(path, RESULT_FILENAMES[0])}`,
+        // Label with the files actually read (legacy v1 names included),
+        // not the preferred v3 names.
+        path: `${join(path, dirHandoffName)} + ${join(path, dirResultName)}`,
         kind: 'pair',
         ok: pairErrors.length === 0,
         errors: pairErrors,
