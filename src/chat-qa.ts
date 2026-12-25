@@ -89,7 +89,10 @@ export function parseQaFeatures(raw: string): string[] {
   const seen = new Set<string>()
   const features: string[] = []
   for (const part of raw.split(/[\n;,]+/)) {
-    const text = cap(part.replace(/^[-*•\d.)\s]+/, ''), 120)
+    // Strip only explicit list markers: a bullet, or a numeric list
+    // prefix with punctuation + space ("1. ", "2) "). Ordinary leading
+    // digits are content ("2FA login", "24/7 monitoring") and stay.
+    const text = cap(part.replace(/^(?:[-*•]\s*|\d+[.)]\s+)/, ''), 120)
     if (!text) continue
     const key = text.toLowerCase()
     if (seen.has(key)) continue
@@ -256,16 +259,29 @@ export function saveQaProject(
   if (!templates || typeof templates !== 'object' || Array.isArray(templates))
     throw new Error('Existing project templates in this browser are unreadable; save stopped without changing anything.')
 
+  // If the user edited/removed the first feature during review, the
+  // generated main flow would still describe the original answer.
+  // Refresh its middle step from the final first requirement.
+  const plan: ProjectPlan = {
+    ...draft.plan,
+    flows: draft.plan.flows.map((flow) => {
+      if (flow.id !== 'flow-1' || !draft.plan.requirements[0]) return flow
+      const steps = flow.steps.split('>').map((s) => s.trim())
+      if (steps.length !== 3) return flow
+      steps[1] = draft.plan.requirements[0].text
+      return { ...flow, steps: steps.join(' > ') }
+    }),
+  }
   // Regenerate starter tasks from the final edited plan so the board
   // always matches the spec the user actually reviewed.
-  const tasks = generatePlanTasks(draft.plan, [], trimmed, 'blank')
+  const tasks = generatePlanTasks(plan, [], trimmed, 'blank')
   if (!isValidStoredEntry('task-board', tasks))
     throw new Error('Generated tasks do not match the project schema; save stopped.')
 
   const entries: Array<[string, unknown]> = [
-    [projectKey('product-plan', trimmed), draft.plan],
+    [projectKey('product-plan', trimmed), plan],
     [projectKey('task-board', trimmed), tasks],
-    [projectKey('task-plan-version', trimmed), planFingerprint(draft.plan)],
+    [projectKey('task-plan-version', trimmed), planFingerprint(plan)],
     [
       projectKey('notes', trimmed),
       [

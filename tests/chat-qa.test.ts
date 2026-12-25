@@ -88,6 +88,13 @@ test('feature parsing dedupes, strips bullets, and caps at eight', () => {
     'dua',
     'tiga',
   ])
+  // Numeric list prefixes strip; ordinary leading digits are content.
+  expect(parseQaFeatures('1. Satu\n2) Dua\n2FA login\n24/7 monitoring')).toEqual([
+    'Satu',
+    'Dua',
+    '2FA login',
+    '24/7 monitoring',
+  ])
   const many = Array.from({ length: 12 }, (_, i) => `Fitur ${i + 1}`).join('\n')
   expect(parseQaFeatures(many)).toHaveLength(8)
   expect(parseQaFeatures('  \n , ; ')).toEqual([])
@@ -135,6 +142,9 @@ test('edited draft is what gets saved, tasks regenerate from edited plan', () =>
   expect(plan.overview).toBe('Ringkasan hasil edit pengguna.')
   expect(board.some((t: { title: string }) => t.title.includes('fitur hasil edit'))).toBe(true)
   expect(board.some((t: { title: string }) => t.title.includes('kembalian'))).toBe(false)
+  // Main flow follows the edited first feature, not the original answer.
+  expect(plan.flows[0].steps).toContain('Fitur hasil edit')
+  expect(plan.flows[0].steps).not.toContain('Catat pesanan')
 })
 
 test('draft never overwrites an existing (approved) project: zero mutation', () => {
