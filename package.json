@@ -15,7 +15,11 @@
     "bridge": "bun bridge/bridge.ts",
     "e2e": "node examples/e2e/run.mjs",
     "mcp": "bun mcp/server.ts",
-    "e2e:manual": "node examples/e2e/manual-binding.mjs"
+    "e2e:manual": "node examples/e2e/manual-binding.mjs",
+    "cli": "bun cli/cli.ts"
+  },
+  "bin": {
+    "bikinpakeai": "cli/cli.ts"
   },
   "dependencies": {
     "@fontsource-variable/dm-sans": "^5.3.1",

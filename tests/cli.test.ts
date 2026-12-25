@@ -1,0 +1,253 @@
+import { expect, test } from 'bun:test'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import {
+  copyFileSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import {
+  classifyAndValidate,
+  handoffTasks,
+  nextTasks,
+  parseCliArgs,
+  summarizeHandoff,
+  type CliTask,
+} from '../src/cli-core'
+import { buildHandoff, type HandoffInput } from '../src/handoff-contract'
+
+const root = join(import.meta.dir, '..')
+const cli = join(root, 'cli', 'cli.ts')
+const run = (args: string[], cwd = root) =>
+  spawnSync('bun', [cli, ...args], { cwd, encoding: 'utf8' })
+
+const input: HandoffInput = {
+  project: 'Klinik Gigi',
+  template: 'clinic',
+  agent: 'Pi',
+  branch: 'main',
+  stack: ['React + Vite'],
+  plan: { overview: 'Overview.', criteria: ['Book fast'] },
+  boardTasks: [
+    {
+      id: 'low-todo', number: 1, title: 'Low todo', description: '',
+      status: 'todo', priority: 'Low', area: 'Development',
+      assignee: 'agent', checklist: [],
+    },
+    {
+      id: 'high-backlog', number: 2, title: 'High backlog', description: '',
+      status: 'backlog', priority: 'High', area: 'Development',
+      assignee: 'agent', checklist: [{ id: 'c1', text: 'Works', done: false }],
+    },
+    {
+      id: 'high-progress', number: 3, title: 'High progress', description: '',
+      status: 'progress', priority: 'High', area: 'Quality',
+      assignee: 'agent', checklist: [],
+    },
+    {
+      id: 'done-task', number: 4, title: 'Done', description: '',
+      status: 'done', priority: 'High', area: 'Development',
+      assignee: 'agent', checklist: [],
+    },
+  ],
+  implementationTasks: [{ name: 'Setup', done: false }],
+  screens: [{ id: 'home', name: 'Home', kind: 'home' }],
+  settings: { accent: '#7250d5', typography: 'Editorial', headline: 'Hi.' },
+  exportedAt: new Date('2026-12-25T00:00:00.000Z'),
+}
+
+function fixtureDir() {
+  const dir = mkdtempSync(join(tmpdir(), 'bikin-cli-'))
+  writeFileSync(
+    join(dir, 'bikinpakeai-handoff.v3.json'),
+    JSON.stringify(buildHandoff(input), null, 2),
+  )
+  return dir
+}
+
+const fingerprint = (dir: string) =>
+  readdirSync(dir)
+    .sort()
+    .map((name) => {
+      const path = join(dir, name)
+      const hash = createHash('sha256').update(readFileSync(path)).digest('hex')
+      return `${name}:${statSync(path).size}:${hash}`
+    })
+    .join('|')
+
+test('parseCliArgs: commands, flags, usage errors', () => {
+  expect(parseCliArgs([])).toEqual({ name: 'help' })
+  expect(parseCliArgs(['status'])).toEqual({ name: 'status', path: '.', json: false })
+  expect(parseCliArgs(['task', 'next', 'x.json', '--json', '--limit', '3'])).toEqual({
+    name: 'next', path: 'x.json', json: true, limit: 3,
+  })
+  expect(parseCliArgs(['validate', 'a', 'b'])).toEqual({
+    name: 'validate', paths: ['a', 'b'], json: false,
+  })
+  expect(() => parseCliArgs(['task'])).toThrow()
+  expect(() => parseCliArgs(['status', '--limit', '2'])).toThrow()
+  expect(() => parseCliArgs(['task', 'next', '--limit', '0'])).toThrow()
+  expect(() => parseCliArgs(['validate'])).toThrow()
+  expect(() => parseCliArgs(['bogus'])).toThrow()
+})
+
+test('nextTasks orders priority, then status, stable; done/skipped excluded', () => {
+  const handoff = buildHandoff(input)
+  const tasks = handoffTasks(handoff, null)
+  expect(nextTasks(tasks, 10).map((t) => t.id)).toEqual([
+    'high-progress',
+    'high-backlog',
+    'low-todo',
+    'impl-01',
+  ])
+  expect(nextTasks(tasks, 1)[0].id).toBe('high-progress')
+  const blocked: CliTask = {
+    id: 'b', title: 'B', status: 'blocked', priority: 'High',
+    area: null, acceptance: [], source: 'tasks',
+  }
+  expect(nextTasks([blocked, ...tasks], 10).map((t) => t.id)).toContain('b')
+})
+
+test('result status overrides handoff status for next', () => {
+  const handoff = buildHandoff(input)
+  const resultText = readFileSync(
+    join(root, 'examples', 'bikinpakeai-result.v3.json'),
+    'utf8',
+  )
+  const classified = classifyAndValidate(resultText)
+  expect(classified.ok).toBe(true)
+  if (!classified.ok || classified.kind !== 'result') throw new Error('fixture')
+  const overridden = handoffTasks(handoff, {
+    ...classified.value,
+    tasks: [{ id: 'high-progress', status: 'done' }],
+  })
+  expect(nextTasks(overridden, 1)[0].id).toBe('high-backlog')
+})
+
+test('classifyAndValidate dispatches by kind and rejects junk', () => {
+  for (const name of [
+    'bikinpakeai-handoff.v3.json',
+    'bikinpakeai-handoff.v1.json',
+    'bikinpakeai-result.v3.json',
+    'bikinpakeai-result.v1.json',
+  ]) {
+    const v = classifyAndValidate(readFileSync(join(root, 'examples', name), 'utf8'))
+    expect(v.ok).toBe(true)
+  }
+  expect(classifyAndValidate('not json').ok).toBe(false)
+  expect(classifyAndValidate('{"kind":"other"}').ok).toBe(false)
+  expect(classifyAndValidate('[1,2]').ok).toBe(false)
+  const tampered = JSON.parse(
+    readFileSync(join(root, 'examples', 'bikinpakeai-handoff.v3.json'), 'utf8'),
+  )
+  tampered.tasks = 'nope'
+  const v = classifyAndValidate(JSON.stringify(tampered))
+  expect(v.ok).toBe(false)
+  if (!v.ok) expect(v.errors.join(' ')).toContain('tasks')
+})
+
+test('summary evidence labels stay honest without a result', () => {
+  const summary = summarizeHandoff(buildHandoff(input), null)
+  expect(summary.evidence.result).toBe('absent')
+  expect(summary.evidence.locallyVerified).toContain('not established')
+  expect(summary.stages.map((s) => s.name)).toEqual([
+    'Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy',
+  ])
+  expect(summary.tasks).toEqual({ total: 5, done: 1, unfinished: 4, blocked: 0 })
+})
+
+test('CLI status/task next/validate on a directory, read-only', () => {
+  const dir = fixtureDir()
+  const before = fingerprint(dir)
+
+  const status = run(['status', dir])
+  expect(status.status).toBe(0)
+  expect(status.stdout).toContain('Project: Klinik Gigi')
+  expect(status.stdout).toContain('Locally verified: not established')
+
+  const statusJson = run(['status', dir, '--json'])
+  expect(statusJson.status).toBe(0)
+  const parsed = JSON.parse(statusJson.stdout)
+  expect(Object.keys(parsed)).toEqual(['project', 'source', 'stages', 'tasks', 'evidence'])
+  expect(parsed.project).toBe('Klinik Gigi')
+
+  const next = run(['task', 'next', dir])
+  expect(next.status).toBe(0)
+  expect(next.stdout).toContain('high-progress — High progress')
+
+  const nextJson = run(['task', 'next', dir, '--json', '--limit', '2'])
+  expect(nextJson.status).toBe(0)
+  expect(JSON.parse(nextJson.stdout).next.map((t: { id: string }) => t.id)).toEqual([
+    'high-progress',
+    'high-backlog',
+  ])
+
+  const validate = run(['validate', dir])
+  expect(validate.status).toBe(0)
+  expect(validate.stdout).toContain('OK')
+  expect(validate.stdout).toContain('(handoff)')
+
+  expect(fingerprint(dir)).toBe(before)
+})
+
+test('CLI explicit files, invalid input, exit codes, symlink refusal', () => {
+  const dir = fixtureDir()
+  const handoffPath = join(dir, 'bikinpakeai-handoff.v3.json')
+  expect(run(['validate', handoffPath]).status).toBe(0)
+  expect(run(['status', handoffPath]).status).toBe(0)
+
+  const bad = join(dir, 'bad.json')
+  writeFileSync(bad, '{"kind":"bikinpakeai-result","schemaVersion":3}')
+  const badRun = run(['validate', bad])
+  expect(badRun.status).toBe(1)
+  expect(badRun.stdout).toContain('INVALID')
+  expect(run(['status', bad]).status).toBe(2)
+  expect(run(['validate', join(dir, 'missing.json')]).status).toBe(1)
+  expect(run(['status', join(dir, 'missing.json')]).status).toBe(2)
+  expect(run(['bogus']).status).toBe(2)
+  expect(run(['--help']).status).toBe(0)
+
+  const link = join(dir, 'link.json')
+  symlinkSync(handoffPath, link)
+  const linkRun = run(['validate', link])
+  expect(linkRun.status).toBe(1)
+  expect(linkRun.stdout).toContain('symlink')
+  expect(run(['status', link]).status).toBe(2)
+
+  // A symlinked transport file in a directory is refused, never
+  // silently treated as absent behind a legacy fallback.
+  const dir2 = mkdtempSync(join(tmpdir(), 'bikin-cli-'))
+  symlinkSync(handoffPath, join(dir2, 'bikinpakeai-handoff.v3.json'))
+  copyFileSync(
+    join(root, 'examples', 'bikinpakeai-handoff.v1.json'),
+    join(dir2, 'bikinpakeai-handoff.v1.json'),
+  )
+  const refused = run(['status', dir2])
+  expect(refused.status).toBe(2)
+  expect(refused.stderr).toContain('symlink')
+})
+
+test('CLI directory with handoff + result overlays reported status', () => {
+  const dir = fixtureDir()
+  const result = JSON.parse(
+    readFileSync(join(root, 'examples', 'bikinpakeai-result.v3.json'), 'utf8'),
+  )
+  result.tasks = [
+    { id: 'high-progress', status: 'done' },
+    { id: 'high-backlog', status: 'blocked', notes: 'waiting' },
+  ]
+  writeFileSync(join(dir, 'bikinpakeai-result.v3.json'), JSON.stringify(result))
+  const status = run(['status', dir, '--json'])
+  expect(status.status).toBe(0)
+  const parsed = JSON.parse(status.stdout)
+  expect(parsed.evidence.result).toContain('Agent reported')
+  expect(parsed.tasks.blocked).toBe(1)
+  const next = run(['task', 'next', dir, '--json'])
+  expect(JSON.parse(next.stdout).next[0].id).toBe('low-todo')
+})
