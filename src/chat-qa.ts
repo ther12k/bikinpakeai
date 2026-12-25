@@ -90,9 +90,10 @@ export function parseQaFeatures(raw: string): string[] {
   const features: string[] = []
   for (const part of raw.split(/[\n;,]+/)) {
     // Strip only explicit list markers: a bullet, or a numeric list
-    // prefix with punctuation + space ("1. ", "2) "). Ordinary leading
-    // digits are content ("2FA login", "24/7 monitoring") and stay.
-    const text = cap(part.replace(/^(?:[-*•]\s*|\d+[.)]\s+)/, ''), 120)
+    // prefix with punctuation + space ("1. ", "2) "). trimStart first so
+    // indented or comma-separated markers ("  - x", "a, 2. b") strip too.
+    // Ordinary leading digits are content ("2FA login", "24/7") and stay.
+    const text = cap(part.trimStart().replace(/^(?:[-*•]\s*|\d+[.)]\s+)/, ''), 120)
     if (!text) continue
     const key = text.toLowerCase()
     if (seen.has(key)) continue
