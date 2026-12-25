@@ -208,3 +208,58 @@
     outline: 2px solid Highlight;
   }
 }
+
+/* Chat Q&A onboarding (5 questions -> editable draft spec) */
+.chat-qa {
+  padding: clamp(16px, 4vw, 28px);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: 0 2px 12px #26203506;
+}
+.chat-qa-head {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  margin-bottom: 16px;
+  color: var(--ink);
+}
+.chat-qa-head h2 { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+.chat-qa-head p { margin-top: 3px; color: #646273; font-size: 12.5px; line-height: 1.5; }
+.chat-qa-thread { list-style: none; display: grid; gap: 8px; margin-bottom: 16px; }
+.chat-qa-bubble {
+  max-width: 88%;
+  padding: 9px 12px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.chat-qa-bubble.is-question { background: #f1eefb; color: var(--ink); border-bottom-left-radius: 4px; }
+.chat-qa-bubble.is-answer { margin-left: auto; background: var(--ink); color: #fff; border-bottom-right-radius: 4px; }
+.chat-qa-hint { display: block; margin-top: 2px; color: #646273; font-size: 12px; }
+.chat-qa .field { display: grid; gap: 6px; margin-top: 14px; }
+.chat-qa .field > span:first-child { color: var(--ink); font-size: 13px; font-weight: 650; }
+.chat-qa textarea, .chat-qa input[type='text'] {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font: inherit;
+  font-size: 14px;
+  background: #fff;
+  color: var(--ink);
+}
+.chat-qa-review-title { font-size: 15px; font-weight: 700; color: var(--ink); }
+.chat-qa-review-title:focus { outline: none; }
+.chat-qa-requirements { border: 0; margin-top: 14px; display: grid; gap: 8px; }
+.chat-qa-requirements legend { color: var(--ink); font-size: 13px; font-weight: 650; margin-bottom: 6px; }
+.chat-qa-requirement { display: flex; gap: 8px; align-items: center; }
+.chat-qa-requirement button { min-height: 36px; flex: none; }
+.chat-qa-tasks { margin-top: 14px; color: #646273; font-size: 12.5px; line-height: 1.55; }
+@media (max-width: 560px) {
+  .chat-qa-bubble { max-width: 96%; }
+  .chat-qa .project-create-actions { flex-wrap: wrap; }
+  .chat-qa .project-create-actions button { flex: 1 1 auto; justify-content: center; }
+}

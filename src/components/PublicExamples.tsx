@@ -31,7 +31,7 @@ function Header() {
         </span>
       </a>
       <span className="examples-working-name">
-        BikinBisa (working name) · public examples
+        bikinpakeai · public examples
       </span>
       <a className="secondary-btn" href={window.location.pathname}>
         Open workspace <ArrowUpRight size={14} />
