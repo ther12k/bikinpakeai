@@ -18,6 +18,7 @@ import {
   nextTasks,
   parseCliArgs,
   summarizeHandoff,
+  validatePair,
   type CliTask,
 } from '../src/cli-core'
 import { buildHandoff, type HandoffInput } from '../src/handoff-contract'
@@ -235,9 +236,18 @@ test('CLI explicit files, invalid input, exit codes, symlink refusal', () => {
 
 test('CLI directory with handoff + result overlays reported status', () => {
   const dir = fixtureDir()
+  const handoff = JSON.parse(
+    readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'), 'utf8'),
+  )
   const result = JSON.parse(
     readFileSync(join(root, 'examples', 'bikinpakeai-result.v3.json'), 'utf8'),
   )
+  result.ctxId = handoff.ctxId
+  result.project = { name: handoff.project.name }
+  result.run = { ...result.run, ...handoff.run }
+  delete result.run.projectId
+  delete result.run.repositoryId
+  delete result.run.createdAt
   result.tasks = [
     { id: 'high-progress', status: 'done' },
     { id: 'high-backlog', status: 'blocked', notes: 'waiting' },
@@ -250,4 +260,70 @@ test('CLI directory with handoff + result overlays reported status', () => {
   expect(parsed.tasks.blocked).toBe(1)
   const next = run(['task', 'next', dir, '--json'])
   expect(JSON.parse(next.stdout).next[0].id).toBe('low-todo')
+})
+
+test('validatePair binds result to its handoff (Dot PR45 P2)', () => {
+  const handoff = buildHandoff(input)
+  const example = classifyAndValidate(
+    readFileSync(join(root, 'examples', 'bikinpakeai-result.v3.json'), 'utf8'),
+  )
+  if (!example.ok || example.kind !== 'result') throw new Error('fixture')
+  const bound = {
+    ...example.value,
+    ctxId: handoff.ctxId,
+    project: { name: handoff.project.name },
+    run: {
+      runId: handoff.run.runId,
+      specDigest: handoff.run.specDigest,
+      handoffDigest: handoff.run.handoffDigest,
+      baseCommit: handoff.run.baseCommit,
+      headCommit: example.value.run.headCommit,
+    },
+  }
+  expect(validatePair(handoff, bound)).toEqual([])
+  // Stale result from a prior export: same task ids, different run.
+  const stale = { ...bound, run: { ...bound.run, runId: 'run-00000000-0000-4000-8000-000000000099' } }
+  expect(validatePair(handoff, stale).join(' ')).toContain('run.runId mismatch')
+  // Foreign project result.
+  const foreign = { ...bound, ctxId: 'ctx-00000000', project: { name: 'Other' } }
+  const foreignErrors = validatePair(handoff, foreign).join(' ')
+  expect(foreignErrors).toContain('ctxId mismatch')
+  expect(foreignErrors).toContain('project mismatch')
+  // Shipped example pairs bind; v1/v3 mix refused.
+  const h3 = classifyAndValidate(readFileSync(join(root, 'examples', 'bikinpakeai-handoff.v3.json'), 'utf8'))
+  const r1 = classifyAndValidate(readFileSync(join(root, 'examples', 'bikinpakeai-result.v1.json'), 'utf8'))
+  if (!h3.ok || h3.kind !== 'handoff' || !r1.ok || r1.kind !== 'result') throw new Error('fixture')
+  expect(validatePair(h3.value, example.value)).toEqual([])
+  expect(validatePair(h3.value, r1.value).join(' ')).toContain('schema version mismatch')
+})
+
+test('CLI refuses stale result overlay in directory and explicit pair', () => {
+  const dir = fixtureDir()
+  const before = fingerprint(dir)
+  // Unbound example result: valid alone, wrong run for this handoff.
+  copyFileSync(
+    join(root, 'examples', 'bikinpakeai-result.v3.json'),
+    join(dir, 'bikinpakeai-result.v3.json'),
+  )
+  const status = run(['status', dir])
+  expect(status.status).toBe(2)
+  expect(status.stderr).toContain('mismatch')
+  expect(run(['task', 'next', dir]).status).toBe(2)
+  const validate = run(['validate', dir])
+  expect(validate.status).toBe(1)
+  expect(validate.stdout).toContain('(pair)')
+  const pair = run([
+    'validate',
+    join(dir, 'bikinpakeai-handoff.v3.json'),
+    join(dir, 'bikinpakeai-result.v3.json'),
+  ])
+  expect(pair.status).toBe(1)
+  expect(pair.stdout).toContain('(pair)')
+  // Matching shipped pair validates clean.
+  expect(run([
+    'validate',
+    join(root, 'examples', 'bikinpakeai-handoff.v3.json'),
+    join(root, 'examples', 'bikinpakeai-result.v3.json'),
+  ]).status).toBe(0)
+  expect(fingerprint(dir)).not.toBe(before) // only our fixture copy added
 })

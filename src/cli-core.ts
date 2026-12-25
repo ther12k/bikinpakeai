@@ -143,6 +143,34 @@ export function classifyAndValidate(text: string): Classified {
   }
 }
 
+/** A result may only overlay the handoff it answers. Matching task
+ *  ids prove nothing (impl-01 exists in every export): v3 pairs must
+ *  echo the exact run binding, legacy v1 pairs must share ctxId and
+ *  project, and v1/v3 mixes are refused. Returns binding errors. */
+export function validatePair(handoff: Handoff, result: Result): string[] {
+  const errors: string[] = []
+  if (handoff.schemaVersion !== result.schemaVersion)
+    errors.push(
+      `schema version mismatch: handoff v${handoff.schemaVersion} with result v${result.schemaVersion}`,
+    )
+  if (result.ctxId !== handoff.ctxId)
+    errors.push(
+      `ctxId mismatch: result answers ${result.ctxId}, handoff is ${handoff.ctxId} (stale or foreign result)`,
+    )
+  if (result.project.name !== handoff.project.name)
+    errors.push(
+      `project mismatch: result is for "${result.project.name}", handoff is "${handoff.project.name}"`,
+    )
+  if (handoff.schemaVersion === 3 && result.schemaVersion === 3) {
+    for (const field of ['runId', 'specDigest', 'handoffDigest', 'baseCommit'] as const)
+      if (result.run[field] !== handoff.run[field])
+        errors.push(
+          `run.${field} mismatch: result answers ${String(result.run[field])}, handoff run is ${String(handoff.run[field])} (stale result from a prior export)`,
+        )
+  }
+  return errors
+}
+
 export type CliTask = {
   id: string
   title: string

@@ -37,6 +37,7 @@ import {
   summarizeHandoff,
   summarizeResultOnly,
   summarizeSnapshot,
+  validatePair,
   type CliSummary,
   type CliTask,
 } from '../src/cli-core'
@@ -133,6 +134,11 @@ function loadDirectory(dir: string): Loaded {
     if (!v.ok || v.kind !== 'result') invalid(resultRead.name, v.ok ? ['not a result file'] : v.errors)
     else result = v.value
   }
+  if (handoff && result) {
+    const pairErrors = validatePair(handoff, result)
+    if (pairErrors.length > 0)
+      invalid(`${handoffRead.name} + ${resultRead.name}`, pairErrors)
+  }
   if (!handoff && !result)
     throw new CliInputError(
       `no ${HANDOFF_FILENAMES[0]} or ${RESULT_FILENAMES[0]} in ${dir}`,
@@ -202,6 +208,8 @@ function validateOne(path: string): { path: string; kind: string; ok: boolean; e
   if (stat.isDirectory()) {
     const root = realpathSync(resolve(path))
     const rows = []
+    let dirHandoff: Handoff | null = null
+    let dirResult: Result | null = null
     for (const names of [HANDOFF_FILENAMES, RESULT_FILENAMES]) {
       const read = readTransport(root, names)
       if (read.state === 'absent') continue
@@ -210,11 +218,26 @@ function validateOne(path: string): { path: string; kind: string; ok: boolean; e
         continue
       }
       const v = classifyAndValidate(read.text)
+      // Slot kind must match the transport filename: a result file
+      // sitting in the handoff slot is invalid here, as in load.
+      const slotKind = names === HANDOFF_FILENAMES ? 'handoff' : 'result'
+      const slotOk = v.ok && v.kind === slotKind
+      if (slotOk && v.kind === 'handoff') dirHandoff = v.value
+      if (slotOk && v.kind === 'result') dirResult = v.value
       rows.push({
         path: join(path, read.name),
         kind: v.kind,
-        ok: v.ok,
-        errors: v.ok ? [] : v.errors,
+        ok: slotOk,
+        errors: slotOk ? [] : v.ok ? [`expected a ${slotKind} file in this slot`] : v.errors,
+      })
+    }
+    if (dirHandoff && dirResult) {
+      const pairErrors = validatePair(dirHandoff, dirResult)
+      rows.push({
+        path: `${join(path, HANDOFF_FILENAMES[0])} + ${join(path, RESULT_FILENAMES[0])}`,
+        kind: 'pair',
+        ok: pairErrors.length === 0,
+        errors: pairErrors,
       })
     }
     if (rows.length === 0)
@@ -258,6 +281,25 @@ function main(argv: string[]): number {
   try {
     if (command.name === 'validate') {
       const rows = command.paths.flatMap(validateOne)
+      // An explicit handoff+result pair must also bind to each other.
+      if (command.paths.length === 2) {
+        const classified = command.paths.map((path) => {
+          const read = safeReadFile(resolve(path))
+          return read.state === 'present' ? classifyAndValidate(read.text) : null
+        })
+        const handoff = classified.find((v) => v?.ok && v.kind === 'handoff')
+        const result = classified.find((v) => v?.ok && v.kind === 'result')
+        if (handoff?.ok && handoff.kind === 'handoff' &&
+            result?.ok && result.kind === 'result') {
+          const pairErrors = validatePair(handoff.value, result.value)
+          rows.push({
+            path: command.paths.join(' + '),
+            kind: 'pair',
+            ok: pairErrors.length === 0,
+            errors: pairErrors,
+          })
+        }
+      }
       const ok = rows.every((r) => r.ok)
       if (command.json) console.log(JSON.stringify({ ok, files: rows }, null, 2))
       else
