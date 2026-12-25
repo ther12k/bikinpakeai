@@ -59,6 +59,8 @@ test('Hostinger does not claim verified SQLite persistence', () => {
   expect(persistence).toContain('SQLite persistence across redeploy is NOT proven.')
   expect(persistence).not.toMatch(/guaranteed/i)
   expect(HONO_SQLITE_PRESET.persistenceVerified).toBe(false)
+  expect(HONO_SQLITE_PRESET.localPersistenceVerified).toBe(true)
+  expect(HONO_SQLITE_PRESET.templatePath).toBe('examples/template-hono-sqlite')
 })
 
 test('Hostinger preset and card require operator-only setup before public access', () => {

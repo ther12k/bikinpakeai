@@ -13,12 +13,20 @@ jobs:
         with:
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
+      - name: Install template dependencies (root test discovery includes its tests)
+        working-directory: examples/template-hono-sqlite
+        run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun test tests/
       # Offline mock rehearsal only (no network/credentials): pins
       # deployment row identity in CI; operator gate stays OPEN.
       - run: bun examples/vercel-dryrun/run.ts
       - run: bun run build
+      - name: Template Hono SQLite check and persistence tests
+        working-directory: examples/template-hono-sqlite
+        run: |
+          bun run check
+          bun test tests/
   e2e:
     # Browser scenario gates PRs too: oracle regressions must not merge
     # ungated. Still runnable on demand via workflow_dispatch.

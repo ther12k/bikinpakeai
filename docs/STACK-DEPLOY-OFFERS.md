@@ -23,7 +23,7 @@ Limits verified **2026-12-24** against the official sources below. Vendor plans 
 
 ## Hostinger Hono + SQLite handoff template
 
-PerpusKu proved the deploy/runtime and installer page on **2026-12-23**. It did **not** prove SQLite persistence across redeploy. The snippets below are for the generated app, not this repository.
+PerpusKu proved the deploy/runtime and installer page on **2026-12-23**. It did **not** prove SQLite persistence across redeploy. A copyable implementation now lives in [`examples/template-hono-sqlite`](../examples/template-hono-sqlite/README.md): local process-restart persistence and `VACUUM INTO` backup-restore are test-proven, while Hostinger redeploy persistence remains unproven. The snippets below explain the generated-app pattern.
 
 | Preset setting | Value |
 | --- | --- |
