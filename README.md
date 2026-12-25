@@ -7,6 +7,7 @@ A workspace for taking a software project from Planning through Deploy. New proj
 - **Manual (default):** project state lives in the browser (IndexedDB + localStorage cache); no backend, database, account, or key. Planning/Tasks can be done fully manually; simulated surfaces are labeled Simulated.
 - **Local bridge (optional, operator-run):** `bun bridge/bridge.ts --repo <path>` pairs the workspace to one local repo, read-only by default. Handoff write, verification runner, GitHub/Vercel read-only observation, and the spec assistant (bridge/server key custody, no add-key UI) are separate operator-authorized capabilities, off by default — see `docs/LOCAL-BRIDGE.md`.
 - **MCP (optional, trusted-local):** `bun mcp/server.ts` exposes status/routing/advisory-confirmation/handoff/result/evidence to your own harness+model (BYO); it never dispatches, spends, or deploys — see `docs/MCP.md`.
+- **CLI (optional, local, read-only):** `bun cli/cli.ts status|task next|validate [path]` reads a local handoff/result/project-snapshot file (or a directory holding the transport files) with no account, server, network, or token; it never writes. Evidence labels stay honest: a result file is Agent reported, never locally verified by reading it.
 - **Routing:** Plan→Tasks detail uses the operator's primary model route with a labeled fallback; Design→Testing execution uses your harness/model only after explicit in-app confirmation.
 
 Real-provider enablement and external (G8) validation are open gates, not shipped claims.
@@ -47,6 +48,23 @@ bun run --bun dev
 ```
 
 `bun.lock` is the Docker build input. `package-lock.json` is retained but currently out of sync with `package.json` (missing `@fontsource-variable/dm-sans`, `@fontsource/instrument-serif`, and `playwright-core`), so `npm ci` does not work until the lockfile is regenerated. Fonts are bundled from the Fontsource packages imported in `src/main.tsx`.
+
+## Local CLI
+
+```sh
+bun cli/cli.ts status .            # stage + evidence summary (directory or file)
+bun cli/cli.ts task next .         # next unfinished task, priority order
+bun cli/cli.ts task next . --json --limit 3
+bun cli/cli.ts validate bikinpakeai-handoff.v3.json bikinpakeai-result.v3.json
+```
+
+`[path]` defaults to the current directory; a directory is read for
+`bikinpakeai-handoff.v3.json` / `bikinpakeai-result.v3.json` (legacy v1
+only when v3 is absent), and an explicit path may also be a project
+snapshot export. Symlinks are refused, reads are size-capped, and
+nothing is written. Exit codes: 0 ok, 1 validation failed, 2 usage or
+unreadable input. The package `bin` entry points at the same file for
+local linking; it is not published to npm.
 
 ## Explore the prototype
 
