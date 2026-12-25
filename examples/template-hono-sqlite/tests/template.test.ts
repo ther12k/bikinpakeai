@@ -39,6 +39,34 @@ test('CRUD API validates input and returns 404s', async () => {
     })
     expect(patched.status).toBe(200)
     expect(getNote(db, note.id)?.title).toBe('Diubah')
+
+    // PATCH is partial: omitted fields are preserved, explicit '' clears body.
+    const titleOnly = await app.request(`/api/notes/${note.id}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Judul saja' }),
+    })
+    expect(titleOnly.status).toBe(200)
+    expect(getNote(db, note.id)).toMatchObject({ title: 'Judul saja', body: 'isi baru' })
+    const bodyOnly = await app.request(`/api/notes/${note.id}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: 'body saja' }),
+    })
+    expect(bodyOnly.status).toBe(200)
+    expect(getNote(db, note.id)).toMatchObject({ title: 'Judul saja', body: 'body saja' })
+    const explicitClear = await app.request(`/api/notes/${note.id}`, {
+      method: 'PATCH', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ body: '' }),
+    })
+    expect(explicitClear.status).toBe(200)
+    expect(getNote(db, note.id)).toMatchObject({ title: 'Judul saja', body: '' })
+    for (const badPatch of [{}, { title: ' ' }, { body: 42 }]) {
+      const rejected = await app.request(`/api/notes/${note.id}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(badPatch),
+      })
+      expect(rejected.status).toBe(400)
+    }
+    expect(getNote(db, note.id)).toMatchObject({ title: 'Judul saja', body: '' })
     expect((await app.request('/api/notes/999', { method: 'DELETE' })).status).toBe(404)
     expect((await app.request(`/api/notes/${note.id}`, { method: 'DELETE' })).status).toBe(204)
     expect(listNotes(db)).toEqual([])

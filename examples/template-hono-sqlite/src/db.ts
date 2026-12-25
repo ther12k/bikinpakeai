@@ -103,10 +103,10 @@ export function createNote(db: Database, input: { title: string; body: string })
   return toNote(row)
 }
 
-export function updateNote(db: Database, id: number, input: { title: string; body: string }): Note | null {
-  const row = db.query<NoteRow, [string, string, number]>(
+export function updateNote(db: Database, id: number, input: { title: string | null; body: string | null }): Note | null {
+  const row = db.query<NoteRow, [string | null, string | null, number]>(
     `UPDATE notes
-     SET title = ?, body = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+     SET title = COALESCE(?, title), body = COALESCE(?, body), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
      WHERE id = ?
      RETURNING id, title, body, created_at, updated_at`,
   ).get(input.title, input.body, id)

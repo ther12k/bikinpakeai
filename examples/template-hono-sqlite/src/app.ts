@@ -16,6 +16,26 @@ function parseNoteInput(value: unknown): { title: string; body: string } | null 
   return { title, body }
 }
 
+function parseNotePatch(value: unknown): { title: string | null; body: string | null } | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const record = value as Record<string, unknown>
+  const hasTitle = Object.hasOwn(record, 'title')
+  const hasBody = Object.hasOwn(record, 'body')
+  if (!hasTitle && !hasBody) return null
+  let title: string | null = null
+  let body: string | null = null
+  if (hasTitle) {
+    if (typeof record.title !== 'string') return null
+    title = record.title.trim()
+    if (!title || title.length > MAX_TITLE) return null
+  }
+  if (hasBody) {
+    if (typeof record.body !== 'string' || record.body.length > MAX_BODY) return null
+    body = record.body // explicit empty string clears; omitted body stays null/preserved
+  }
+  return { title, body }
+}
+
 function parseId(value: string): number | null {
   if (!/^[1-9]\d*$/.test(value)) return null
   const id = Number(value)
@@ -73,8 +93,8 @@ export function createApp(db: Database) {
   })
   app.patch('/api/notes/:id', async (c) => {
     const id = parseId(c.req.param('id'))
-    const input = parseNoteInput(await c.req.json().catch(() => null))
-    if (!input) return c.json({ error: 'title wajib (1-120 karakter); body maks 10000 karakter' }, 400)
+    const input = parseNotePatch(await c.req.json().catch(() => null))
+    if (!input) return c.json({ error: 'PATCH perlu title dan/atau body valid; title 1-120 karakter, body maks 10000 karakter' }, 400)
     const note = id === null ? null : updateNote(db, id, input)
     return note ? c.json({ note }) : c.json({ error: 'not found' }, 404)
   })

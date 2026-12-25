@@ -48,6 +48,7 @@ Konfigurasi:
 | Env | Arti |
 | --- | --- |
 | `PORT` | Port HTTP, default `3000`. |
+| `HOST` | Bind host, default `127.0.0.1` (loopback saja karena belum ada login). Set eksplisit, mis. `0.0.0.0`, hanya bila host/platform memang memerlukannya dan akses sudah dibatasi/diautentikasi. |
 | `APP_DATA_DIR` | Direktori data; file menjadi `$APP_DATA_DIR/app.sqlite`. |
 | `DATABASE_PATH` | Override path file database; menang atas `APP_DATA_DIR`. |
 | `NODE_ENV=production` | Mewajibkan `DATABASE_PATH` atau `APP_DATA_DIR` absolut. |
