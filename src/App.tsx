@@ -94,6 +94,8 @@ import {
 } from './project-store'
 import { ScreenPreview } from './components/ClinicPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
+import { PublicExampleRouteView } from './components/PublicExamples'
+import { readPublicExampleRoute } from './public-examples'
 import { DesignWorkspace } from './components/DesignWorkspace'
 import { PlanningWorkspace } from './components/PlanningWorkspace'
 import { TaskWorkspace } from './components/TaskWorkspace'
@@ -171,6 +173,19 @@ function isCreateProjectPage() {
 }
 
 export default function App() {
+  // Public examples / share snapshots are read-only and login-free:
+  // they render instead of the workspace, so the project store never
+  // boots on those routes. Copying into a workspace is the only
+  // write, and it creates a new local project
+  // (see copyExampleToWorkspace).
+  const [publicRoute] = useState(() =>
+    readPublicExampleRoute(window.location.search, window.location.hash),
+  )
+  if (publicRoute) return <PublicExampleRouteView route={publicRoute} />
+  return <WorkspaceApp />
+}
+
+function WorkspaceApp() {
   const [shared] = useState(readSharedPreview)
   // Project store v2 boot (PR #10): migrate v1 -> IndexedDB, hydrate
   // store-only projects into the sync cache, THEN mount the shell.

@@ -6,6 +6,41 @@ until 5 independent solo engineers complete the fixed kit and the
 complete assessable matrix is recorded. Do not cite outreach,
 replies, or scheduled sessions as validation.
 
+## Public examples opener (demo material, not evidence)
+
+Three read-only public examples ship in the build and open without
+login — use them as the 2-minute opener before screening, so a
+candidate sees the whole loop before committing an hour:
+
+- Gallery: `?view=examples` on the shipped build / local preview
+  (for example `http://localhost:4173/?view=examples` for the
+  packaged build). No public deployment is claimed by this pack;
+  deploy/publish is a separate operator gate, so share the route on
+  whatever origin you actually serve, never an invented live URL.
+- Direct examples: `?view=example&example=klinik-gigi-booking`,
+  `?view=example&example=warung-stok-kasir`,
+  `?view=example&example=dogfood-bikinpakeai`.
+- A share link (`?view=share#…`, copied from an example page)
+  carries the snapshot in the link itself and opens read-only; the
+  recipient can copy it into their own browser workspace as a new
+  local project. The source example cannot be edited from the link.
+
+Opener script (2 minutes, then stop talking):
+
+1. Open the dogfood example. Walk the six stage tabs top to bottom.
+2. Point at the evidence chip on each stage: Simulated means
+   demonstration data; the one GitHub observed entry proves a merge
+   landed, nothing more. Labels not earned say "not claimed".
+3. Ask: "Where would your repo's evidence sit today — reported,
+   matched, or verified?" Capture the unaided answer; it is
+   screening signal, not a session result.
+4. Offer "Copy to my workspace" only as a take-home; the study
+   itself still runs on the participant's own repo and agent.
+
+Viewing, sharing, or copying an example is not participation and
+must not be counted in the tracker below. Outreach itself is not
+sent by this pack — sending remains a human decision per candidate.
+
 ## Who to recruit (fixed criteria, from the kit)
 - 5 independent solo/indie engineers, not author/contributors and
   not people who watched the product being built.
