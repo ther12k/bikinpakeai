@@ -327,3 +327,15 @@ test('CLI refuses stale result overlay in directory and explicit pair', () => {
   ]).status).toBe(0)
   expect(fingerprint(dir)).not.toBe(before) // only our fixture copy added
 })
+
+test('validate directory pair row labels the actual legacy v1 filenames', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'bikin-cli-'))
+  for (const name of ['bikinpakeai-handoff.v1.json', 'bikinpakeai-result.v1.json'])
+    copyFileSync(join(root, 'examples', name), join(dir, name))
+  const validate = run(['validate', dir])
+  expect(validate.status).toBe(0)
+  expect(validate.stdout).toContain(
+    `${join(dir, 'bikinpakeai-handoff.v1.json')} + ${join(dir, 'bikinpakeai-result.v1.json')} (pair)`,
+  )
+  expect(validate.stdout).not.toContain('.v3.json')
+})
