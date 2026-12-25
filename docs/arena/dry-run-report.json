@@ -1,0 +1,106 @@
+{
+  "kind": "bikinpakeai-arena-report",
+  "version": 1,
+  "status": "simulated",
+  "title": "Dry-run example \u2014 two blind entries, no model results",
+  "prdDigest": "ae0c1adcab941d8b6a78867a3eeab06bff80601169bc3db13cc337c69ab5084a",
+  "promptDigest": "37096c9fa7c465d3d6849312bf03a41ba08ded51989e98edecef96a2b977bdfd",
+  "harness": "same-harness-name-and-version (dry-run placeholder)",
+  "blindScoring": true,
+  "revealAfterScoring": true,
+  "runsPerEntry": 1,
+  "entries": [
+    {
+      "blindId": "Entry A",
+      "model": null,
+      "harness": "same-harness-name-and-version (dry-run placeholder)",
+      "tokensIn": null,
+      "tokensOut": null,
+      "costUsd": null,
+      "bugCount": null,
+      "rubric": {
+        "buildTest": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "realBugs": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "performance": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "tokenCost": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "codeStructure": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        }
+      }
+    },
+    {
+      "blindId": "Entry B",
+      "model": null,
+      "harness": "same-harness-name-and-version (dry-run placeholder)",
+      "tokensIn": null,
+      "tokensOut": null,
+      "costUsd": null,
+      "bugCount": null,
+      "rubric": {
+        "buildTest": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "realBugs": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "performance": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "tokenCost": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        },
+        "codeStructure": {
+          "score": null,
+          "label": "Simulated",
+          "basis": "Dry-run format demonstration in docs/arena/; no model ran and nothing was measured.",
+          "limitation": "Replace with the real measurement, basis, and limitation before publishing any completed report.",
+          "measurement": ""
+        }
+      }
+    }
+  ]
+}

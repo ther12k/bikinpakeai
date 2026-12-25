@@ -8,6 +8,12 @@ replies, or scheduled sessions as validation.
 
 ## Public examples opener (demo material, not evidence)
 
+Arena demo material: `docs/arena/` holds the blind benchmark
+protocol and a Simulated dry-run report (no model ran, no result
+claimed). Use it to show how bikinpakeai labels evidence; do not
+present it as a benchmark result or as G8 evidence.
+
+
 Three read-only public examples ship in the build and open without
 login — use them as the 2-minute opener before screening, so a
 candidate sees the whole loop before committing an hour:
