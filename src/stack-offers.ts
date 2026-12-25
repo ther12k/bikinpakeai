@@ -29,6 +29,8 @@ export const HONO_SQLITE_PRESET = {
   sqlitePragmas: ['journal_mode = WAL', 'synchronous = FULL', 'foreign_keys = ON', 'busy_timeout = 5000'],
   migrations: 'Apply numbered migrations in order and record applied versions.',
   backup: 'Use VACUUM INTO and export the backup off-host.',
+  templatePath: 'examples/template-hono-sqlite',
+  localPersistenceVerified: true,
   persistenceVerified: false,
 } as const
 
@@ -51,6 +53,7 @@ export const STACK_OFFERS: StackOffer[] = [
       HONO_SQLITE_PRESET.installerLock,
       `SQLite app settings: ${HONO_SQLITE_PRESET.sqlitePragmas.join(', ')}. ${HONO_SQLITE_PRESET.migrations}`,
       'Deploy/runtime and the installer page were proven on PerpusKu on 2026-12-23.',
+      `Copyable template: ${HONO_SQLITE_PRESET.templatePath}. Local restart and VACUUM INTO backup-restore are test-proven; Hostinger redeploy persistence is not.`,
     ],
     commercial: verifyCommercial,
     sleep: 'Sleeps after 7 days without visitors. Wake or keep active in the dashboard.',
