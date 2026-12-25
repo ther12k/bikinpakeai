@@ -437,10 +437,29 @@ function fromBase64Url(encoded: string): string {
   }
 }
 
+/**
+ * A share snapshot is only ever a bundled public example, byte-for-byte
+ * in content. Shape validation alone cannot authenticate evidence
+ * labels — base64url is an encoding, not a signature — so a payload
+ * whose content differs from the canonical bundled example (for
+ * example a Simulated entry relabeled "Locally verified") is rejected
+ * outright instead of being displayed as earned evidence.
+ */
+function canonicalExample(example: PublicExample): PublicExample {
+  const canonical = getPublicExample(example.slug)
+  if (!canonical || JSON.stringify(canonical) !== JSON.stringify(example))
+    throw new ShareError(
+      'Share snapshot does not match a bundled public example; refusing to display unverified sender-claimed evidence.',
+    )
+  return canonical
+}
+
 export function encodeExampleShare(example: PublicExample): string {
   // Validate through the same strict path a recipient will use, so we
   // never mint a link our own decoder would reject.
-  const snapshot = validateExample(JSON.parse(JSON.stringify(example)))
+  const snapshot = canonicalExample(
+    validateExample(JSON.parse(JSON.stringify(example))),
+  )
   return toBase64Url(
     JSON.stringify({ v: 1, kind: SHARE_KIND, example: snapshot }),
   )
@@ -460,7 +479,7 @@ export function decodeExampleShare(encoded: string): PublicExample {
     throw new ShareError('Share link payload has an unexpected shape.')
   if (data.v !== 1 || data.kind !== SHARE_KIND)
     throw new ShareError('Unsupported share link version.')
-  return deepFreeze(validateExample(data.example))
+  return canonicalExample(validateExample(data.example))
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -721,25 +740,34 @@ export function copyExampleToWorkspace(
     [projectKey('stage-v2', name), 0],
     [projectKey('approved-v2', name), []],
   ]
-  const written: string[] = []
-  try {
-    for (const [key, value] of entries) {
-      storage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(value))
-      written.push(key)
-    }
-    storage.setItem(
+  const writes: Array<[string, string]> = [
+    ...entries.map(
+      ([key, value]) =>
+        [`${STORAGE_PREFIX}${key}`, JSON.stringify(value)] as [string, string],
+    ),
+    [
       `${STORAGE_PREFIX}project-templates`,
       JSON.stringify({ ...templates, [name]: 'blank' }),
-    )
-    storage.setItem(
-      `${STORAGE_PREFIX}projects`,
-      JSON.stringify([...projects, name]),
-    )
-    storage.setItem(`${STORAGE_PREFIX}active-project`, JSON.stringify(name))
+    ],
+    [`${STORAGE_PREFIX}projects`, JSON.stringify([...projects, name])],
+    [`${STORAGE_PREFIX}active-project`, JSON.stringify(name)],
+  ]
+  // Journal the exact previous raw value of every touched key —
+  // registry keys included — before writing anything. A failure at
+  // any write (for example quota on the final active-project write,
+  // after projects/templates already landed) restores the precise
+  // pre-copy state instead of leaving a ghost project registered
+  // with its seeds deleted.
+  const journal = new Map<string, string | null>()
+  for (const [key] of writes)
+    if (!journal.has(key)) journal.set(key, storage.getItem(key))
+  try {
+    for (const [key, value] of writes) storage.setItem(key, value)
   } catch (error) {
-    for (const key of written) {
+    for (const [key, previous] of journal) {
       try {
-        storage.removeItem?.(`${STORAGE_PREFIX}${key}`)
+        if (previous === null) storage.removeItem?.(key)
+        else storage.setItem(key, previous)
       } catch {
         /* best-effort rollback */
       }

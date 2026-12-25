@@ -112,6 +112,25 @@ test('share decode rejects tampered, mislabeled, and oversized payloads', () => 
     decodeExampleShare(encodeRaw({ v: 1, kind: 'bikinbisa-example-share', example: smuggled })),
   ).toThrow(ShareError)
 
+  // A forged KNOWN label is rejected too: shape-valid relabeling of a
+  // Simulated entry to "Locally verified" must never render as earned
+  // evidence (Dot PR #41 R1 P2-1). Share snapshots must match a
+  // bundled canonical example exactly.
+  const forged = structuredClone(example)
+  forged.stages[4].evidence[0].label = 'Locally verified'
+  forged.stages[4].evidence[0].claim = 'All checks passed.'
+  expect(() =>
+    decodeExampleShare(encodeRaw({ v: 1, kind: 'bikinbisa-example-share', example: forged })),
+  ).toThrow(/does not match a bundled public example/)
+  const retitled = structuredClone(example)
+  retitled.title = 'Totally verified clinic'
+  expect(() =>
+    decodeExampleShare(encodeRaw({ v: 1, kind: 'bikinbisa-example-share', example: retitled })),
+  ).toThrow(ShareError)
+  // Encoding refuses non-canonical content as well, so we never mint
+  // a link our decoder rejects.
+  expect(() => encodeExampleShare(forged)).toThrow(ShareError)
+
   expect(() => decodeExampleShare('!!!not-base64!!!')).toThrow(ShareError)
   expect(() => decodeExampleShare('a'.repeat(64 * 1024 + 1))).toThrow(ShareError)
   expect(() =>
@@ -192,6 +211,47 @@ test('copy refuses to overwrite an unreadable registry', () => {
   )
   // Nothing was written.
   expect([...storage.map.keys()]).toEqual([`${STORAGE_PREFIX}projects`])
+})
+
+test('copy failure at any write restores the exact pre-copy state', () => {
+  // Dot PR #41 R1 P2-2: quota failure on the final active-project
+  // write used to leave the new project registered with seeds deleted.
+  const initial = {
+    [`${STORAGE_PREFIX}projects`]: JSON.stringify(['Existing']),
+    [`${STORAGE_PREFIX}project-templates`]: JSON.stringify({ Existing: 'clinic' }),
+    [`${STORAGE_PREFIX}active-project`]: JSON.stringify('Existing'),
+  }
+  // Count writes with a clean run, then fail each position in turn.
+  const probe = memoryStorage({ ...initial })
+  let writeCount = 0
+  const counting: ExampleCopyStorage = {
+    getItem: probe.getItem,
+    setItem: (key, value) => {
+      writeCount++
+      probe.setItem(key, value)
+    },
+    removeItem: probe.removeItem,
+  }
+  copyExampleToWorkspace(counting, PUBLIC_EXAMPLES[0])
+  expect(writeCount).toBeGreaterThan(3)
+
+  for (let failAt = 1; failAt <= writeCount; failAt++) {
+    const storage = memoryStorage({ ...initial })
+    let seen = 0
+    const failing: ExampleCopyStorage = {
+      getItem: storage.getItem,
+      setItem: (key, value) => {
+        seen++
+        if (seen === failAt) throw new Error('QuotaExceededError')
+        storage.setItem(key, value)
+      },
+      removeItem: storage.removeItem,
+    }
+    expect(() => copyExampleToWorkspace(failing, PUBLIC_EXAMPLES[0])).toThrow(
+      'QuotaExceededError',
+    )
+    expect(Object.fromEntries(storage.map)).toEqual(initial)
+  }
 })
 
 test('unique copy names respect the 50 character project limit', () => {
