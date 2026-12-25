@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowLeft, ArrowRight, Check, FolderPlus, Upload } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, FolderPlus, MessagesSquare, Upload } from 'lucide-react'
+import { ChatQaOnboarding } from './ChatQaOnboarding'
+import { saveQaProject } from '../chat-qa'
 import { clearStoredSessionState, type ProjectTemplate } from '../model'
 import { BrandMark, Tooth } from './UI'
 import {
@@ -42,6 +44,7 @@ export function CreateProjectPage({
   const [template, setTemplate] = useState<ProjectTemplate>('blank')
   const [touched, setTouched] = useState(false)
   const [importError, setImportError] = useState('')
+  const [qaMode, setQaMode] = useState(false)
   const importInput = useRef<HTMLInputElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
@@ -99,6 +102,34 @@ export function CreateProjectPage({
         <div className="project-create-intro">
           <h1 ref={heading} tabIndex={-1}>Create a project</h1>
           <p>Give your project a name and choose what to start with.</p>
+        </div>
+        {qaMode ? (
+          <ChatQaOnboarding
+            projects={projects}
+            onCancel={() => setQaMode(false)}
+            onSave={(qaName, draft) => {
+              try {
+                saveQaProject(localStorage, qaName, draft)
+                window.location.assign(window.location.pathname)
+                return ''
+              } catch (cause) {
+                return cause instanceof Error
+                  ? cause.message
+                  : 'Save failed; nothing was changed.'
+              }
+            }}
+          />
+        ) : (
+        <>
+        <div className="project-create-import">
+          <span>Belum tahu mulai dari mana?</span>
+          <button
+            type="button"
+            className="primary-btn"
+            onClick={() => setQaMode(true)}
+          >
+            <MessagesSquare size={14} /> Jawab 5 pertanyaan, jadi draft spec
+          </button>
         </div>
         <form className="project-create-form" onSubmit={submit} noValidate>
           <label className="field" htmlFor="new-project-name">
@@ -232,6 +263,8 @@ export function CreateProjectPage({
             Explore public examples (read-only, no login)
           </a>
         </div>
+        </>
+        )}
         <p className="project-create-storage">Projects are saved in this browser.</p>
       </main>
     </div>

@@ -1,4 +1,4 @@
-// Public read-only examples + share snapshots (BikinBisa working name).
+// Public read-only examples + share snapshots.
 //
 // Honesty contract: bundled examples are walkthrough data. Their
 // evidence entries are labeled Simulated unless a claim is directly
