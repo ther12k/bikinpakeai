@@ -69,6 +69,7 @@ describe('result import (M1 Task 4)', () => {
 
   test('non-done impl statuses uncheck the box', () => {
     const partial = JSON.parse(fixture)
+    partial.status = 'partial' // blocked task: completed would contradict
     partial.tasks = [{ id: 'impl-01', status: 'blocked' }]
     const applied = applyResultImport({ ...base, text: JSON.stringify(partial) })
     expect(applied.ok).toBe(true)

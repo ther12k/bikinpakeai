@@ -342,3 +342,31 @@ test('companion exports under one confirmation are identical payload', () => {
   const b = buildHandoff({ ...input, runId: a.run.runId, execution: exec }) // reuse path reproduces stored createdAt
   expect(b.run.handoffDigest).toBe(a.run.handoffDigest)
 })
+
+test('completed result cannot coexist with blocked/in-progress tasks', () => {
+  for (const status of ['blocked', 'in-progress']) {
+    const v = validateResult({
+      ...validResult(),
+      tasks: [
+        { id: 'task-1', status: 'done' },
+        { id: 'board-1', status },
+      ],
+    })
+    expect(v.ok).toBe(false)
+    if (!v.ok) expect(v.errors.join(' ')).toContain('contradicts')
+  }
+  // partial with blocked is honest and accepted; skipped is finished.
+  expect(
+    validateResult({
+      ...validResult(),
+      status: 'partial',
+      tasks: [{ id: 'board-1', status: 'blocked' }],
+    }).ok,
+  ).toBe(true)
+  expect(
+    validateResult({
+      ...validResult(),
+      tasks: [{ id: 'task-1', status: 'skipped' }],
+    }).ok,
+  ).toBe(true)
+})
