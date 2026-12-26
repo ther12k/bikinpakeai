@@ -671,6 +671,10 @@ function Workspace({
     buildDone,
     testsDone,
     checks,
+    unfinishedResultTasks:
+      currentImportedResult?.tasks.filter(
+        (t) => t.status === 'blocked' || t.status === 'in-progress',
+      ).length ?? 0,
     evidence: {
       // Requirement is pinned per run: connected now, or matched before
       // and since disconnected — either way the gate stays strict

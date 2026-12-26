@@ -557,6 +557,21 @@ export function validateResult(value: unknown): Validation<Result> {
         errors.push(`tasks[${i}].notes must be a string`)
     })
 
+  // Cross-field: "completed" cannot coexist with unfinished tasks.
+  // An agent reporting completed while a task is blocked/in-progress
+  // is contradictory evidence; accepting it let Deploy preflight go
+  // ready over a blocked board task (Astra 2026-12-26). Report
+  // "partial" instead. done/skipped are finished.
+  if (root.status === 'completed' && Array.isArray(root.tasks))
+    for (const t of root.tasks)
+      if (
+        isRecord(t) &&
+        (t.status === 'blocked' || t.status === 'in-progress')
+      )
+        errors.push(
+          `status "completed" contradicts task "${String(t.id)}" status "${String(t.status)}"; report "partial" until every task is done or skipped`,
+        )
+
   if (!Array.isArray(root.changedFiles)) errors.push('changedFiles must be an array')
   else
     root.changedFiles.forEach((f, i) => {
