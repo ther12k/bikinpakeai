@@ -5,11 +5,8 @@
 // project's screens never mutate the definition, and re-applying always
 // produces pristine copies.
 //
-// Identity: copied screen ids embed the starter + variant
-// (`umkm-catalog`, `booking-slots`, ...). The handoff contract already
-// digests screen id/name/kind plus design settings, so applying or
-// changing a starter changes the handoff/spec identity without any
-// handoff-contract change.
+// Copied screen IDs embed the starter + variant (`umkm-catalog`,
+// `booking-slots`, ...), and handoffs also bind the explicit provenance.
 
 import type { DesignSettings, Screen, ScreenKind } from './model'
 
@@ -111,6 +108,24 @@ export function isStarterScreenRef(starter: unknown, variant: unknown): boolean 
   return Boolean(
     getDesignStarter(starter)?.screens.some((screen) => screen.variant === variant),
   )
+}
+
+/** Copies are appended in definition order. Each opening variant starts
+ * a new group; per-screen ID suffixes can differ after a custom collision.
+ * A missing sibling must not resolve to a screen in another copy. */
+export function starterCopyFor(screens: readonly Screen[], from: Screen) {
+  const opening = getDesignStarter(from.starter ?? '')?.screens[0].variant
+  if (!opening) return undefined
+  let copy: Screen[] = []
+  for (const candidate of screens) {
+    if (candidate.starter !== from.starter) continue
+    if (candidate.variant === opening && copy.length) {
+      if (copy.some((screen) => screen.id === from.id)) return copy
+      copy = []
+    }
+    copy.push(candidate)
+  }
+  return copy.some((screen) => screen.id === from.id) ? copy : undefined
 }
 
 export type StarterApplyMode = 'append' | 'replace'

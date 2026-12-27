@@ -29,14 +29,17 @@ import {
 import { BrowserChrome, Dropdown, IconButton, MenuItem, Modal } from './UI'
 import { MiniPreview, ScreenPreview } from './ClinicPreview'
 import { AgentPanel } from './AgentPanel'
+import { StarterPreviewSession } from './StarterPreview'
 import {
   designStarters,
+  starterCopyFor,
   type StarterApplyMode,
   type StarterId,
 } from '../design-starters'
 
 type Props = {
   project: string
+  starterSessionKey?: string
   template?: ProjectTemplate
   screens: Screen[]
   current: string
@@ -49,6 +52,7 @@ type Props = {
 }
 export function DesignWorkspace({
   project,
+  starterSessionKey = project,
   template = 'clinic',
   screens,
   current,
@@ -122,12 +126,10 @@ export function DesignWorkspace({
     const s = screens.find((s) => s.kind === kind)
     if (s) select(s.id)
   }
-  const navigateVariant = (from: Screen) => (variant: string) => {
-    const s = screens.find(
-      (candidate) =>
-        candidate.starter === from.starter && candidate.variant === variant,
-    )
-    if (s) select(s.id)
+  const starterCopy = screen ? starterCopyFor(screens, screen) : undefined
+  const navigateVariant = (variant: string) => {
+    const sibling = starterCopy?.find((candidate) => candidate.variant === variant)
+    if (sibling) select(sibling.id)
   }
   const devices = [
     ['Desktop', Monitor],
@@ -188,13 +190,14 @@ export function DesignWorkspace({
           screen={screen}
           device={device}
           navigate={navigate}
-          navigateVariant={navigateVariant(screen)}
+          navigateVariant={navigateVariant}
+          starterCopyId={starterCopy?.[0].id}
         />
       </div>
     </div>
   )
   return (
-    <>
+    <StarterPreviewSession sessionKey={starterSessionKey}>
       <div className="workspace-switcher">
         {(
           [
@@ -488,7 +491,7 @@ export function DesignWorkspace({
           }}
         />
       )}
-    </>
+    </StarterPreviewSession>
   )
 }
 
@@ -516,8 +519,8 @@ function StarterGallery({
           Each starter copies five screens into this project — the starter
           itself stays unchanged, and your copies are yours to edit.
           {existingCount > 0
-            ? ` This project already has ${existingCount} screen${existingCount === 1 ? '' : 's'}: adding keeps them, replacing removes them only after you confirm.`
-            : ' Applying also sets the starter accent color and headline; change them anytime in Project styles.'}
+            ? ` This project already has ${existingCount} screen${existingCount === 1 ? '' : 's'}: adding keeps them and your project styles; replacing changes both after you confirm.`
+            : ' Applying also sets the starter accent color, typography, and headline; change them anytime in Project styles.'}
         </p>
         <div className="starter-gallery-grid">
           {designStarters.map((starter) => (
@@ -548,6 +551,7 @@ function StarterGallery({
                     <span>
                       Replace all {existingCount} existing screen
                       {existingCount === 1 ? '' : 's'} with this starter?
+                      This also replaces the project’s accent color, typography, and headline.
                       This cannot be undone from here.
                     </span>
                     <span className="starter-confirm-actions">

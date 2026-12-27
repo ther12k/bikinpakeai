@@ -56,6 +56,7 @@ import { completedStages, deployReadiness } from './stage-readiness'
 import {
   applyDesignStarter,
   getDesignStarter,
+  starterCopyFor,
   type StarterApplyMode,
   type StarterId,
 } from './design-starters'
@@ -99,6 +100,7 @@ import {
   type ExportKind,
 } from './project-store'
 import { ScreenPreview } from './components/ClinicPreview'
+import { StarterPreviewSession } from './components/StarterPreview'
 import { CreateProjectPage } from './components/CreateProjectPage'
 import { PublicExampleRouteView } from './components/PublicExamples'
 import { readPublicExampleRoute } from './public-examples'
@@ -415,19 +417,23 @@ function AppShell({
 function SharedView({ data }: { data: SharedPreview }) {
   const [id, setId] = useState(data.current)
   const screen = data.screens.find((s) => s.id === id) || data.screens[0]
+  const starterCopy = starterCopyFor(data.screens, screen)
   return (
     <div className="shared-view">
       <PreviewBanner project={data.project} />
-      <ScreenPreview
-        key={id}
-        template={data.template}
-        project={data.project}
-        settings={data.settings}
-        screen={screen}
-        navigate={(kind) =>
-          setId((data.screens.find((s) => s.kind === kind) || screen).id)
-        }
-      />
+      <StarterPreviewSession>
+        <ScreenPreview
+          key={id}
+          template={data.template}
+          project={data.project}
+          settings={data.settings}
+          screen={screen}
+          starterCopyId={starterCopy?.[0].id}
+          navigate={(kind) =>
+            setId((data.screens.find((s) => s.kind === kind) || screen).id)
+          }
+        />
+      </StarterPreviewSession>
       <div className="shared-footer">
         <BrandMark size={18} />
         <span>
@@ -490,6 +496,7 @@ function Workspace({
   const boardStale = hasBoard && generatedFingerprint !== currentPlanFingerprint
   const pendingTaskReviews = boardTasks.filter((task) => task.sourceReview).length
   const [staleStages, setStaleStages] = useStored<number[]>(projectKey('plan-stage-review', project), [])
+  const [previewRevision, setPreviewRevision] = useState(0)
   const [screens, setScreens] = useStored<Screen[]>(
     projectKey('screens', project),
     createInitialScreens(template),
@@ -1030,6 +1037,7 @@ function Workspace({
   }
   const applyStarter = (starterId: StarterId, mode: StarterApplyMode) => {
     const result = applyDesignStarter(screens, starterId, mode)
+    if (mode === 'replace') setPreviewRevision((previous) => previous + 1)
     setScreens(result.screens)
     if (result.settings) setSettings(result.settings)
     setCurrent(result.firstScreenId)
@@ -1533,6 +1541,7 @@ function Workspace({
           )}
           {activeStage === 2 && (
             <DesignWorkspace
+              starterSessionKey={JSON.stringify([branch, previewRevision])}
               project={project}
               template={template}
               screens={screens}

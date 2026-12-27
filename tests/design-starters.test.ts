@@ -4,6 +4,7 @@ import {
   designStarters,
   getDesignStarter,
   isStarterScreenRef,
+  starterCopyFor,
 } from '../src/design-starters'
 import { createInitialDesignSettings, type Screen } from '../src/model'
 import {
@@ -13,7 +14,7 @@ import {
   serializeProjectSnapshot,
   type StorageLike,
 } from '../src/project-snapshot'
-import { specIdentityOf } from '../src/handoff-contract'
+import { buildHandoff, specIdentityOf, validateHandoff } from '../src/handoff-contract'
 import { projectKey } from '../src/storage-keys'
 
 test('three original starters, each with at least four distinct screens', () => {
@@ -94,6 +95,13 @@ test('appending the same starter twice keeps screen ids unique', () => {
   expect(
     colliding.screens.filter((s) => s.variant === 'slots')[0].id,
   ).toBe('booking-slots-2')
+  const secondBooking = applyDesignStarter(colliding.screens, 'booking', 'append')
+  const opening = secondBooking.screens.find((s) => s.id === secondBooking.firstScreenId)!
+  const siblings = starterCopyFor(secondBooking.screens, opening)!
+  expect(siblings.find((s) => s.variant === 'slots')?.id).toBe('booking-slots-3')
+  expect(starterCopyFor(secondBooking.screens, siblings[1])?.[0]).toEqual(opening)
+  const missingSlots = secondBooking.screens.filter((s) => s.id !== 'booking-slots-3')
+  expect(starterCopyFor(missingSlots, opening)?.some((s) => s.variant === 'slots')).toBe(false)
 })
 
 class MemoryStorage implements StorageLike {
@@ -262,4 +270,23 @@ test('applying a starter changes handoff/spec identity', () => {
     settings: applied.settings!,
   })
   expect(renamed.specDigest).not.toBe(after.specDigest)
+
+  const name = base.project
+  const settings = applied.settings!
+  const mutated = [{ ...applied.screens[0], starter: 'booking', variant: 'services' }, ...applied.screens.slice(1)]
+  const parsed = parseProjectSnapshot(snapshotText(name, completeState(name, mutated, settings)))
+  const imported = parsed.state[projectKey('screens', name)] as Screen[]
+  expect(imported).toEqual(mutated)
+  const changed = specIdentityOf({ ...base, settings, screens: imported })
+  expect(changed.ctxId).not.toBe(after.ctxId)
+  expect(changed.specDigest).not.toBe(after.specDigest)
+
+  const { starter: _starter, variant: _variant, ...plain } = applied.screens[0]
+  expect(specIdentityOf({ ...base, settings, screens: [plain, ...applied.screens.slice(1)] }).specDigest)
+    .not.toBe(after.specDigest)
+  const handoff = buildHandoff({ ...base, settings, screens: applied.screens })
+  expect(handoff.design.screens[0]).toEqual(applied.screens[0])
+  expect(validateHandoff(handoff).ok).toBe(true)
+  handoff.design.screens = imported
+  expect(validateHandoff(handoff).ok).toBe(false)
 })

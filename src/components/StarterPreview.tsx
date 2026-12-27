@@ -1,9 +1,14 @@
 import {
+  createContext,
+  useCallback,
+  useContext,
   useEffect,
-  useRef,
+  useId,
   useState,
   type CSSProperties,
+  type Dispatch,
   type ReactNode,
+  type SetStateAction,
 } from 'react'
 import {
   CalendarDays,
@@ -24,47 +29,47 @@ import {
 import type { DesignSettings, Device, Screen } from '../model'
 import { getDesignStarter, type StarterId } from '../design-starters'
 
-// Interactive simulated previews for design-starter screens. Sample data
-// lives only in this module (labeled in the UI); interaction state is
-// kept in a session cache keyed by project+starter so switching screens
-// (catalog -> cart, slots -> confirm) keeps the flow coherent. It is
-// deliberately not persisted: the durable choices are the screens and
-// design settings themselves, which round-trip through snapshots.
+// Sample interactions are session-only. Both Design canvases read the
+// same state, scoped to one starter copy rather than one mounted screen.
+type SessionValues = Record<string, unknown>
+const PreviewSession = createContext<[
+  SessionValues,
+  Dispatch<SetStateAction<SessionValues>>,
+] | null>(null)
 
-const sessionCache = new Map<string, unknown>()
-
-function useSessionState<T>(key: string, initial: () => T) {
-  const [value, setValue] = useState<T>(() =>
-    sessionCache.has(key) ? (sessionCache.get(key) as T) : initial(),
-  )
-  const set = (next: T | ((previous: T) => T)) => {
-    setValue((previous) => {
-      const resolved =
-        typeof next === 'function'
-          ? (next as (p: T) => T)(previous)
-          : next
-      sessionCache.set(key, resolved)
-      return resolved
-    })
+export function StarterPreviewSession({ children, sessionKey }: { children: ReactNode; sessionKey?: string }) {
+  const [activeKey, setActiveKey] = useState(sessionKey)
+  const [values, setValues] = useState<SessionValues>({})
+  if (activeKey !== sessionKey) {
+    setActiveKey(sessionKey)
+    setValues({})
   }
-  return [value, set] as const
+  return <PreviewSession.Provider value={[values, setValues]}>{children}</PreviewSession.Provider>
 }
 
-function useSimulatedLoad() {
-  const [loading, setLoading] = useState(false)
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  useEffect(
-    () => () => {
-      if (timer.current) clearTimeout(timer.current)
-    },
-    [],
-  )
-  const reload = () => {
-    setLoading(true)
-    if (timer.current) clearTimeout(timer.current)
-    timer.current = setTimeout(() => setLoading(false), 700)
-  }
-  return { loading, reload }
+function useSessionState<T>(key: string, initial: T) {
+  const session = useContext(PreviewSession)
+  if (!session) throw new Error('Starter preview requires a session')
+  const [values, setValues] = session
+  const [fallback] = useState(() => initial)
+  const set = useCallback((next: SetStateAction<T>) => {
+    setValues((previous) => {
+      const value = (previous[key] as T | undefined) ?? fallback
+      const resolved = typeof next === 'function' ? (next as (value: T) => T)(value) : next
+      return Object.is(resolved, value) ? previous : { ...previous, [key]: resolved }
+    })
+  }, [fallback, key, setValues])
+  return [(values[key] as T | undefined) ?? fallback, set] as const
+}
+
+function useSimulatedLoad(key: string) {
+  const [until, setUntil] = useSessionState(key, 0)
+  useEffect(() => {
+    if (!until) return
+    const timer = setTimeout(() => setUntil((current) => current === until ? 0 : current), Math.max(0, until - Date.now()))
+    return () => clearTimeout(timer)
+  }, [until, setUntil])
+  return { loading: until > Date.now(), reload: () => setUntil(Date.now() + 700) }
 }
 
 const rp = (value: number) => `Rp${value.toLocaleString('id-ID')}`
@@ -76,19 +81,26 @@ type StarterProps = {
   device: Device
   /** Switch the canvas to the sibling starter screen with this variant. */
   navigateVariant?: (variant: string) => void
+  copyId?: string
 }
 
 export function StarterPreview(props: StarterProps) {
+  const session = useContext(PreviewSession)
+  const scope = JSON.stringify([props.project, props.screen.starter, props.copyId])
+  const canvas = <StarterCanvas key={JSON.stringify([scope, props.screen.id, props.screen.variant])} {...props} scope={scope} />
+  return session ? canvas : (
+    <StarterPreviewSession key={scope}>
+      {canvas}
+    </StarterPreviewSession>
+  )
+}
+
+function StarterCanvas(props: StarterProps & { scope: string }) {
   const starter = getDesignStarter(props.screen.starter ?? '')
-  const [variant, setVariant] = useState(props.screen.variant ?? '')
-  useEffect(() => {
-    setVariant(props.screen.variant ?? '')
-  }, [props.screen.id, props.screen.variant])
+  const [localVariant, setLocalVariant] = useState(props.screen.variant ?? '')
   if (!starter) return null
-  const go = (next: string) => {
-    if (props.navigateVariant) props.navigateVariant(next)
-    else setVariant(next)
-  }
+  const go = props.navigateVariant ?? setLocalVariant
+  const variant = props.navigateVariant ? props.screen.variant ?? '' : localVariant
   const inner = { ...props, variant, go }
   return (
     <div
@@ -102,7 +114,7 @@ export function StarterPreview(props: StarterProps) {
   )
 }
 
-type InnerProps = StarterProps & { variant: string; go: (v: string) => void }
+type InnerProps = StarterProps & { scope: string; variant: string; go: (v: string) => void }
 
 function Shell({
   project,
@@ -206,24 +218,24 @@ const umkmProducts = [
 type UmkmOrder = { code: string; buyer: string; items: string; total: number; status: string }
 const umkmOrderStatuses = ['Baru', 'Diproses', 'Dikirim', 'Selesai']
 
-function UmkmPreview({ project, settings, variant, go }: InnerProps) {
-  const key = `${project}:umkm`
-  const [cart, setCart] = useSessionState<Record<string, number>>(`${key}:cart`, () => ({}))
-  const [query, setQuery] = useState('')
-  const [category, setCategory] = useState('Semua')
-  const [picked, setPicked] = useState<string>('kopi')
-  const [qty, setQty] = useState(1)
-  const [buyer, setBuyer] = useState({ name: '', phone: '' })
-  const [checkoutError, setCheckoutError] = useState('')
-  const [placed, setPlaced] = useSessionState<string>(`${key}:placed`, () => '')
-  const [orders, setOrders] = useSessionState<UmkmOrder[]>(`${key}:orders`, () => [
+function UmkmPreview({ project, settings, variant, go, scope: key }: InnerProps) {
+  const [cart, setCart] = useSessionState<Record<string, number>>(`${key}:cart`, {})
+  const [query, setQuery] = useSessionState(`${key}:query`, '')
+  const [category, setCategory] = useSessionState(`${key}:category`, 'Semua')
+  const [picked, setPicked] = useSessionState(`${key}:picked`, 'kopi')
+  const [qty, setQty] = useSessionState(`${key}:qty`, 1)
+  const [buyer, setBuyer] = useSessionState(`${key}:buyer`, { name: '', phone: '' })
+  const [checkoutError, setCheckoutError] = useSessionState(`${key}:checkoutError`, '')
+  const [placed, setPlaced] = useSessionState(`${key}:placed`, '')
+  const [showReceipt, setShowReceipt] = useSessionState(`${key}:showReceipt`, false)
+  const [orders, setOrders] = useSessionState<UmkmOrder[]>(`${key}:orders`, [
     { code: 'ORD-2401', buyer: 'Sinta (contoh)', items: '2× Kopi Arabika Gayo', total: 170000, status: 'Baru' },
     { code: 'ORD-2400', buyer: 'Budi (contoh)', items: '1× Madu Hutan Sumbawa', total: 120000, status: 'Diproses' },
     { code: 'ORD-2399', buyer: 'Rina (contoh)', items: '3× Keripik Singkong Balado', total: 54000, status: 'Dikirim' },
   ])
-  const [orderFilter, setOrderFilter] = useState('Semua')
-  const tracking = useSimulatedLoad()
-  const seller = useSimulatedLoad()
+  const [orderFilter, setOrderFilter] = useSessionState(`${key}:orderFilter`, 'Semua')
+  const tracking = useSimulatedLoad(`${key}:tracking`)
+  const seller = useSimulatedLoad(`${key}:seller`)
 
   const cartCount = Object.values(cart).reduce((sum, n) => sum + n, 0)
   const cartLines = umkmProducts
@@ -231,8 +243,13 @@ function UmkmPreview({ project, settings, variant, go }: InnerProps) {
     .map((p) => ({ product: p, qty: cart[p.id] }))
   const subtotal = cartLines.reduce((sum, line) => sum + line.product.price * line.qty, 0)
   const shipping = subtotal === 0 || subtotal >= 150000 ? 0 : 10000
-  const addToCart = (id: string, amount = 1) =>
+  const addToCart = (id: string, amount = 1) => {
+    if (amount > 0) {
+      setShowReceipt(false)
+      setCheckoutError('')
+    }
     setCart((old) => ({ ...old, [id]: Math.max(0, (old[id] ?? 0) + amount) }))
+  }
   const categories = ['Semua', ...new Set(umkmProducts.map((p) => p.category))]
   const visible = umkmProducts.filter(
     (p) =>
@@ -375,14 +392,14 @@ function UmkmPreview({ project, settings, variant, go }: InnerProps) {
       {variant === 'cart' && (
         <>
           <h2 className="st-title">Keranjang & checkout</h2>
-          {placed ? (
+          {showReceipt && placed ? (
             <>
               <StateBox tone="success" title={`Pesanan contoh ${placed} diterima`}>
                 Ini simulasi — tidak ada pembayaran atau pengiriman nyata. Lanjut ke lacak pesanan untuk melihat status contohnya.
               </StateBox>
               <div className="st-actions">
                 <button type="button" className="st-btn" onClick={() => go('tracking')}>Lacak pesanan</button>
-                <button type="button" className="st-btn st-btn-ghost" onClick={() => { setPlaced(''); go('catalog') }}>
+                <button type="button" className="st-btn st-btn-ghost" onClick={() => { setShowReceipt(false); go('catalog') }}>
                   Belanja lagi
                 </button>
               </div>
@@ -441,7 +458,9 @@ function UmkmPreview({ project, settings, variant, go }: InnerProps) {
                   }
                   setCheckoutError('')
                   setPlaced('ORD-2402')
+                  setShowReceipt(true)
                   setCart({})
+                  setBuyer({ name: '', phone: '' })
                 }}
               >
                 Buat pesanan contoh · {rp(subtotal + shipping)}
@@ -565,22 +584,28 @@ function bookingDays() {
   })
 }
 
-function BookingPreview({ project, settings, variant, go }: InnerProps) {
-  const key = `${project}:booking`
+function BookingPreview({ project, settings, variant, go, scope: key }: InnerProps) {
+  const labelId = useId()
   const days = bookingDays()
-  const [pick, setPick] = useSessionState<BookingPick>(`${key}:pick`, () => ({
+  const [pick, setPick] = useSessionState<BookingPick>(`${key}:pick`, {
     service: 'potong',
     staff: 'Raka',
     day: 0,
     slot: '',
-  }))
-  const [contact, setContact] = useState({ name: '', phone: '' })
-  const [confirmError, setConfirmError] = useState('')
-  const [confirmed, setConfirmed] = useSessionState<string>(`${key}:confirmed`, () => '')
-  const [bookings, setBookings] = useSessionState<BookingRow[]>(`${key}:rows`, () => [
+  })
+  const [contact, setContact] = useSessionState(`${key}:contact`, { name: '', phone: '' })
+  const [confirmError, setConfirmError] = useSessionState(`${key}:confirmError`, '')
+  const [confirmedCode, setConfirmedCode] = useSessionState(`${key}:confirmed`, '')
+  const [bookings, setBookings] = useSessionState<BookingRow[]>(`${key}:rows`, [
     { code: 'BK-1042', service: 'Potong Rambut', staff: 'Raka', when: `${days[1]} · 10.00`, status: 'Terjadwal' },
   ])
-  const schedule = useSimulatedLoad()
+  const confirmed = bookings.find((b) => b.code === confirmedCode && b.status === 'Terjadwal')
+  const updatePick = (changes: Partial<BookingPick>) => {
+    setPick((old) => ({ ...old, ...changes }))
+    setConfirmedCode('')
+    setConfirmError('')
+  }
+  const schedule = useSimulatedLoad(`${key}:schedule`)
   const service = bookingServices.find((s) => s.id === pick.service) ?? bookingServices[0]
   // Deterministic sample availability; the last day is fully booked so
   // the empty state is reachable, some slots on other days are taken.
@@ -617,7 +642,7 @@ function BookingPreview({ project, settings, variant, go }: InnerProps) {
                 <button
                   type="button"
                   className="st-btn"
-                  onClick={() => { setPick({ ...pick, service: s.id }); setConfirmed(''); go('slots') }}
+                  onClick={() => { updatePick({ service: s.id, slot: '' }); go('slots') }}
                 >
                   Booking layanan ini
                 </button>
@@ -631,41 +656,41 @@ function BookingPreview({ project, settings, variant, go }: InnerProps) {
         <>
           <h2 className="st-title">Pilih jadwal — {service.name}</h2>
           <p className="st-sub">{rp(service.price)} · ±{service.minutes} menit. Slot abu-abu sudah terisi (contoh ketersediaan).</p>
-          <div className="st-field-label" id="booking-staff-label">Pilih staf</div>
-          <div className="st-chips st-chips-wrap" role="group" aria-labelledby="booking-staff-label">
+          <div className="st-field-label" id={`${labelId}-staff`}>Pilih staf</div>
+          <div className="st-chips st-chips-wrap" role="group" aria-labelledby={`${labelId}-staff`}>
             {bookingStaff.map((name) => (
               <button
                 key={name}
                 type="button"
                 className={pick.staff === name ? 'selected' : ''}
                 aria-pressed={pick.staff === name}
-                onClick={() => setPick({ ...pick, staff: name })}
+                onClick={() => updatePick({ staff: name })}
               >
                 {name}
               </button>
             ))}
           </div>
-          <div className="st-field-label" id="booking-day-label">Pilih hari</div>
-          <div className="st-chips st-chips-wrap" role="group" aria-labelledby="booking-day-label">
+          <div className="st-field-label" id={`${labelId}-day`}>Pilih hari</div>
+          <div className="st-chips st-chips-wrap" role="group" aria-labelledby={`${labelId}-day`}>
             {days.map((day, i) => (
               <button
                 key={day}
                 type="button"
                 className={pick.day === i ? 'selected' : ''}
                 aria-pressed={pick.day === i}
-                onClick={() => setPick({ ...pick, day: i, slot: '' })}
+                onClick={() => updatePick({ day: i, slot: '' })}
               >
                 {day}
               </button>
             ))}
           </div>
-          <div className="st-field-label" id="booking-slot-label">Pilih jam</div>
+          <div className="st-field-label" id={`${labelId}-slot`}>Pilih jam</div>
           {!anySlot ? (
             <StateBox tone="empty" title={`Semua slot ${days[pick.day]} sudah penuh`}>
               Coba hari lain — contoh hari terakhir memang dibuat penuh supaya keadaan kosong ini terlihat.
             </StateBox>
           ) : (
-            <div className="st-slot-grid" role="group" aria-labelledby="booking-slot-label">
+            <div className="st-slot-grid" role="group" aria-labelledby={`${labelId}-slot`}>
               {bookingSlots.map((slot, i) => {
                 const taken = slotTaken(pick.day, i)
                 return (
@@ -676,7 +701,7 @@ function BookingPreview({ project, settings, variant, go }: InnerProps) {
                     className={pick.slot === slot ? 'selected' : ''}
                     aria-pressed={pick.slot === slot}
                     aria-label={taken ? `${slot} sudah terisi` : `Pilih jam ${slot}`}
-                    onClick={() => setPick({ ...pick, slot })}
+                    onClick={() => updatePick({ slot })}
                   >
                     {slot}
                     {taken && <small>penuh</small>}
@@ -703,12 +728,12 @@ function BookingPreview({ project, settings, variant, go }: InnerProps) {
           <h2 className="st-title">Konfirmasi booking</h2>
           {confirmed ? (
             <>
-              <StateBox tone="success" title={`Booking contoh ${confirmed} terkonfirmasi`}>
-                {service.name} dengan {pick.staff}, {days[pick.day]} pukul {pick.slot}. Ini simulasi — tidak ada reservasi nyata yang dibuat.
+              <StateBox tone="success" title={`Booking contoh ${confirmed.code} terkonfirmasi`}>
+                {confirmed.service} dengan {confirmed.staff}, {confirmed.when}. Ini simulasi — tidak ada reservasi nyata yang dibuat.
               </StateBox>
               <div className="st-actions">
                 <button type="button" className="st-btn" onClick={() => go('mine')}>Lihat booking saya</button>
-                <button type="button" className="st-btn st-btn-ghost" onClick={() => { setConfirmed(''); go('services') }}>
+                <button type="button" className="st-btn st-btn-ghost" onClick={() => { setConfirmedCode(''); go('services') }}>
                   Booking lagi
                 </button>
               </div>
@@ -756,7 +781,9 @@ function BookingPreview({ project, settings, variant, go }: InnerProps) {
                     ...old,
                     { code, service: service.name, staff: pick.staff, when: `${days[pick.day]} · ${pick.slot}`, status: 'Terjadwal' },
                   ])
-                  setConfirmed(code)
+                  setConfirmedCode(code)
+                  setPick((old) => ({ ...old, slot: '' }))
+                  setContact({ name: '', phone: '' })
                 }}
               >
                 Konfirmasi booking contoh
@@ -856,27 +883,23 @@ const crudSeed: CrudRecord[] = [
   { id: 'REQ-106', title: 'Audit stok gudang bulanan', owner: 'Fajar', category: 'Operasional', status: 'Selesai', updated: '3 hari lalu' },
 ]
 
-function CrudPreview({ project, settings, variant, go }: InnerProps) {
-  const key = `${project}:crud`
-  const [records, setRecords] = useSessionState<CrudRecord[]>(`${key}:records`, () =>
-    crudSeed.map((r) => ({ ...r })),
-  )
-  const [query, setQuery] = useState('')
-  const [category, setCategory] = useState('Semua')
-  const [status, setStatus] = useState('Semua')
-  const [selectedId, setSelectedId] = useSessionState<string>(`${key}:selected`, () => 'REQ-101')
-  const [note, setNote] = useState('')
-  const [noteSaved, setNoteSaved] = useState(false)
-  const [form, setForm] = useState({ title: '', owner: '', category: 'IT' })
-  const [formError, setFormError] = useState('')
-  const [added, setAdded] = useSessionState<string>(`${key}:added`, () => '')
-  const [roles, setRoles] = useSessionState<Record<string, string>>(`${key}:roles`, () => ({
+function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps) {
+  const [records, setRecords] = useSessionState(`${key}:records`, crudSeed)
+  const [query, setQuery] = useSessionState(`${key}:query`, '')
+  const [category, setCategory] = useSessionState(`${key}:category`, 'Semua')
+  const [status, setStatus] = useSessionState(`${key}:status`, 'Semua')
+  const [selectedId, setSelectedId] = useSessionState(`${key}:selected`, 'REQ-101')
+  const [notes, setNotes] = useSessionState<Record<string, { draft: string; saved?: string }>>(`${key}:notes`, {})
+  const [form, setForm] = useSessionState(`${key}:form`, { title: '', owner: '', category: 'IT' })
+  const [formError, setFormError] = useSessionState(`${key}:formError`, '')
+  const [added, setAdded] = useSessionState(`${key}:added`, '')
+  const [roles, setRoles] = useSessionState<Record<string, string>>(`${key}:roles`, {
     Andi: 'Admin',
     Bella: 'Editor',
     Citra: 'Editor',
     Dodi: 'Viewer',
-  }))
-  const table = useSimulatedLoad()
+  })
+  const table = useSimulatedLoad(`${key}:table`)
 
   const visible = records.filter(
     (r) =>
@@ -885,6 +908,7 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
       `${r.id} ${r.title} ${r.owner}`.toLowerCase().includes(query.trim().toLowerCase()),
   )
   const selected = records.find((r) => r.id === selectedId) ?? records[0]
+  const note = selected ? notes[selected.id] : undefined
   const cycleStatus = (id: string) =>
     setRecords((old) =>
       old.map((r) =>
@@ -916,7 +940,7 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
               <article key={s} className="st-card st-stat">
                 <span className="st-muted">Status {s}</span>
                 <strong>{records.filter((r) => r.status === s).length}</strong>
-                <button type="button" className="st-link" onClick={() => { setStatus(s); go('records') }}>
+                <button type="button" className="st-link" onClick={() => { setQuery(''); setCategory('Semua'); setStatus(s); go('records') }}>
                   Lihat records
                 </button>
               </article>
@@ -955,13 +979,13 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
             </label>
             <label className="st-select">
               Kategori
-              <select value={category} onChange={(e) => setCategory(e.target.value)}>
+              <select aria-label="Kategori" value={category} onChange={(e) => setCategory(e.target.value)}>
                 {['Semua', ...crudCategories].map((c) => <option key={c}>{c}</option>)}
               </select>
             </label>
             <label className="st-select">
               Status
-              <select value={status} onChange={(e) => setStatus(e.target.value)}>
+              <select aria-label="Status" value={status} onChange={(e) => setStatus(e.target.value)}>
                 {['Semua', ...crudStatuses].map((s) => <option key={s}>{s}</option>)}
               </select>
             </label>
@@ -987,7 +1011,7 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
                     <tr key={r.id}>
                       <td>{r.id}</td>
                       <td>
-                        <button type="button" className="st-link" onClick={() => { setSelectedId(r.id); setNoteSaved(false); go('record') }}>
+                        <button type="button" className="st-link" onClick={() => { setSelectedId(r.id); go('record') }}>
                           {r.title}
                         </button>
                       </td>
@@ -1032,18 +1056,26 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
             <label>
               Catatan internal (contoh)
               <textarea
-                value={note}
-                onChange={(e) => { setNote(e.target.value); setNoteSaved(false) }}
+                value={note?.draft ?? ''}
+                onChange={(e) => {
+                  const draft = e.target.value
+                  setNotes((old) => ({ ...old, [selected.id]: { ...old[selected.id], draft } }))
+                }}
                 placeholder="Tulis catatan untuk tim…"
                 rows={3}
               />
             </label>
           </div>
-          {noteSaved && <StateBox tone="success" title="Catatan contoh tersimpan di sesi ini" />}
+          {note?.saved && note.saved === note.draft && <StateBox tone="success" title="Catatan contoh tersimpan di sesi ini" />}
           <button
             type="button"
             className="st-btn st-btn-ghost"
-            onClick={() => setNoteSaved(note.trim().length > 0)}
+            disabled={!note?.draft.trim()}
+            onClick={() => setNotes((old) => {
+              const entry = old[selected.id]
+              if (!entry?.draft.trim()) return old
+              return { ...old, [selected.id]: { ...entry, saved: entry.draft } }
+            })}
           >
             Simpan catatan
           </button>
@@ -1054,7 +1086,7 @@ function CrudPreview({ project, settings, variant, go }: InnerProps) {
                 type="button"
                 className={selected.id === r.id ? 'selected' : ''}
                 aria-pressed={selected.id === r.id}
-                onClick={() => { setSelectedId(r.id); setNoteSaved(false) }}
+                onClick={() => setSelectedId(r.id) }
               >
                 {r.id}
               </button>
