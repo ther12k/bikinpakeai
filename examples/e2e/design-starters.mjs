@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 
-// Runs against the real Design workspace, including its screen and modal mounts.
+// Runs against the Design and Deploy workspaces, including their modal mounts.
 export async function exerciseDesignStarters(page) {
   const button = (root, name) => root.getByRole('button', { name, exact: typeof name === 'string' })
   const inline = page.locator('.browser-position .starter-site')
@@ -47,6 +47,28 @@ export async function exerciseDesignStarters(page) {
   await inline.getByText('Keranjang masih kosong').waitFor()
   await button(screens, 'Keranjang & Checkout').first().click()
   await inline.getByRole('group', { name: 'Jumlah Keripik Singkong Balado' }).waitFor()
+
+  await page.locator('.stage-step').nth(5).click()
+  const deploy = page.locator('.deploy-preview-bed')
+  const deployPicker = deploy.getByLabel('Preview screen')
+  const deployNav = deploy.locator('.st-nav-links')
+  const coffee = deploy.getByRole('article').filter({ has: heading(page, 'Kopi Arabika Gayo 200g') })
+  await button(coffee, 'Keranjang').click()
+  await button(deployNav, 'Keranjang (1)').click()
+  assert.equal(await deployPicker.inputValue(), 'umkm-cart')
+  await deployPicker.selectOption('umkm-catalog-2')
+  await button(deployNav, 'Keranjang').click()
+  assert.equal(await deployPicker.inputValue(), 'umkm-cart-2')
+  await deploy.getByText('Keranjang masih kosong').waitFor()
+  await deployPicker.selectOption('umkm-cart')
+  await button(page, 'Open deployment preview').click()
+  const deployDialog = page.getByRole('dialog', { name: 'Deployment preview' })
+  assert.equal(await deployDialog.getByLabel('Preview screen').inputValue(), 'umkm-cart')
+  await deployDialog.getByRole('group', { name: 'Jumlah Kopi Arabika Gayo 200g' }).waitFor()
+  await button(deployDialog, 'Tambah Kopi Arabika Gayo 200g').click()
+  await button(deployDialog, 'Close dialog').click()
+  await button(deployNav, 'Keranjang (2)').waitFor()
+  await page.locator('.stage-step').nth(2).click()
 
   await apply('Booking & appointments', 'Add 5 screens')
   await button(inline, 'Pilih jadwal').click()
@@ -97,6 +119,21 @@ export async function exerciseDesignStarters(page) {
   assert.equal(await note.inputValue(), 'Draft for Eka')
   assert.equal(await inline.getByText('Catatan contoh tersimpan di sesi ini').count(), 0)
 
+  await button(inline, '← Kembali ke records').click()
+  await inline.getByLabel('Status', { exact: true }).selectOption('Selesai')
+  await inline.getByLabel('Kategori', { exact: true }).selectOption('HR')
+  await inline.getByLabel('Cari records').fill('onboarding')
+  await button(inline, 'Tambah record').click()
+  await inline.getByLabel('Judul record').fill('Review starter prototype')
+  await inline.getByLabel('Pemilik').fill('Owner sample')
+  await button(inline, 'Simpan record contoh').click()
+  await inline.getByText('Record contoh REQ-107 ditambahkan').waitFor()
+  await button(inline, 'Lihat records').click()
+  await inline.getByRole('row').filter({ hasText: 'REQ-107' }).getByText('Review starter prototype').waitFor()
+  await button(inline, 'Tambah record').click()
+  assert.equal(await inline.getByLabel('Judul record').inputValue(), '')
+  assert.equal(await inline.getByText('Record contoh REQ-107 ditambahkan').count(), 0)
+
   await apply('UMKM catalog & ordering', 'Replace existing screens…')
   const warning = card('UMKM catalog & ordering').getByRole('alert')
   assert.match(await warning.innerText(), /accent color, typography, and headline/)
@@ -107,4 +144,48 @@ export async function exerciseDesignStarters(page) {
   assert.equal(await screens.getByRole('button').count(), 5)
   await button(inline.locator('.st-nav-links'), 'Keranjang').click()
   await inline.getByText('Keranjang masih kosong').waitFor()
+}
+
+// Import through the app, not by bypassing snapshot validation and storage.
+export async function exercisePartialStarterImport(page) {
+  const name = 'Partial UMKM snapshot'
+  const definition = [
+    ['catalog', 'Katalog Produk', 'home'], ['product', 'Detail Produk', 'detail'],
+    ['cart', 'Keranjang & Checkout', 'custom'], ['tracking', 'Lacak Pesanan', 'success'],
+    ['seller', 'Pesanan Masuk (Penjual)', 'admin'],
+  ]
+  const screens = ['', '-2'].flatMap((suffix) => definition.map(([variant, label, kind]) => ({
+    id: `umkm-${variant}${suffix}`, name: label, kind, starter: 'umkm', variant,
+  }))).filter((screen) => screen.id !== 'umkm-catalog-2')
+  const design = { accent: '#487c68', typography: 'Modern', headline: '' }
+  const state = {
+    'schema-version': 1, 'stage-v2': 2, 'approved-v2': [],
+    'product-plan': { overview: '', requirements: [], flows: [], scope: [], criteria: [] },
+    'task-board': [], 'task-plan-version': '', 'plan-stage-review': [],
+    screens, screen: 'umkm-catalog', design, branches: ['main'], branch: 'main',
+    'branch-snapshots': { main: { screens, settings: design } },
+    notes: [], tasks: [], tests: [], 'test-fix': false,
+    environment: 'Production', releases: [], preflight: Array(5).fill(false), published: false,
+  }
+  const snapshot = {
+    app: 'bikinpakeai', schemaVersion: 1, exportedAt: '2026-12-27T00:00:00.000Z',
+    project: { name, template: 'blank' },
+    state: Object.fromEntries(Object.entries(state).map(([key, value]) => [`${key}-${name}`, value])),
+  }
+  await page.getByLabel('Import project JSON file').setInputFiles({
+    name: 'partial.json', mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(snapshot)),
+  })
+  const canvas = page.locator('.browser-position .starter-site')
+  await canvas.getByRole('heading', { name: 'Kopi Arabika Gayo 200g' }).waitFor()
+  const nav = canvas.locator('.st-nav-links')
+  const productCard = canvas.getByRole('article').filter({ hasText: 'Kopi Arabika Gayo 200g' })
+  await productCard.getByRole('button', { name: 'Keranjang', exact: true }).click()
+  await nav.getByRole('button', { name: 'Keranjang (1)', exact: true }).click()
+  const address = page.locator('.browser-position .browser-address')
+  assert.match(await address.innerText(), /\/umkm-cart$/)
+  await page.locator('.screen-list').getByRole('button', { name: 'Detail Produk', exact: true }).nth(1).click()
+  assert.equal(await nav.getByRole('button', { name: 'Keranjang (1)', exact: true }).count(), 0)
+  const cart = nav.getByRole('button', { name: 'Keranjang', exact: true })
+  if (await cart.isEnabled()) await cart.click()
+  assert.match(await address.innerText(), /\/umkm-product-2$/)
 }

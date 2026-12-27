@@ -29,8 +29,8 @@ import {
 import type { DesignSettings, Device, Screen } from '../model'
 import { getDesignStarter, type StarterId } from '../design-starters'
 
-// Sample interactions are session-only. Both Design canvases read the
-// same state, scoped to one starter copy rather than one mounted screen.
+// Sample interactions are session-only. A workspace's canvases read the
+// same state, scoped to a verified starter copy or one isolated screen.
 type SessionValues = Record<string, unknown>
 const PreviewSession = createContext<[
   SessionValues,
@@ -86,7 +86,10 @@ type StarterProps = {
 
 export function StarterPreview(props: StarterProps) {
   const session = useContext(PreviewSession)
-  const scope = JSON.stringify([props.project, props.screen.starter, props.copyId])
+  const scope = JSON.stringify([
+    props.project, props.screen.starter,
+    props.copyId === undefined ? ['screen', props.screen.id] : ['copy', props.copyId],
+  ])
   const canvas = <StarterCanvas key={JSON.stringify([scope, props.screen.id, props.screen.variant])} {...props} scope={scope} />
   return session ? canvas : (
     <StarterPreviewSession key={scope}>
@@ -909,6 +912,15 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
   )
   const selected = records.find((r) => r.id === selectedId) ?? records[0]
   const note = selected ? notes[selected.id] : undefined
+  const setFilters = (nextStatus = 'Semua') => {
+    setQuery('')
+    setCategory('Semua')
+    setStatus(nextStatus)
+  }
+  const navigate = (next: string) => {
+    if (next === 'add' || variant === 'add') setAdded('')
+    go(next)
+  }
   const cycleStatus = (id: string) =>
     setRecords((old) =>
       old.map((r) =>
@@ -923,7 +935,7 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
       project={project}
       icon={<LayoutDashboard size={16} aria-hidden="true" />}
       variant={variant}
-      go={go}
+      go={navigate}
       nav={[
         { variant: 'overview', label: 'Ringkasan' },
         { variant: 'records', label: 'Records' },
@@ -940,7 +952,7 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
               <article key={s} className="st-card st-stat">
                 <span className="st-muted">Status {s}</span>
                 <strong>{records.filter((r) => r.status === s).length}</strong>
-                <button type="button" className="st-link" onClick={() => { setQuery(''); setCategory('Semua'); setStatus(s); go('records') }}>
+                <button type="button" className="st-link" onClick={() => { setFilters(s); go('records') }}>
                   Lihat records
                 </button>
               </article>
@@ -967,7 +979,7 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
             <h2 className="st-title">Data records</h2>
             <span className="st-actions">
               <ReloadButton onClick={table.reload} loading={table.loading} />
-              <button type="button" className="st-btn" onClick={() => go('add')}>
+              <button type="button" className="st-btn" onClick={() => navigate('add')}>
                 <Plus size={13} aria-hidden="true" /> Tambah record
               </button>
             </span>
@@ -995,7 +1007,7 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
           ) : visible.length === 0 ? (
             <StateBox tone="empty" title="Tidak ada record yang cocok">
               Ubah pencarian/filter, atau{' '}
-              <button type="button" className="st-link" onClick={() => { setQuery(''); setCategory('Semua'); setStatus('Semua') }}>
+              <button type="button" className="st-link" onClick={() => setFilters()}>
                 reset filter
               </button>
               .
@@ -1104,7 +1116,7 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
                 Record baru langsung muncul di tabel dan ringkasan sesi ini.
               </StateBox>
               <div className="st-actions">
-                <button type="button" className="st-btn" onClick={() => go('records')}>Lihat records</button>
+                <button type="button" className="st-btn" onClick={() => { setFilters(); navigate('records') }}>Lihat records</button>
                 <button type="button" className="st-btn st-btn-ghost" onClick={() => setAdded('')}>Tambah lagi</button>
               </div>
             </>

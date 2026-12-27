@@ -101,7 +101,7 @@ test('appending the same starter twice keeps screen ids unique', () => {
   expect(siblings.find((s) => s.variant === 'slots')?.id).toBe('booking-slots-3')
   expect(starterCopyFor(secondBooking.screens, siblings[1])?.[0]).toEqual(opening)
   const missingSlots = secondBooking.screens.filter((s) => s.id !== 'booking-slots-3')
-  expect(starterCopyFor(missingSlots, opening)?.some((s) => s.variant === 'slots')).toBe(false)
+  expect(starterCopyFor(missingSlots, opening)).toBeUndefined()
 })
 
 class MemoryStorage implements StorageLike {
@@ -194,6 +194,30 @@ test('starter screens and settings survive snapshot export/import round-trip', (
   expect(screens).toEqual(applied.screens)
   expect(design).toEqual(applied.settings)
   expect(isValidStoredEntry('screens', screens)).toBe(true)
+})
+
+test('imported partial starter copies cannot share a complete copy’s siblings', () => {
+  const name = 'Partial copies'
+  const first = applyDesignStarter([], 'umkm', 'append')
+  const second = applyDesignStarter(first.screens, 'umkm', 'append')
+  const third = applyDesignStarter(second.screens, 'umkm', 'append')
+  for (const removed of [
+    ['umkm-catalog-2'],
+    ['umkm-catalog', 'umkm-product-2', 'umkm-cart-2', 'umkm-tracking-2', 'umkm-seller-2'],
+    ['umkm-catalog', 'umkm-product', 'umkm-cart', 'umkm-tracking', 'umkm-seller'],
+  ]) {
+    const screens = third.screens.filter((s) => !removed.includes(s.id))
+    const parsed = parseProjectSnapshot(snapshotText(name, completeState(name, screens, first.settings)))
+    const imported = parsed.state[projectKey('screens', name)] as Screen[]
+    const original = imported.find((s) => s.id === 'umkm-product')
+    if (original) {
+      expect(starterCopyFor(imported, original)?.find((s) => s.variant === 'cart')?.id)
+        .toBe(removed.includes('umkm-catalog') ? undefined : 'umkm-cart')
+    }
+    for (const screen of imported.filter((s) => /-[23]$/.test(s.id))) {
+      expect(starterCopyFor(imported, screen)).toBeUndefined()
+    }
+  }
 })
 
 test('old snapshots without starter fields still import', () => {

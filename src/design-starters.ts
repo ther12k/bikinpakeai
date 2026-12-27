@@ -110,22 +110,31 @@ export function isStarterScreenRef(starter: unknown, variant: unknown): boolean 
   )
 }
 
-/** Copies are appended in definition order. Each opening variant starts
- * a new group; per-screen ID suffixes can differ after a custom collision.
- * A missing sibling must not resolve to a screen in another copy. */
+function nextScreenId(base: string, usedIds: Set<string>) {
+  let id = base
+  for (let n = 2; usedIds.has(id); n += 1) id = `${base}-${n}`
+  usedIds.add(id)
+  return id
+}
+
+/** Replay the copy allocator rather than treating the next opening variant
+ * as a delimiter: an imported snapshot can omit that opening or any sibling.
+ * Only complete, verifiable copies join a session; ambiguous screens are
+ * isolated by their own IDs. Earlier complete copies remain usable. */
 export function starterCopyFor(screens: readonly Screen[], from: Screen) {
-  const opening = getDesignStarter(from.starter ?? '')?.screens[0].variant
-  if (!opening) return undefined
-  let copy: Screen[] = []
-  for (const candidate of screens) {
-    if (candidate.starter !== from.starter) continue
-    if (candidate.variant === opening && copy.length) {
-      if (copy.some((screen) => screen.id === from.id)) return copy
-      copy = []
-    }
-    copy.push(candidate)
+  const starter = getDesignStarter(from.starter ?? '')
+  if (!starter || new Set(screens.map((screen) => screen.id)).size !== screens.length)
+    return undefined
+  const usedIds = new Set(screens.filter((screen) => screen.starter !== starter.id).map((screen) => screen.id))
+  const candidates = screens.filter((screen) => screen.starter === starter.id)
+  for (let i = 0; i < candidates.length; i += starter.screens.length) {
+    const copy = candidates.slice(i, i + starter.screens.length)
+    if (!starter.screens.every((def, j) =>
+      copy[j]?.variant === def.variant && copy[j].id === nextScreenId(`${starter.id}-${def.variant}`, usedIds),
+    )) return undefined
+    if (copy.some((screen) => screen.id === from.id)) return copy
   }
-  return copy.some((screen) => screen.id === from.id) ? copy : undefined
+  return undefined
 }
 
 export type StarterApplyMode = 'append' | 'replace'
@@ -162,12 +171,8 @@ export function applyDesignStarter(
   const kept = mode === 'replace' ? [] : existing.map((screen) => ({ ...screen }))
   const usedIds = new Set(kept.map((screen) => screen.id))
   const copies: Screen[] = starter.screens.map((def) => {
-    const base = `${starter.id}-${def.variant}`
-    let id = base
-    for (let n = 2; usedIds.has(id); n += 1) id = `${base}-${n}`
-    usedIds.add(id)
     return {
-      id,
+      id: nextScreenId(`${starter.id}-${def.variant}`, usedIds),
       name: def.name,
       kind: def.kind,
       starter: starter.id,
