@@ -5,7 +5,10 @@
 // importing that result while project B is active must reject without
 // touching B; importing it in A must attach as Agent reported (never
 // Repo matched / Locally verified), survive malformed + identity-
-// mismatch re-imports unchanged, and persist across a fresh reload.
+// mismatch re-imports unchanged, land in the real IndexedDB store
+// (polled until the stored record matches, never a fixed sleep),
+// persist across a fresh reload, and be restored from IndexedDB
+// alone after the whole localStorage cache is evicted.
 //
 // Usage: bun run build && bun run e2e:manual
 // Overrides: E2E_REPO, E2E_OUTPUT_DIR, E2E_CHROMIUM_PATH, E2E_SKIP_SHOTS=1
@@ -87,6 +90,101 @@ try {
     const raw = localStorage.getItem(key)
     return raw === null ? null : JSON.parse(raw)
   }, project)
+
+  // Read the real IndexedDB project store (src/project-store.ts:
+  // DB `bikinpakeai-v2`, full record in `workspace`, imported result
+  // mirrored in `runs`, name -> UUID in `meta`/`registry`). Returns a
+  // serializable summary only; a missing DB/store is reported, never
+  // silently treated as an empty-but-valid store.
+  const indexedDbSnapshot = () => page.evaluate(async () => {
+    const summarizeResult = (result) => (result == null ? null : {
+      ctxId: result.ctxId ?? null,
+      runId: result.run?.runId ?? null,
+      summary: result.summary ?? null,
+    })
+    const db = await new Promise((resolve, reject) => {
+      const request = indexedDB.open('bikinpakeai-v2')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+      // No onupgradeneeded handler: opening must never create or
+      // reshape the app's database from the test.
+    })
+    try {
+      const stores = [...db.objectStoreNames]
+      for (const required of ['workspace', 'runs', 'meta']) {
+        if (!stores.includes(required)) return { error: `missing object store ${required}`, stores }
+      }
+      const readAll = (store) => new Promise((resolve, reject) => {
+        const tx = db.transaction(store, 'readonly')
+        const keysRequest = tx.objectStore(store).getAllKeys()
+        const valuesRequest = tx.objectStore(store).getAll()
+        tx.oncomplete = () => resolve(keysRequest.result.map((key, i) => [key, valuesRequest.result[i]]))
+        tx.onerror = () => reject(tx.error)
+        tx.onabort = () => reject(tx.error ?? new Error(`IndexedDB ${store} read aborted`))
+      })
+      const [workspace, runs, meta] = await Promise.all([
+        readAll('workspace'), readAll('runs'), readAll('meta'),
+      ])
+      const registry = meta.find(([key]) => key === 'registry')?.[1] ?? null
+      const runsById = new Map(runs)
+      return {
+        error: null,
+        stores,
+        registryByName: registry?.byName ?? null,
+        projects: workspace.map(([key, record]) => ({
+          key,
+          projectId: record?.projectId ?? null,
+          name: record?.name ?? null,
+          importedResult: summarizeResult(record?.state?.['imported-result']),
+          runsResult: summarizeResult(runsById.get(key)),
+        })),
+      }
+    } finally {
+      db.close()
+    }
+  }).catch((error) => ({ error: String(error?.message ?? error), stores: [], registryByName: null, projects: [] }))
+
+  // Poll IndexedDB until project A's imported result has actually
+  // landed there (workspace record + runs mirror + registry mapping,
+  // pending-sync intent settled, project B still result-free). This
+  // replaces any fixed sleep: the reload below is gated on the
+  // durable write itself, and a write-through regression times out
+  // here instead of passing on the localStorage cache alone.
+  async function pollIndexedDbResult(timeoutMs = 15000) {
+    const started = Date.now()
+    let attempts = 0
+    let snapshot = null
+    for (;;) {
+      attempts++
+      snapshot = await indexedDbSnapshot()
+      const alpha = snapshot.projects?.find((p) => p.name === PROJECT_A)
+      const beta = snapshot.projects?.find((p) => p.name === PROJECT_B)
+      const pending = await page.evaluate(
+        (name) => localStorage.getItem(`studio-v1:store-pending:${name}`),
+        PROJECT_A,
+      )
+      const matches = (result) => result?.ctxId === handoff.ctxId
+        && result?.runId === handoff.run.runId
+        && result?.summary === SUMMARY
+      const landed = !snapshot.error
+        && alpha
+        && alpha.key === alpha.projectId
+        && snapshot.registryByName?.[PROJECT_A] === alpha.projectId
+        && matches(alpha.importedResult)
+        && matches(alpha.runsResult)
+        && beta
+        && beta.importedResult === null
+        && beta.runsResult === null
+        && pending === null
+      if (landed) {
+        return { ok: true, attempts, elapsedMs: Date.now() - started, snapshot, alpha, beta }
+      }
+      if (Date.now() - started >= timeoutMs) {
+        return { ok: false, attempts, elapsedMs: Date.now() - started, snapshot, alpha, beta, pending }
+      }
+      await page.waitForTimeout(250)
+    }
+  }
 
   async function createProject(name) {
     const input = page.locator('#new-project-name')
@@ -252,12 +350,24 @@ try {
       && JSON.stringify(afterMismatch) === JSON.stringify(alphaStored),
     `alert=${(alphaText.match(/[^\n]*runId mismatch[^\n]*/) ?? ['none'])[0].slice(0, 160)}`)
 
+  // Durable write proof: poll the real IndexedDB store until A's
+  // imported result is the stored record (not just the localStorage
+  // cache). No fixed sleep gates the reload.
+  const idbBeforeReload = await pollIndexedDbResult()
+  record('IndexedDB write-through landed (polled, not slept)',
+    idbBeforeReload.ok,
+    `attempts=${idbBeforeReload.attempts} elapsedMs=${idbBeforeReload.elapsedMs} `
+      + `projectId=${idbBeforeReload.alpha?.projectId} `
+      + `workspaceCtx=${idbBeforeReload.alpha?.importedResult?.ctxId} `
+      + `runsCtx=${idbBeforeReload.alpha?.runsResult?.ctxId} `
+      + `registryId=${idbBeforeReload.snapshot?.registryByName?.[PROJECT_A]} `
+      + `betaResult=${JSON.stringify(idbBeforeReload.beta?.importedResult)} `
+      + `error=${idbBeforeReload.snapshot?.error ?? 'none'}`)
+
   // Fresh reload: same project, same binding, Agent reported badge
   // retained with no stronger label (Repo matched / Locally
-  // verified) appearing, and B still has nothing (AC4). Wait past
-  // the store debounce so the IndexedDB write-through has landed
-  // before reloading.
-  await page.waitForTimeout(1200)
+  // verified) appearing, and B still has nothing (AC4). IndexedDB is
+  // read again after the reload and must hold the same record.
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.locator('button.project-select').getByText(PROJECT_A, { exact: true }).waitFor({ timeout: 15000 })
   await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
@@ -265,6 +375,9 @@ try {
   alphaText = await page.locator('body').innerText()
   const reloadedStored = await storedResult(PROJECT_A)
   const betaStoredAfter = await storedResult(PROJECT_B)
+  const idbAfterReload = await indexedDbSnapshot()
+  const alphaAfterReload = idbAfterReload.projects?.find((p) => p.name === PROJECT_A)
+  const betaAfterReload = idbAfterReload.projects?.find((p) => p.name === PROJECT_B)
   record('Binding persists across reload, B still clean',
     alphaText.includes(`Agent-reported result attached: ${AGENT}`)
       && alphaText.includes(handoff.ctxId)
@@ -276,13 +389,72 @@ try {
       && reloadedStored?.ctxId === handoff.ctxId
       && reloadedStored?.run?.runId === handoff.run.runId
       && reloadedStored?.summary === SUMMARY
-      && (betaStoredAfter === null || betaStoredAfter === undefined),
-    `reloadedCtx=${reloadedStored?.ctxId} storedB=${JSON.stringify(betaStoredAfter)}`)
+      && (betaStoredAfter === null || betaStoredAfter === undefined)
+      && !idbAfterReload.error
+      && alphaAfterReload?.projectId === idbBeforeReload.alpha?.projectId
+      && alphaAfterReload?.importedResult?.ctxId === handoff.ctxId
+      && alphaAfterReload?.importedResult?.runId === handoff.run.runId
+      && alphaAfterReload?.importedResult?.summary === SUMMARY
+      && alphaAfterReload?.runsResult?.ctxId === handoff.ctxId
+      && betaAfterReload?.importedResult === null
+      && betaAfterReload?.runsResult === null,
+    `reloadedCtx=${reloadedStored?.ctxId} storedB=${JSON.stringify(betaStoredAfter)} `
+      + `idbProjectId=${alphaAfterReload?.projectId} idbCtx=${alphaAfterReload?.importedResult?.ctxId} `
+      + `idbRunsCtx=${alphaAfterReload?.runsResult?.ctxId} idbError=${idbAfterReload.error ?? 'none'}`)
   if (!skipShots) await page.screenshot({ path: path.join(outputDir, '03-alpha-after-reload.png'), fullPage: true })
+
+  // Strongest persistence proof: evict the entire localStorage cache
+  // (the only thing the pre-IndexedDB assertions could see) and
+  // reload. Boot reconciliation must restore both projects from
+  // IndexedDB alone, with A's binding intact and B still clean.
+  await page.evaluate(() => localStorage.clear())
+  const cacheAfterClear = await storedResult(PROJECT_A)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.locator('button.project-select').first().waitFor({ timeout: 15000 })
+  const activeAfterEviction = (await page.locator('button.project-select').first().innerText()).trim()
+  if (!activeAfterEviction.includes(PROJECT_A)) await switchProject(PROJECT_A)
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
+  await page.waitForTimeout(1000)
+  alphaText = await page.locator('body').innerText()
+  const restoredStored = await storedResult(PROJECT_A)
+  const betaRestored = await storedResult(PROJECT_B)
+  const idbAfterEviction = await indexedDbSnapshot()
+  const alphaAfterEviction = idbAfterEviction.projects?.find((p) => p.name === PROJECT_A)
+  const betaAfterEviction = idbAfterEviction.projects?.find((p) => p.name === PROJECT_B)
+  record('Binding restored from IndexedDB after localStorage eviction',
+    cacheAfterClear === null
+      && alphaText.includes(`Agent-reported result attached: ${AGENT}`)
+      && alphaText.includes(handoff.ctxId)
+      && alphaText.includes(`Agent reported · ${AGENT}`)
+      && !alphaText.includes('Evidence: Repo matched')
+      && !alphaText.includes('Locally verified ·')
+      && restoredStored?.ctxId === handoff.ctxId
+      && restoredStored?.run?.runId === handoff.run.runId
+      && restoredStored?.summary === SUMMARY
+      && (betaRestored === null || betaRestored === undefined)
+      && !idbAfterEviction.error
+      && alphaAfterEviction?.projectId === idbBeforeReload.alpha?.projectId
+      && alphaAfterEviction?.importedResult?.ctxId === handoff.ctxId
+      && betaAfterEviction?.importedResult === null
+      && betaAfterEviction?.runsResult === null,
+    `cacheAfterClear=${JSON.stringify(cacheAfterClear)} activeAfterEviction=${activeAfterEviction.replace(/\s+/g, ' ')} `
+      + `restoredCtx=${restoredStored?.ctxId} storedB=${JSON.stringify(betaRestored)} `
+      + `idbProjectId=${alphaAfterEviction?.projectId} idbError=${idbAfterEviction.error ?? 'none'}`)
+  if (!skipShots) await page.screenshot({ path: path.join(outputDir, '04-alpha-after-cache-eviction.png'), fullPage: true })
 
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
   fs.writeFileSync(path.join(outputDir, 'report-manual.json'),
-    JSON.stringify({ projectA: PROJECT_A, projectB: PROJECT_B, ctxId: handoff.ctxId, runId: handoff.run.runId, checks, pageErrors }, null, 2))
+    JSON.stringify({
+      projectA: PROJECT_A, projectB: PROJECT_B, ctxId: handoff.ctxId, runId: handoff.run.runId,
+      indexedDb: {
+        beforeReload: idbBeforeReload.snapshot,
+        afterReload: idbAfterReload,
+        afterCacheEviction: idbAfterEviction,
+        pollAttempts: idbBeforeReload.attempts,
+        pollElapsedMs: idbBeforeReload.elapsedMs,
+      },
+      checks, pageErrors,
+    }, null, 2))
 } finally {
   await browser?.close().catch(() => {})
   server.close()
@@ -294,7 +466,9 @@ const EXPECTED = [
   'Valid import attaches to A as Agent reported',
   'Malformed import rejected, state intact',
   'Run-identity mismatch rejected, state intact',
+  'IndexedDB write-through landed (polled, not slept)',
   'Binding persists across reload, B still clean',
+  'Binding restored from IndexedDB after localStorage eviction',
   'No page errors',
 ]
 const missing = EXPECTED.filter((name) => !checks.some((c) => c.name === name))
