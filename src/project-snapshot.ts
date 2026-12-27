@@ -4,6 +4,7 @@
 // written to storage until the whole envelope validates.
 
 import type { ProjectTemplate } from './model'
+import { isStarterScreenRef } from './design-starters'
 import { isIsoDateTime, validateResult } from './handoff-contract'
 import {
   isDigest,
@@ -602,8 +603,13 @@ function checkRows(key: string, value: unknown, fields: string[]): void {
 function checkScreens(key: string, value: unknown): void {
   if (!Array.isArray(value) || !value.every((s) =>
     isRecord(s) && typeof s.id === 'string' && typeof s.name === 'string' &&
-    SCREEN_KINDS.includes(s.kind as string)))
-    fail(`${key} must be an array of screens with id, name and a known kind.`)
+    SCREEN_KINDS.includes(s.kind as string) &&
+    // Design-starter provenance is optional (old snapshots omit it) but,
+    // when present, starter+variant must appear together and name a real
+    // starter screen — a forged pair must not import as a starter copy.
+    ((s.starter === undefined && s.variant === undefined) ||
+      isStarterScreenRef(s.starter, s.variant))))
+    fail(`${key} must be an array of screens with id, name, a known kind and, when present, a known design starter + variant.`)
 }
 
 function checkDesign(key: string, value: unknown): void {

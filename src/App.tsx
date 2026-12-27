@@ -54,6 +54,12 @@ import {
 } from './components/UI'
 import { completedStages, deployReadiness } from './stage-readiness'
 import {
+  applyDesignStarter,
+  getDesignStarter,
+  type StarterApplyMode,
+  type StarterId,
+} from './design-starters'
+import {
   capturePublishRequest,
   createPublishOwner,
   createReleaseRecord,
@@ -1022,6 +1028,19 @@ function Workspace({
     setStage(2)
     notify(`Screen added: ${name}`)
   }
+  const applyStarter = (starterId: StarterId, mode: StarterApplyMode) => {
+    const result = applyDesignStarter(screens, starterId, mode)
+    setScreens(result.screens)
+    if (result.settings) setSettings(result.settings)
+    setCurrent(result.firstScreenId)
+    setStage(2)
+    const starter = getDesignStarter(starterId)
+    notify(
+      mode === 'replace'
+        ? `Screens replaced with the ${starter?.name} starter`
+        : `${starter?.name} starter added — ${starter?.screens.length} screens copied in`,
+    )
+  }
   const handleRequest = (text: string) => {
     const lower = text.toLowerCase()
     if (activeStage === 2) {
@@ -1523,6 +1542,7 @@ function Workspace({
               onAdd={() => setDialog('screen')}
               onStyles={() => setDialog('styles')}
               onRequest={handleRequest}
+              onApplyStarter={applyStarter}
             />
           )}
           {activeStage === 3 && (
