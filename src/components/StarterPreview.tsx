@@ -82,6 +82,8 @@ type StarterProps = {
   /** Switch the canvas to the sibling starter screen with this variant. */
   navigateVariant?: (variant: string) => void
   copyId?: string
+  /** Shared visit identity when a workspace mirrors one screen in two canvases. */
+  screenVisit?: object
 }
 
 export function StarterPreview(props: StarterProps) {
@@ -886,7 +888,7 @@ const crudSeed: CrudRecord[] = [
   { id: 'REQ-106', title: 'Audit stok gudang bulanan', owner: 'Fajar', category: 'Operasional', status: 'Selesai', updated: '3 hari lalu' },
 ]
 
-function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps) {
+function CrudPreview({ project, settings, variant, go, scope: key, screenVisit }: InnerProps) {
   const [records, setRecords] = useSessionState(`${key}:records`, crudSeed)
   const [query, setQuery] = useSessionState(`${key}:query`, '')
   const [category, setCategory] = useSessionState(`${key}:category`, 'Semua')
@@ -895,7 +897,11 @@ function CrudPreview({ project, settings, variant, go, scope: key }: InnerProps)
   const [notes, setNotes] = useSessionState<Record<string, { draft: string; saved?: string }>>(`${key}:notes`, {})
   const [form, setForm] = useSessionState(`${key}:form`, { title: '', owner: '', category: 'IT' })
   const [formError, setFormError] = useSessionState(`${key}:formError`, '')
-  const [added, setAdded] = useSessionState(`${key}:added`, '')
+  const [localVisit] = useState(() => ({}))
+  const visit = screenVisit ?? localVisit
+  const [creation, setCreation] = useSessionState<{ id: string; visit: object } | null>(`${key}:added`, null)
+  const added = creation?.visit === visit ? creation.id : ''
+  const setAdded = (id: string) => setCreation(id ? { id, visit } : null)
   const [roles, setRoles] = useSessionState<Record<string, string>>(`${key}:roles`, {
     Andi: 'Admin',
     Bella: 'Editor',

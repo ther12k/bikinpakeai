@@ -217,6 +217,17 @@ test('imported partial starter copies cannot share a complete copy’s siblings'
     for (const screen of imported.filter((s) => /-[23]$/.test(s.id))) {
       expect(starterCopyFor(imported, screen)).toBeUndefined()
     }
+
+    // First-free suffixes can differ between the fresh opening and its
+    // siblings; an orphan gap must neither capture nor poison the new copy.
+    const appended = applyDesignStarter(imported, 'umkm', 'append')
+    const copy = appended.screens.slice(imported.length)
+    for (const screen of copy) {
+      expect(starterCopyFor(appended.screens, screen)).toEqual(copy)
+    }
+    for (const orphan of imported.filter((s) => /-[23]$/.test(s.id))) {
+      expect(starterCopyFor(appended.screens, orphan)).toBeUndefined()
+    }
   }
 })
 

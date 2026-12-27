@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -2068,6 +2068,7 @@ export function DeployWorkspace({
   const previewScreens = isClinic && !screens.some((s) => s.starter) ? initialScreens : screens
   const screen = previewScreens.find((s) => s.id === screenId) ?? previewScreens[0]
   const starterCopy = screen ? starterCopyFor(previewScreens, screen) : undefined
+  const starterScreenVisit = useMemo(() => ({}), [screen?.id, screen?.variant, branch, project])
   const preview = screen ? (
     <>
       {previewScreens !== initialScreens && previewScreens.length > 1 && (
@@ -2084,6 +2085,7 @@ export function DeployWorkspace({
           setScreenId(previewScreens.find((s) => s.kind === kind)?.id ?? screen.id)
         }}
         starterCopyId={starterCopy?.[0].id}
+        starterScreenVisit={starterScreenVisit}
         navigateVariant={(variant) => {
           const sibling = starterCopy?.find((s) => s.variant === variant)
           if (sibling) setScreenId(sibling.id)

@@ -72,6 +72,7 @@ type Props = {
   /** Starter screens only: switch canvas to a sibling starter variant. */
   navigateVariant?: (variant: string) => void
   starterCopyId?: string
+  starterScreenVisit?: object
 }
 export function ScreenPreview({ template = 'clinic', ...props }: Props & {
   template?: ProjectTemplate
@@ -88,6 +89,7 @@ export function ScreenPreview({ template = 'clinic', ...props }: Props & {
         device={props.device ?? 'Desktop'}
         navigateVariant={props.navigateVariant}
         copyId={props.starterCopyId}
+        screenVisit={props.starterScreenVisit}
       />
     )
   if (template === 'clinic') return <ClinicPreview {...props} />

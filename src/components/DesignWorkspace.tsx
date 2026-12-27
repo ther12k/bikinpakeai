@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   ArrowUpRight,
   Check,
@@ -127,6 +127,7 @@ export function DesignWorkspace({
     if (s) select(s.id)
   }
   const starterCopy = screen ? starterCopyFor(screens, screen) : undefined
+  const starterScreenVisit = useMemo(() => ({}), [screen?.id, screen?.variant, starterSessionKey])
   const navigateVariant = (variant: string) => {
     const sibling = starterCopy?.find((candidate) => candidate.variant === variant)
     if (sibling) select(sibling.id)
@@ -192,6 +193,7 @@ export function DesignWorkspace({
           navigate={navigate}
           navigateVariant={navigateVariant}
           starterCopyId={starterCopy?.[0].id}
+          starterScreenVisit={starterScreenVisit}
         />
       </div>
     </div>
