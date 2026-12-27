@@ -14,6 +14,7 @@
 //   E2E_SKIP_SHOTS=1  skip screenshots (assertions still run)
 // Exit code is nonzero if any stage assertion fails.
 import { chromium } from 'playwright-core'
+import { exerciseDesignStarters, exercisePartialStarterImport } from './design-starters.mjs'
 import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -384,6 +385,11 @@ try {
   await page.waitForTimeout(1500)
   const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
   record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, 'A=' + handoff.run.runId.slice(0,12) + ' B=' + handoffB.run.runId.slice(0,12) + ' Bbase=' + handoffB.run.baseCommit?.slice(0,7) + ' head=' + head.slice(0,7))
+  await page.locator('.stage-step').nth(2).click()
+  await exerciseDesignStarters(page)
+  record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
+  await exercisePartialStarterImport(page)
+  record('Partial starter snapshot isolation', true, 'Orphan remains isolated while original and newly appended copies navigate normally')
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
   record('No console errors', consoleErrors.length === 0, consoleErrors.join('; ') || 'none')
@@ -408,7 +414,7 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Locally verified','Testing','Deploy (no publish)','New confirmation fresh run B','Mobile overflow zero','No page errors','No console errors']
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Locally verified','Testing','Deploy (no publish)','New confirmation fresh run B','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
 const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]

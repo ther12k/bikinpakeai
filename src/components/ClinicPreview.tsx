@@ -25,6 +25,8 @@ import {
 } from '../model'
 import { projectKey } from '../storage-keys'
 import { Dropdown, MenuItem, Modal, SafeImage, Tooth } from './UI'
+import { StarterMiniPreview, StarterPreview } from './StarterPreview'
+import { isStarterScreenRef, type StarterId } from '../design-starters'
 
 const services = [
   {
@@ -67,10 +69,29 @@ type Props = {
   settings: DesignSettings
   navigate: (kind: ScreenKind) => void
   device?: Device
+  /** Starter screens only: switch canvas to a sibling starter variant. */
+  navigateVariant?: (variant: string) => void
+  starterCopyId?: string
+  starterScreenVisit?: object
 }
 export function ScreenPreview({ template = 'clinic', ...props }: Props & {
   template?: ProjectTemplate
 }) {
+  // A screen copied from a design starter renders its starter preview in
+  // every template (blank, Q&A-created, or clinic) and on every surface
+  // (Design canvas, share view, workflow previews).
+  if (isStarterScreenRef(props.screen.starter, props.screen.variant))
+    return (
+      <StarterPreview
+        screen={props.screen}
+        project={props.project}
+        settings={props.settings}
+        device={props.device ?? 'Desktop'}
+        navigateVariant={props.navigateVariant}
+        copyId={props.starterCopyId}
+        screenVisit={props.starterScreenVisit}
+      />
+    )
   if (template === 'clinic') return <ClinicPreview {...props} />
   const { screen, project, settings, device = 'Desktop' } = props
   return (
@@ -833,6 +854,7 @@ export function MiniPreview({
   project = 'Klinik Gigi',
   headline = 'Expert care.',
   name = 'Content page',
+  screen,
 }: {
   kind: ScreenKind
   template?: ProjectTemplate
@@ -840,7 +862,19 @@ export function MiniPreview({
   project?: string
   headline?: string
   name?: string
+  /** When given and starter-copied, renders the starter thumbnail. */
+  screen?: Screen
 }) {
+  if (screen && isStarterScreenRef(screen.starter, screen.variant))
+    return (
+      <StarterMiniPreview
+        starterId={screen.starter as StarterId}
+        variant={screen.variant as string}
+        accent={accent}
+        project={project}
+        name={name}
+      />
+    )
   const kind = template === 'blank' ? 'custom' : screenKind
   return (
     <div

@@ -153,6 +153,10 @@ Rules:
 }
 ```
 
+Screens copied from a design starter include `starter` and `variant` together in
+`design.screens`. Both are bound by the spec identity, even when screen IDs,
+names, kinds, and design settings stay the same. Other screens omit both fields.
+
 `ctxId` is a hash of the project/plan/tasks/design content (not the export
 time): re-exporting an unchanged spec yields the same id, and any spec
 change yields a new one. A result file must echo the `ctxId` it answers.

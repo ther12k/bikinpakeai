@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -76,6 +76,8 @@ import {
   type ResultImportContext,
 } from '../result-import'
 import { ScreenPreview } from './ClinicPreview'
+import { StarterPreviewSession } from './StarterPreview'
+import { starterCopyFor } from '../design-starters'
 import { BridgePanel, type BridgeConnection } from './BridgePanel'
 import { previewEvidence, validatePreviewUrl } from '../preview-probe'
 import {
@@ -2008,7 +2010,6 @@ export function DeployWorkspace({
   vercelRunning?: boolean
   onObserveVercel?: () => void
 }) {
-  const [kind, setKind] = useState<ScreenKind>('home')
   const isClinic = template === 'clinic'
   const [vars, setVars] = useStored(isClinic ? 'environment-vars' : projectKey('environment-vars', project), [
     { key: 'APP_NAME', value: project },
@@ -2064,14 +2065,15 @@ export function DeployWorkspace({
           'Awaiting release approval',
         ]
   const [screenId, setScreenId] = useState('')
-  const screen = isClinic
-    ? initialScreens.find((s) => s.kind === kind) || initialScreens[0]
-    : screens.find((s) => s.id === screenId) || screens[0]
+  const previewScreens = isClinic && !screens.some((s) => s.starter) ? initialScreens : screens
+  const screen = previewScreens.find((s) => s.id === screenId) ?? previewScreens[0]
+  const starterCopy = screen ? starterCopyFor(previewScreens, screen) : undefined
+  const starterScreenVisit = useMemo(() => ({}), [screen?.id, screen?.variant, branch, project])
   const preview = screen ? (
     <>
-      {!isClinic && screens.length > 1 && (
+      {previewScreens !== initialScreens && previewScreens.length > 1 && (
         <select aria-label="Preview screen" value={screen.id} onChange={(e) => setScreenId(e.target.value)}>
-          {screens.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+          {previewScreens.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
         </select>
       )}
       <ScreenPreview
@@ -2079,7 +2081,15 @@ export function DeployWorkspace({
         screen={screen}
         project={project}
         settings={settings}
-        navigate={setKind}
+        navigate={(kind) => {
+          setScreenId(previewScreens.find((s) => s.kind === kind)?.id ?? screen.id)
+        }}
+        starterCopyId={starterCopy?.[0].id}
+        starterScreenVisit={starterScreenVisit}
+        navigateVariant={(variant) => {
+          const sibling = starterCopy?.find((s) => s.variant === variant)
+          if (sibling) setScreenId(sibling.id)
+        }}
       />
     </>
   ) : <NoPreviewScreens />
@@ -2176,25 +2186,42 @@ export function DeployWorkspace({
         </section>
       </div>
       <div className="deploy-column">
-        <section className="panel deploy-preview">
-          <div className="panel-heading">
-            <h2>Deployment preview</h2>
-            <IconButton
-              icon={ExternalLink}
-              label="Open deployment preview"
-              disabled={!screen}
-              size={14}
-              className="push-right"
-              onClick={() => setExpand(true)}
-            />
-          </div>
-          <div className="deploy-preview-bed">
-            <div className="preview-browser">
-              <BrowserChrome />
-              {preview}
+        <StarterPreviewSession sessionKey={JSON.stringify([project, branch])}>
+          <section className="panel deploy-preview">
+            <div className="panel-heading">
+              <h2>Deployment preview</h2>
+              <IconButton
+                icon={ExternalLink}
+                label="Open deployment preview"
+                disabled={!screen}
+                size={14}
+                className="push-right"
+                onClick={() => setExpand(true)}
+              />
             </div>
-          </div>
-        </section>
+            <div className="deploy-preview-bed">
+              <div className="preview-browser">
+                <BrowserChrome />
+                {preview}
+              </div>
+            </div>
+          </section>
+          {expand && (
+            <Modal
+              wide
+              title="Deployment preview"
+              subtitle={`${project} / ${environment}`}
+              onClose={() => setExpand(false)}
+            >
+              <div className="expanded-canvas">
+                <div className="preview-browser">
+                  <BrowserChrome />
+                  {preview}
+                </div>
+              </div>
+            </Modal>
+          )}
+        </StarterPreviewSession>
         <section className="panel deploy-log">
           <div className="panel-heading">
             <SquareTerminal size={15} />
@@ -2417,21 +2444,6 @@ export function DeployWorkspace({
                 Sample or legacy release — no evidence metadata was recorded.
               </p>
             )}
-          </div>
-        </Modal>
-      )}
-      {expand && (
-        <Modal
-          wide
-          title="Deployment preview"
-          subtitle={`${project} / ${environment}`}
-          onClose={() => setExpand(false)}
-        >
-          <div className="expanded-canvas">
-            <div className="preview-browser">
-              <BrowserChrome />
-              {preview}
-            </div>
           </div>
         </Modal>
       )}

@@ -12,6 +12,7 @@
 
 import type { BoardTask, ProjectPlan } from './planning'
 import type { DesignSettings, ProjectTemplate, Screen } from './model'
+import { isStarterScreenRef } from './design-starters'
 import {
   digestOf,
   generateRunId,
@@ -96,7 +97,7 @@ type HandoffBody = {
   implementation: HandoffTask[]
   design: {
     settings: DesignSettings
-    screens: { id: string; name: string; kind: string }[]
+    screens: { id: string; name: string; kind: string; starter?: string; variant?: string }[]
   }
   instructions: string[]
   result: { filename: string; contract: string }
@@ -280,7 +281,12 @@ function handoffBody(input: SpecIdentityInput) {
         typography: input.settings.typography,
         headline: input.settings.headline,
       },
-      screens: input.screens.map((s) => ({ id: s.id, name: s.name, kind: s.kind })),
+      // Provenance controls the screen renderer independently of its ID/kind.
+      // Omit it for non-starter screens to preserve existing handoff identity.
+      screens: input.screens.map(({ id, name, kind, starter, variant }) => ({
+        id, name, kind,
+        ...(starter === undefined && variant === undefined ? {} : { starter, variant }),
+      })),
     },
   }
   return body
@@ -462,7 +468,7 @@ export function renderHandoffMarkdown(h: Handoff): string {
     '',
     '## Design',
     `- Accent ${h.design.settings.accent}, typography ${h.design.settings.typography}, headline "${h.design.settings.headline}"`,
-    ...h.design.screens.map((s) => `- Screen \`${s.id}\`: ${s.name} (${s.kind})`),
+    ...h.design.screens.map((s) => `- Screen \`${s.id}\`: ${s.name} (${s.kind}${s.starter ? `, starter ${s.starter}/${s.variant}` : ''})`),
     '',
     '## Instructions',
     ...h.instructions.map((line, i) => `${i + 1}. ${line}`),
@@ -679,7 +685,7 @@ const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((item) => typeof item === 'string')
 
 const SCREEN_KINDS = [
-  'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail', 'treatment',
+  'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail', 'treatment', 'custom',
 ]
 
 // A handoff that validates must be renderable (renderHandoffMarkdown) and
@@ -795,6 +801,9 @@ export function validateHandoff(value: unknown): Validation<Handoff> {
           errors.push(`design.screens[${i}] must have non-empty id and name`)
         else if (!SCREEN_KINDS.includes(s.kind as string))
           errors.push(`design.screens[${i}].kind must be a known screen kind`)
+        else if ((s.starter !== undefined || s.variant !== undefined) &&
+                 !isStarterScreenRef(s.starter, s.variant))
+          errors.push(`design.screens[${i}] must specify a known starter + variant or omit both`)
       })
   }
 

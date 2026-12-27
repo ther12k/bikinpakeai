@@ -2,6 +2,7 @@
 @import './styles/base.css';
 @import './styles/workspace.css';
 @import './styles/clinic.css';
+@import './styles/starters.css';
 @import './styles/workflow.css';
 @import './styles/dialogs.css';
 @import './styles/refinements.css';

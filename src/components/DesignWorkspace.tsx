@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import {
   ArrowUpRight,
   Check,
@@ -29,9 +29,17 @@ import {
 import { BrowserChrome, Dropdown, IconButton, MenuItem, Modal } from './UI'
 import { MiniPreview, ScreenPreview } from './ClinicPreview'
 import { AgentPanel } from './AgentPanel'
+import { StarterPreviewSession } from './StarterPreview'
+import {
+  designStarters,
+  starterCopyFor,
+  type StarterApplyMode,
+  type StarterId,
+} from '../design-starters'
 
 type Props = {
   project: string
+  starterSessionKey?: string
   template?: ProjectTemplate
   screens: Screen[]
   current: string
@@ -40,9 +48,11 @@ type Props = {
   onAdd: () => void
   onStyles: () => void
   onRequest: (text: string) => string
+  onApplyStarter: (starterId: StarterId, mode: StarterApplyMode) => void
 }
 export function DesignWorkspace({
   project,
+  starterSessionKey = project,
   template = 'clinic',
   screens,
   current,
@@ -51,6 +61,7 @@ export function DesignWorkspace({
   onAdd,
   onStyles,
   onRequest,
+  onApplyStarter,
 }: Props) {
   const [device, setDevice] = useState<Device>('Desktop')
   const [zoom, setZoom] = useState('Fit')
@@ -58,6 +69,7 @@ export function DesignWorkspace({
   const [filmPage, setFilmPage] = useState(0)
   const [mobileTab, setMobileTab] = useState('Canvas')
   const [inspect, setInspect] = useState(false)
+  const [startersOpen, setStartersOpen] = useState(false)
   const screen =
     screens.find((s) => s.id === current) || screens[0]
   const hasScreen = Boolean(screen)
@@ -113,6 +125,12 @@ export function DesignWorkspace({
   const navigate = (kind: ScreenKind) => {
     const s = screens.find((s) => s.kind === kind)
     if (s) select(s.id)
+  }
+  const starterCopy = screen ? starterCopyFor(screens, screen) : undefined
+  const starterScreenVisit = useMemo(() => ({}), [screen?.id, screen?.variant, starterSessionKey])
+  const navigateVariant = (variant: string) => {
+    const sibling = starterCopy?.find((candidate) => candidate.variant === variant)
+    if (sibling) select(sibling.id)
   }
   const devices = [
     ['Desktop', Monitor],
@@ -173,12 +191,15 @@ export function DesignWorkspace({
           screen={screen}
           device={device}
           navigate={navigate}
+          navigateVariant={navigateVariant}
+          starterCopyId={starterCopy?.[0].id}
+          starterScreenVisit={starterScreenVisit}
         />
       </div>
     </div>
   )
   return (
-    <>
+    <StarterPreviewSession sessionKey={starterSessionKey}>
       <div className="workspace-switcher">
         {(
           [
@@ -234,6 +255,16 @@ export function DesignWorkspace({
           </div>
           <div className="screen-panel-bottom">
             <div className="section-eyebrow">DESIGN LIBRARY</div>
+            <button className="style-shortcut" onClick={() => setStartersOpen(true)}>
+              <span className="style-icon">
+                <Layers2 size={17} />
+              </span>
+              <span>
+                <strong>Design starters</strong>
+                <small>UMKM, booking, dashboard</small>
+              </span>
+              <ChevronRight size={14} />
+            </button>
             <button className="style-shortcut" onClick={onStyles}>
               <span className="style-icon">
                 <Palette size={17} />
@@ -375,6 +406,7 @@ export function DesignWorkspace({
                           project={project}
                           headline={settings.headline}
                           name={s.name}
+                          screen={s}
                         />
                         {s.id === screen?.id && (
                           <span className="thumb-check">
@@ -402,11 +434,22 @@ export function DesignWorkspace({
                 <div className="empty-state">
                   <Frame size={28} aria-hidden="true" />
                   <h3>No screens yet</h3>
-                  <p>Add your first screen to start designing your project.</p>
+                  <p>
+                    Start from a design starter — five ready screens with
+                    working simulated interactions — or add a blank screen.
+                  </p>
                   <div className="modal-actions">
-                    <button type="button" className="primary-btn" onClick={onAdd}>
+                    <button
+                      type="button"
+                      className="primary-btn"
+                      onClick={() => setStartersOpen(true)}
+                    >
+                      <Layers2 size={14} aria-hidden="true" />
+                      Browse design starters
+                    </button>
+                    <button type="button" className="secondary-btn" onClick={onAdd}>
                       <Plus size={14} aria-hidden="true" />
-                      Add first screen
+                      Add blank screen
                     </button>
                   </div>
                 </div>
@@ -438,6 +481,131 @@ export function DesignWorkspace({
           <div className="expanded-canvas">{browser(screen, true)}</div>
         </Modal>
       )}
-    </>
+      {startersOpen && (
+        <StarterGallery
+          project={project}
+          existingCount={screens.length}
+          onClose={() => setStartersOpen(false)}
+          onApply={(starterId, mode) => {
+            onApplyStarter(starterId, mode)
+            setStartersOpen(false)
+            setMobileTab('Canvas')
+          }}
+        />
+      )}
+    </StarterPreviewSession>
+  )
+}
+
+function StarterGallery({
+  project,
+  existingCount,
+  onClose,
+  onApply,
+}: {
+  project: string
+  existingCount: number
+  onClose: () => void
+  onApply: (starterId: StarterId, mode: StarterApplyMode) => void
+}) {
+  const [confirmReplace, setConfirmReplace] = useState<StarterId | null>(null)
+  return (
+    <Modal
+      title="Design starters"
+      subtitle={`${project} / Simulated previews with sample data`}
+      wide
+      onClose={onClose}
+    >
+      <div className="modal-body starter-gallery">
+        <p className="starter-gallery-note">
+          Each starter copies five screens into this project — the starter
+          itself stays unchanged, and your copies are yours to edit.
+          {existingCount > 0
+            ? ` This project already has ${existingCount} screen${existingCount === 1 ? '' : 's'}: adding keeps them and your project styles; replacing changes both after you confirm.`
+            : ' Applying also sets the starter accent color, typography, and headline; change them anytime in Project styles.'}
+        </p>
+        <div className="starter-gallery-grid">
+          {designStarters.map((starter) => (
+            <article
+              key={starter.id}
+              className="starter-card"
+              style={
+                { '--starter-card-accent': starter.settings.accent } as CSSProperties
+              }
+            >
+              <h3>{starter.name}</h3>
+              <span className="starter-tagline">{starter.tagline}</span>
+              <p>{starter.description}</p>
+              <ul>
+                {starter.screens.map((screen) => (
+                  <li key={screen.variant}>
+                    <Check size={13} aria-hidden="true" />
+                    <span>
+                      {screen.name}
+                      <small>{screen.summary}</small>
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              <div className="starter-card-actions">
+                {confirmReplace === starter.id ? (
+                  <div className="starter-confirm" role="alert">
+                    <span>
+                      Replace all {existingCount} existing screen
+                      {existingCount === 1 ? '' : 's'} with this starter?
+                      This also replaces the project’s accent color, typography, and headline.
+                      This cannot be undone from here.
+                    </span>
+                    <span className="starter-confirm-actions">
+                      <button
+                        type="button"
+                        className="starter-confirm-danger"
+                        onClick={() => onApply(starter.id, 'replace')}
+                      >
+                        Yes, replace screens
+                      </button>
+                      <button
+                        type="button"
+                        className="starter-replace-btn"
+                        onClick={() => setConfirmReplace(null)}
+                      >
+                        Keep my screens
+                      </button>
+                    </span>
+                  </div>
+                ) : existingCount === 0 ? (
+                  <button
+                    type="button"
+                    className="starter-apply-btn"
+                    onClick={() => onApply(starter.id, 'append')}
+                  >
+                    <Plus size={14} aria-hidden="true" />
+                    Use this starter
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      className="starter-apply-btn"
+                      onClick={() => onApply(starter.id, 'append')}
+                    >
+                      <Plus size={14} aria-hidden="true" />
+                      Add {starter.screens.length} screens
+                    </button>
+                    <button
+                      type="button"
+                      className="starter-replace-btn"
+                      onClick={() => setConfirmReplace(starter.id)}
+                    >
+                      Replace existing screens…
+                    </button>
+                  </>
+                )}
+              </div>
+            </article>
+          ))}
+        </div>
+      </div>
+    </Modal>
   )
 }

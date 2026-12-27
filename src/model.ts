@@ -45,7 +45,18 @@ export type ScreenKind =
   | 'detail'
   | 'treatment'
   | 'custom'
-export type Screen = { id: string; name: string; kind: ScreenKind }
+export type Screen = {
+  id: string
+  name: string
+  kind: ScreenKind
+  /**
+   * Design-starter provenance (see design-starters.ts): set together on
+   * screens copied from a starter, absent on clinic/custom screens.
+   * Optional so pre-starter stored state and snapshots stay valid.
+   */
+  starter?: string
+  variant?: string
+}
 export const initialScreens: Screen[] = [
   { id: 'home', name: 'Landing / Home', kind: 'home' },
   { id: 'booking', name: 'Book Appointment', kind: 'booking' },
