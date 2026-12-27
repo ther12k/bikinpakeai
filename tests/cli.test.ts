@@ -22,6 +22,13 @@ import {
   type CliTask,
 } from '../src/cli-core'
 import { buildHandoff, type HandoffInput } from '../src/handoff-contract'
+import {
+  recordFromV1,
+  serializeSnapshotV2,
+  type ProjectSnapshotV2,
+} from '../src/project-store'
+import { projectKey } from '../src/storage-keys'
+import { snapshotTasks, summarizeSnapshot } from '../src/cli-core'
 
 const root = join(import.meta.dir, '..')
 const cli = join(root, 'cli', 'cli.ts')
@@ -248,6 +255,7 @@ test('CLI directory with handoff + result overlays reported status', () => {
   delete result.run.projectId
   delete result.run.repositoryId
   delete result.run.createdAt
+  result.status = 'partial' // blocked task below: completed would contradict
   result.tasks = [
     { id: 'high-progress', status: 'done' },
     { id: 'high-backlog', status: 'blocked', notes: 'waiting' },
@@ -338,4 +346,65 @@ test('validate directory pair row labels the actual legacy v1 filenames', () => 
     `${join(dir, 'bikinpakeai-handoff.v1.json')} + ${join(dir, 'bikinpakeai-result.v1.json')} (pair)`,
   )
   expect(validate.stdout).not.toContain('.v3.json')
+})
+
+
+test('CLI reads app v2 snapshot exports and legacy v1, refuses corrupt v2', () => {
+  const board = [
+    {
+      id: 'board-1', number: 1, title: 'Board task', description: '',
+      status: 'todo', priority: 'High', area: 'Development',
+      assignee: 'agent', checklist: [{ id: 'c1', text: 'Works', done: false }],
+    },
+  ]
+  const v1 = {
+    app: 'bikinpakeai' as const,
+    schemaVersion: 1 as const,
+    exportedAt: '2026-12-26T00:00:00.000Z',
+    project: { name: 'Klinik Gigi', template: 'clinic' as const },
+    state: {
+      [projectKey('task-board', 'Klinik Gigi')]: board,
+      [projectKey('stage-v2', 'Klinik Gigi')]: 3,
+      [projectKey('approved-v2', 'Klinik Gigi')]: [0, 1, 2],
+    },
+  }
+  const record = recordFromV1(v1, '123e4567-e89b-42d3-a456-426614174000')
+  const v2: ProjectSnapshotV2 = {
+    app: 'bikinpakeai',
+    schemaVersion: 2,
+    exportedAt: '2026-12-26T00:00:00.000Z',
+    exportKind: 'private-backup',
+    project: {
+      projectId: record.projectId,
+      name: record.name,
+      template: record.template,
+    },
+    state: record.state,
+  }
+  const text = serializeSnapshotV2(v2)
+  const classified = classifyAndValidate(text)
+  expect(classified.ok).toBe(true)
+  if (!classified.ok || classified.kind !== 'snapshot') throw new Error('v2')
+  expect(classified.value.version).toBe(2)
+  expect(snapshotTasks(classified.value).map((t) => t.id)).toEqual(['board-1'])
+  const summary = summarizeSnapshot(classified.value)
+  expect(summary.source).toBe('project snapshot v2')
+  expect(summary.tasks).toEqual({ total: 1, done: 0, unfinished: 1, blocked: 0 })
+  expect(summary.stages[3].state).toBe('current stage in snapshot')
+
+  const dir = mkdtempSync(join(tmpdir(), 'bikin-cli-'))
+  const path = join(dir, 'snapshot-v2.json')
+  writeFileSync(path, text)
+  expect(run(['validate', path]).status).toBe(0)
+  const status = run(['status', path, '--json'])
+  expect(status.status).toBe(0)
+  expect(JSON.parse(status.stdout).source).toBe('project snapshot v2')
+  expect(run(['task', 'next', path]).stdout).toContain('board-1 — Board task')
+
+  const corrupt = JSON.parse(text)
+  corrupt.state['task-board'] = 'nope'
+  expect(classifyAndValidate(JSON.stringify(corrupt)).ok).toBe(false)
+  const corruptPath = join(dir, 'corrupt.json')
+  writeFileSync(corruptPath, JSON.stringify(corrupt))
+  expect(run(['validate', corruptPath]).status).toBe(1)
 })

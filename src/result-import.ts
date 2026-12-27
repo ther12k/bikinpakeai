@@ -249,6 +249,10 @@ export const realTestsPassed = (
 ) =>
   Boolean(imported) &&
   imported!.status === 'completed' &&
+  // Defense in depth for results stored before the validator
+  // cross-field check: completed + blocked/in-progress task is
+  // contradictory and never passes Testing.
+  (imported!.tasks ?? []).every((t) => t.status === 'done' || t.status === 'skipped') &&
   !isResultExpired(imported, currentCtxId, activeRun) &&
   (imported!.verification?.length ?? 0) > 0 &&
   imported!.verification.every((v) => v.status === 'passed')
@@ -294,9 +298,19 @@ export function buildTestsDone(input: {
     input.currentCtxId,
     input.activeRun,
   )
+  // A current result with unfinished (blocked/in-progress) tasks
+  // holds Build too, even if the manual checklist is all checked:
+  // the board task the agent left blocked is not done.
+  const currentTasksFinished =
+    !current ||
+    (current.tasks ?? []).every((t) => t.status === 'done' || t.status === 'skipped')
   return {
     awaitingActiveRunResult,
-    buildDone: !awaitingActiveRunResult && !expired && input.tasksDone,
+    buildDone:
+      !awaitingActiveRunResult &&
+      !expired &&
+      currentTasksFinished &&
+      input.tasksDone,
     testsDone: awaitingActiveRunResult
       ? false
       : input.imported

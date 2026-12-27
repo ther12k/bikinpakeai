@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import { completedStages, deployReadiness } from '../src/stage-readiness'
-import { realTestsPassed, type ImportedResult } from '../src/result-import'
+import { buildTestsDone, realTestsPassed, type ImportedResult } from '../src/result-import'
 
 test('deploy is not ready while development or testing is incomplete', () => {
   const seeded = [true, true, true, true, true]
@@ -138,4 +138,38 @@ describe('contradictory result readiness matrix', () => {
   test('completed + passed but stale ctx is blocked', () => {
     expect(ready(imported('completed', passed, 'ctx-bbbbbbbb'))).toBe(false)
   })
+})
+
+
+test('completed result with blocked board task never passes readiness (Astra 2026-12-26)', () => {
+  const ctx = 'ctx-aaaaaaaa'
+  const contradictory = {
+    status: 'completed',
+    verification: [{ command: 'bun test', status: 'passed' }],
+    tasks: [
+      { id: 'impl-01', status: 'done' },
+      { id: 'board-1', status: 'blocked' },
+    ],
+    ctxId: ctx,
+    importedAt: '2026-12-26T00:00:00.000Z',
+  } as unknown as ImportedResult
+  expect(realTestsPassed(contradictory, ctx)).toBe(false)
+  const { buildDone, testsDone } = buildTestsDone({
+    imported: contradictory,
+    currentCtxId: ctx,
+    tasksDone: true,
+    simulatedTestsPassed: true,
+  })
+  expect(buildDone).toBe(false)
+  expect(testsDone).toBe(false)
+  const deploy = deployReadiness({
+    designApproved: true,
+    buildDone: true,
+    testsDone: true,
+    checks: [true, true, true, true, true],
+    unfinishedResultTasks: 1,
+  })
+  expect(deploy.ready).toBe(false)
+  expect(deploy.upstreamDone).toBe(false)
+  expect(deploy.firstIncompleteStage).toBe(3)
 })

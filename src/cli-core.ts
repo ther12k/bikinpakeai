@@ -11,11 +11,11 @@ import {
   type Handoff,
   type Result,
 } from './handoff-contract'
+import { SnapshotError, type ProjectSnapshot } from './project-snapshot'
 import {
-  parseProjectSnapshot,
-  SnapshotError,
-  type ProjectSnapshot,
-} from './project-snapshot'
+  parseAnySnapshot,
+  type ProjectSnapshotV2,
+} from './project-store'
 import { projectKey } from './storage-keys'
 
 export const STAGE_NAMES = [
@@ -91,8 +91,14 @@ export function parseCliArgs(argv: string[]): CliCommand {
 export type Classified =
   | { kind: 'handoff'; ok: true; value: Handoff }
   | { kind: 'result'; ok: true; value: Result }
-  | { kind: 'snapshot'; ok: true; value: ProjectSnapshot }
+  | { kind: 'snapshot'; ok: true; value: AnySnapshot }
   | { kind: 'handoff' | 'result' | 'snapshot' | 'unknown'; ok: false; errors: string[] }
+
+/** A project snapshot in either shipped version: v2 is what the app
+ *  exports today, v1 is the legacy import-forever shape. */
+export type AnySnapshot =
+  | { version: 1; snapshot: ProjectSnapshot }
+  | { version: 2; snapshot: ProjectSnapshotV2 }
 
 /** Strict contract check, dispatched by the file's own kind marker. */
 export function classifyAndValidate(text: string): Classified {
@@ -125,7 +131,7 @@ export function classifyAndValidate(text: string): Classified {
   }
   if (root.app === 'bikinpakeai') {
     try {
-      return { kind: 'snapshot', ok: true, value: parseProjectSnapshot(text) }
+      return { kind: 'snapshot', ok: true, value: parseAnySnapshot(text) }
     } catch (e) {
       return {
         kind: 'snapshot',
@@ -233,8 +239,13 @@ export function handoffTasks(handoff: Handoff, result: Result | null): CliTask[]
   ]
 }
 
-export function snapshotTasks(snapshot: ProjectSnapshot): CliTask[] {
-  const board = snapshot.state[projectKey('task-board', snapshot.project.name)]
+export function snapshotTasks(any: AnySnapshot): CliTask[] {
+  const { snapshot } = any
+  // v2 state is keyed by base; v1 state is keyed by projectKey(base, name).
+  const board =
+    any.version === 2
+      ? snapshot.state['task-board']
+      : snapshot.state[projectKey('task-board', snapshot.project.name)]
   if (!Array.isArray(board)) return []
   const tasks: CliTask[] = []
   for (const row of board) {
@@ -327,21 +338,25 @@ export function summarizeHandoff(
   }
 }
 
-export function summarizeSnapshot(snapshot: ProjectSnapshot): CliSummary {
+export function summarizeSnapshot(any: AnySnapshot): CliSummary {
+  const { snapshot } = any
   const name = snapshot.project.name
-  const stageIndex = snapshot.state[projectKey('stage-v2', name)]
-  const approved = snapshot.state[projectKey('approved-v2', name)]
+  const entry = (base: string) =>
+    any.version === 2
+      ? snapshot.state[base]
+      : snapshot.state[projectKey(base, name)]
+  const stageIndex = entry('stage-v2')
+  const approved = entry('approved-v2')
   const approvedSet = new Set(
     Array.isArray(approved)
       ? approved.filter((n): n is number => Number.isInteger(n))
       : [],
   )
-  const tasks = snapshotTasks(snapshot)
-  const hasResult =
-    snapshot.state[projectKey('imported-result', name)] != null
+  const tasks = snapshotTasks(any)
+  const hasResult = entry('imported-result') != null
   return {
     project: name,
-    source: 'project snapshot v1',
+    source: `project snapshot v${any.version}`,
     stages: STAGE_NAMES.map((stage, i) => ({
       name: stage,
       state: approvedSet.has(i)

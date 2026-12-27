@@ -32,13 +32,19 @@ export function deployReadiness(input: {
    * explicit mode the user chooses, not an automatic fallback.
    * Omit = manual. */
   evidence?: { repoMatchRequired: boolean; label: string }
+  /** Unfinished (blocked/in-progress) tasks in the current result.
+   *  Any > 0 holds readiness regardless of checklist/manual state.
+   *  Omit = none known. */
+  unfinishedResultTasks?: number
 }): {
   upstreamDone: boolean
   ready: boolean
   firstIncompleteStage: number | null
   effectiveChecks: boolean[]
 } {
-  const upstreamDone = input.designApproved && input.buildDone && input.testsDone
+  const tasksFinished = !(input.unfinishedResultTasks ?? 0)
+  const upstreamDone =
+    input.designApproved && input.buildDone && input.testsDone && tasksFinished
   // "Production build is ready" and "UI test cases passed" are facts about
   // stages 4/5, so derive them instead of trusting stored checkboxes
   // (the sample project used to seed all five as true). A malformed stored
@@ -56,7 +62,7 @@ export function deployReadiness(input: {
     ready: upstreamDone && evidenceOk && effectiveChecks.every(Boolean),
     firstIncompleteStage: !input.designApproved
       ? 2
-      : !input.buildDone
+      : !input.buildDone || !tasksFinished
         ? 3
         : !input.testsDone
           ? 4

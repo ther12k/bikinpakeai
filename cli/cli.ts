@@ -23,7 +23,7 @@ import {
   type Handoff,
   type Result,
 } from '../src/handoff-contract'
-import { MAX_SNAPSHOT_BYTES, type ProjectSnapshot } from '../src/project-snapshot'
+import { MAX_SNAPSHOT_BYTES } from '../src/project-snapshot'
 import {
   CLI_USAGE,
   CliUsageError,
@@ -180,8 +180,7 @@ function loadFile(path: string): Loaded {
         source: 'tasks' as const,
       })),
     }
-  const snapshot = v.value as ProjectSnapshot
-  return { summary: summarizeSnapshot(snapshot), tasks: snapshotTasks(snapshot) }
+  return { summary: summarizeSnapshot(v.value), tasks: snapshotTasks(v.value) }
 }
 
 function load(path: string): Loaded {
