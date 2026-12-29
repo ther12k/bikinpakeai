@@ -71,6 +71,9 @@ export function classifyVerificationCommand(
   // && bun test"` must not split into fake segments. A command whose
   // meaning depends on quoting establishes nothing here.
   if (/['"]/.test(command)) return []
+  // Shell comments execute nothing after them: `bun run build # &&
+  // bun test` runs only the build. Reject rather than parse.
+  if (/(^|\s)#/.test(command)) return []
   const found = new Set<RequiredCheckId>()
   for (const segment of command.split(/&&/)) {
     const id = classifySegment(segment)
@@ -102,6 +105,7 @@ function classifySegment(segment: string): RequiredCheckId | null {
         '--help', '-h', '--version', '-v', '--list', '--dry-run', '--dry',
         '--showconfig', '--printconfig', '--init', '--info', '--doctor',
         '--listfilesonly', '--listfiles', '--listtests', '--collect-only',
+        '--watch', '-w', '--setup-only', '--fixtures', '--fixtures-per-test',
         '--collectonly', '--no-tests', '--passwithnotests',
       ].includes(t),
     )
@@ -125,6 +129,9 @@ function classifySegment(segment: string): RequiredCheckId | null {
     args = args.slice(2)
   }
   if (args[0] === 'help' || args[0] === 'version') return null
+  // Explicitly disabled modes (`--noEmit=false`, `--strict false`)
+  // are not the check they name.
+  if (tokens.some((t) => /=false$/.test(t))) return null
   // Setup/discovery subcommands execute no verification, whatever
   // runner they name: `playwright install`, `cypress verify`,
   // `cargo install`, `pytest --collect-only` (flag above).
@@ -142,6 +149,16 @@ function classifySegment(segment: string): RequiredCheckId | null {
   if (['bun', 'npm', 'pnpm', 'yarn', 'deno'].includes(exe)) {
     const script = args[0] === 'run' ? args[1] : args[0]
     if (!script) return null
+    // A setup/discovery suffix makes it not the check, whatever the
+    // prefix claims: test:e2e:install, build:setup, test:unit:list.
+    if (
+      script
+        .split(':')
+        .some((part) =>
+          ['install', 'setup', 'verify', 'list', 'collect', 'download', 'init', 'doctor', 'open', 'codegen'].includes(part),
+        )
+    )
+      return null
     if (exe === 'bun' && script === 'test') return 'unit'
     if ((exe === 'bun' || exe === 'deno') && script === 'build') return 'build'
     if (script === 'build' || script.startsWith('build:')) return 'build'
@@ -163,7 +180,24 @@ function classifySegment(segment: string): RequiredCheckId | null {
   // `playwright test`, `cypress run`. Install/verify/open do not.
   if (exe === 'playwright') return args[0] === 'test' ? 'ui' : null
   if (exe === 'cypress') return args[0] === 'run' ? 'ui' : null
-  if (['tsc', 'mypy', 'pyright'].includes(exe)) return 'typecheck'
+  if (exe === 'tsc') {
+    // Positive allowlist of typechecking options: disabled-check or
+    // unknown modes (`--noCheck`, watch, emit-only configs we cannot
+    // see) establish nothing; manual attestation covers the rest.
+    const allowed = new Set([
+      '--noemit', '--skiplibcheck', '--strict', '--project', '-p',
+      '--build', '-b', '--incremental', '--pretty', '--composite',
+      '--declaration', '--sourcemap', '--target', '--module',
+      '--moduleresolution', '--lib', '--types', '--jsx', '--esmoduleinterop',
+      '--forceconsistentcasinginfilenames', '--resolvejsonmodule',
+      '--isolatedmodules', '--verbatimmodulesyntax', '--noUncheckedIndexedAccess'.toLowerCase(),
+    ])
+    const flags = args.filter((a) => a.startsWith('-'))
+    return flags.every((f) => allowed.has(f.split('=')[0]))
+      ? 'typecheck'
+      : null
+  }
+  if (['mypy', 'pyright'].includes(exe)) return 'typecheck'
   if (exe === 'cargo' && args[0] === 'check') return 'typecheck'
   if (
     ['vite', 'next', 'nuxt', 'webpack', 'rollup', 'esbuild', 'parcel'].includes(exe) &&
@@ -246,7 +280,7 @@ export function requiredCheckMatrix(
   const zeroTest = (row: VerificationRow) =>
     row.status === 'passed' &&
     typeof row.output === 'string' &&
-    /\b0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed)|0 tests? ran|(?:^|\n)\s*#?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b/i.test(
+    /(?<!\d)0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed|to run)|(?<!\d)0 tests? ran|(?:^|\n)\s*[#ℹ✔✖•-]?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b/i.test(
       row.output,
     )
   verification = verification.map((row) =>

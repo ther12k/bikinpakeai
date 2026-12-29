@@ -618,3 +618,50 @@ describe('setup/discovery/zero-test classification (Dot+Astra delta)', () => {
     expect(tapOk.checks.find((c) => c.id === 'unit')?.state).toBe('agent-passed')
   })
 })
+
+
+describe('Astra/Dot ff788b2 final-review regressions', () => {
+  test('disabled-check, install-suffix, and shell-comment shapes establish nothing', () => {
+    expect(classifyVerificationCommand('tsc --noEmit --noCheck')).toEqual([])
+    expect(classifyVerificationCommand('tsc --noEmit --unknownFlag')).toEqual([])
+    expect(classifyVerificationCommand('bunx tsc --noEmit --skipLibCheck')).toEqual(['typecheck'])
+    expect(classifyVerificationCommand('npm run test:e2e:install')).toEqual([])
+    expect(classifyVerificationCommand('bun run build:setup')).toEqual([])
+    expect(
+      classifyVerificationCommand(
+        'bun run build # && bunx tsc --noEmit && bun test && bun run e2e',
+      ),
+    ).toEqual([])
+  })
+
+  test('Node spec-reporter zero summary downgrades; 10 tests ran does not', () => {
+    const zero = requiredCheckMatrix([
+      { command: 'bun run build', status: 'passed' },
+      { command: 'bunx tsc --noEmit', status: 'passed' },
+      {
+        command: 'node --test --test-reporter=spec',
+        status: 'passed',
+        output: 'ℹ tests 0\nℹ suites 0\nℹ pass 0\nℹ fail 0',
+      },
+      { command: 'bun run e2e', status: 'passed' },
+    ])
+    expect(zero.satisfied).toBe(false)
+    expect(zero.unestablished).toEqual(['unit'])
+    const ten = requiredCheckMatrix([
+      { command: 'bun test', status: 'passed', output: '10 tests ran, all passed' },
+    ])
+    expect(ten.checks.find((c) => c.id === 'unit')?.state).toBe('agent-passed')
+  })
+
+  test('persisted approvals do not retain Development/Testing checkmarks', async () => {
+    const { completedStages } = await import('../src/stage-readiness')
+    const done = completedStages({
+      approved: [0, 1, 2, 3, 4],
+      buildDone: false,
+      testsDone: false,
+      releaseCurrent: false,
+      staleStages: [],
+    })
+    expect([...done].sort()).toEqual([0, 1, 2])
+  })
+})

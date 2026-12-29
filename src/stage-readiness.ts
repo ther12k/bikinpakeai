@@ -10,8 +10,13 @@ export function completedStages(input: {
   staleStages: number[]
 }): Set<number> {
   const done = new Set(input.approved)
+  // Development/Testing completion is derived from current evidence,
+  // like Deploy: a persisted approval from earlier evidence must not
+  // retain its checkmark after a newer incomplete result.
   if (input.buildDone) done.add(3)
+  else done.delete(3)
   if (input.testsDone) done.add(4)
+  else done.delete(4)
   // Stage 5 completion is derived solely from current release
   // identity; a persisted approved[5] from another env/run is history.
   if (input.releaseCurrent) done.add(5)
