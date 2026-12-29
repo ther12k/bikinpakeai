@@ -2289,6 +2289,11 @@ export function DeployWorkspace({
                 {s}
               </label>
             ))}
+            <p className="handoff-note" role="status">
+              Manual attestations below are scoped to {environment} only —
+              attesting here does not attest the other environment, and
+              switching back restores this environment's own attestations.
+            </p>
             {requiredChecks && (
               <p className="handoff-note" role="status">
                 {requiredChecks.summary}

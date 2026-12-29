@@ -139,14 +139,47 @@ export function locallyVerified(input: {
     activeRun.handoffDigest !== record.handoffDigest
   )
     return no('verification digests do not match the active export')
+  // Repository-bound qualification (Astra slice 2 P2): the verified
+  // checkout must be the repository recorded at export. Another
+  // checkout at the same commit (same HEAD, same digests) is a
+  // different repository and never qualifies; an export that recorded
+  // no repository identity cannot be checked, so it cannot qualify
+  // either — re-export while the bridge is connected to record it.
+  if (!activeRun.repositoryId)
+    return no(
+      'exported run recorded no repository identity — locally verified requires re-export while the bridge is connected',
+    )
+  if (record.repoId !== activeRun.repositoryId)
+    return no(
+      'verified repository is not the repository recorded at export (wrong checkout)',
+    )
   if (!result.commit || !sameCommit(result.commit.sha, record.head))
     return no('verified head is not the reported commit')
   if (!repo) return no('bridge disconnected — verification is stale')
   if (repo.repoId !== record.repoId)
     return no('connected repository differs from the verified repository')
+  if (repo.repoId !== activeRun.repositoryId)
+    return no(
+      'connected repository is not the repository recorded at export (wrong checkout)',
+    )
   if (repo.head !== record.head)
     return no('HEAD moved since verification')
   if (repo.dirty)
     return no('working tree changed since verification')
   return { verified: true, reason: null }
+}
+
+/** Why selected-command verification cannot qualify right now, before
+ * anything runs: the live checkout must be the repository recorded at
+ * export. Null = no repository block (other gates still apply). */
+export function verificationRepoBlock(input: {
+  repo: RepoState | null
+  activeRun: ExportedRunRecord | null
+}): string | null {
+  if (!input.repo || !input.activeRun) return null
+  if (!input.activeRun.repositoryId)
+    return 'The exported run recorded no repository identity, so local verification cannot qualify. Re-export the handoff while the bridge is connected to the intended repository, then import that run result.'
+  if (input.repo.repoId !== input.activeRun.repositoryId)
+    return 'Connected repository is not the repository recorded at export (wrong checkout, even at the same commit) — local verification is not qualified here. Connect the bridge to the exported repository.'
+  return null
 }

@@ -818,21 +818,73 @@ export function evidenceLabel(input: {
   return { label: 'Agent reported', stale, binding: null, bindingNote: null }
 }
 
+/** Stable identity of one v3 execution: spec ctx + run + digests.
+ * Deliberately excludes importedAt (a re-import of the identical JSON
+ * is the same execution, Astra P1.3) and every agent-claimed field
+ * (status, commit, headCommit, changed files, verification): editing
+ * the result file cannot mint a new execution identity and relax a
+ * strict gate bound to this run. Null for legacy v1, which carries no
+ * run binding to stabilize. */
+export function stableExecutionId(result: ImportedResult | null): string | null {
+  if (!result || result.schemaVersion !== 3) return null
+  const text = JSON.stringify([
+    result.ctxId,
+    result.run.runId,
+    result.run.specDigest,
+    result.run.handoffDigest,
+  ])
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `exec-${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
 /** Strict evidence mode is explicit state, separate from the pin: it is
  * entered when the bridge connects for a project/run and only the
  * user's explicit return-to-manual clears it. Disconnecting before any
- * match (dirty tree, HEAD mismatch) therefore stays strict. */
-export type StrictEvidence = { project: string; resultId: string | null } | null
+ * match (dirty tree, HEAD mismatch) therefore stays strict.
+ * `executionId` binds the gate to the stable v3 execution (see
+ * stableExecutionId); `resultId` is kept for legacy v1 binding and
+ * display. Records written before executionId existed have it absent:
+ * such a record cannot prove a v3 result is a different execution
+ * (its resultId embedded the old importedAt), so it fails closed for
+ * v3 results until reconnect rewrites it or the user returns to
+ * manual. An explicit null executionId means the bound result was
+ * legacy v1 (or none yet, when resultId is also null). */
+export type StrictEvidence = {
+  project: string
+  resultId: string | null
+  executionId?: string | null
+} | null
+
+/** The strict record for the currently accepted result (or none). */
+export const strictRecordFor = (
+  project: string,
+  result: ImportedResult | null,
+): StrictEvidence => ({
+  project,
+  resultId: result ? resultId(result) : null,
+  executionId: stableExecutionId(result),
+})
 
 export const strictRequired = (
   strict: StrictEvidence,
   project: string,
   result: ImportedResult | null,
-) =>
-  Boolean(strict) &&
-  strict!.project === project &&
-  (strict!.resultId === null ||
-    (result !== null && strict!.resultId === resultId(result)))
+): boolean => {
+  if (!strict || strict.project !== project) return false
+  // Entered before any result: binds whatever result arrives.
+  if (strict.resultId === null && !strict.executionId) return true
+  if (!result) return false
+  if (strict.executionId)
+    return stableExecutionId(result) === strict.executionId
+  if (strict.executionId === undefined && result.schemaVersion === 3)
+    // Legacy record (pre-executionId): fail closed, see above.
+    return true
+  return strict.resultId === resultId(result)
+}
 
 /** While the bridge is connected the gate is strict for whatever run is
  * current — a result imported mid-connection is gated immediately, not
@@ -857,5 +909,5 @@ export const bindStrictOnImport = (input: {
   result: ImportedResult | null
 }): StrictEvidence =>
   input.connected && input.result
-    ? { project: input.project, resultId: resultId(input.result) }
+    ? strictRecordFor(input.project, input.result)
     : input.strict

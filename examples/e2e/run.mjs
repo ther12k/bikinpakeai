@@ -113,11 +113,29 @@ const baseHead = git('rev-parse', 'HEAD')
 const port = await freePort()
 console.log('bound', bound, 'base', baseHead, 'port', port)
 
-const bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', String(port),
-  '--workspace', artifact,
-  '--allow-handoff-write', '--allow-verify-trusted-repo',
-  '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
+let bridge
 let code = ''
+// Restartable: pairing codes are one-time, so reconnect after a
+// disconnect means a fresh bridge process (same repo/port) — exactly
+// what an operator does.
+async function startBridge() {
+  bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', String(port),
+    '--workspace', artifact,
+    '--allow-handoff-write', '--allow-verify-trusted-repo',
+    '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
+  code = await new Promise((resolve, reject) => {
+    let out = ''
+    const timer = setTimeout(() => reject(new Error('no pairing code: ' + out)), 20000)
+    bridge.stdout.on('data', (d) => {
+      out += d
+      const m = out.match(/Pairing code: (\d{6})/)
+      if (m) { clearTimeout(timer); resolve(m[1]) }
+    })
+    bridge.stderr.on('data', (d) => process.stderr.write(d))
+    bridge.once('exit', (c) => { clearTimeout(timer); reject(new Error(`bridge exited ${c}: ${out}`)) })
+  })
+  return code
+}
 let browser
 const pageErrors = []
 const consoleErrors = []
@@ -125,17 +143,7 @@ const mobileOverflows = []
 let reportWritten = false
 let runError = null
 try {
-  await new Promise((resolve, reject) => {
-    let out = ''
-    const timer = setTimeout(() => reject(new Error('no pairing code: ' + out)), 20000)
-    bridge.stdout.on('data', (d) => {
-      out += d
-      const m = out.match(/Pairing code: (\d{6})/)
-      if (m) { code = m[1]; clearTimeout(timer); resolve() }
-    })
-    bridge.stderr.on('data', (d) => process.stderr.write(d))
-    bridge.once('exit', (c) => { clearTimeout(timer); reject(new Error(`bridge exited ${c}: ${out}`)) })
-  })
+  await startBridge()
 
   browser = await chromium.launch({ executablePath: chromiumPath(), args: ['--no-sandbox'] })
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
@@ -352,6 +360,36 @@ try {
   record('Testing', Object.values(testingChecks).every(Boolean), JSON.stringify(testingChecks))
   await shot('06-testing')
 
+  // Execution lifecycle (Astra slice 2 P1.3): disconnect, re-import
+  // the IDENTICAL result JSON offline — strict evidence must not
+  // relax (importedAt changes, execution identity does not) — then
+  // reconnect (fresh bridge/pairing) and Repo matched is restored.
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: /disconnect bridge/i }).click()
+  await page.waitForTimeout(1000)
+  const gatedAfterDisconnect = await page.getByRole('button', { name: /return to manual mode/i }).isVisible()
+  await page.getByLabel('Import run result JSON file').setInputFiles(path.join(bound, 'bikinpakeai-result.v3.json'))
+  await page.waitForTimeout(1500)
+  panel = await page.locator('.bridge-panel').innerText()
+  const strictAfterReimport = {
+    gatedAfterDisconnect,
+    stillGated: await page.getByRole('button', { name: /return to manual mode/i }).isVisible(),
+    agentReported: /Agent reported/.test(panel),
+    gatedText: /Release stays gated on Repo matched/.test(panel),
+  }
+  record('Disconnect reimport stays strict', Object.values(strictAfterReimport).every(Boolean), JSON.stringify(strictAfterReimport))
+  await shot('06b-disconnect-reimport-strict')
+  bridge.kill()
+  await new Promise((resolve) => bridge.once('exit', resolve))
+  await startBridge()
+  await page.getByLabel('Bridge URL').fill(`http://127.0.0.1:${port}`)
+  await page.getByLabel('Pairing code').fill(code)
+  await page.getByRole('button', { name: /connect bridge/i }).click()
+  await page.getByText(/Evidence: Repo matched/).waitFor({ timeout: 20000 }).catch(() => {})
+  panel = await page.locator('.bridge-panel').innerText()
+  record('Reconnect restores Repo matched', /Evidence: Repo matched/.test(panel), panel.replace(/\n+/g, ' | ').slice(0, 300))
+
   // Deploy stage (index 5), preflight only, no publish. Expected state is
   // exact: implementation and required checks are both unestablished
   // (single unit command, no impl items reported), so both derived
@@ -360,6 +398,35 @@ try {
   // action may exist.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
   await page.getByRole('heading', { name: 'Deploy', exact: true }).waitFor({ timeout: 10000 })
+  // Environment-scoped preflight (Astra slice 2 P2): attest in
+  // Staging, Production must stay unattested, switching back
+  // restores Staging's own attestations only.
+  const manualLabels = ['Environment configured', 'Local storage initialized', 'Release settings reviewed']
+  await page.getByLabel('Deployment environment').selectOption('Staging')
+  await page.waitForTimeout(500)
+  for (const label of manualLabels) {
+    const box = page.getByLabel(label)
+    if (!(await box.isChecked())) await box.check()
+  }
+  await page.waitForTimeout(500)
+  const stagingChecked = []
+  for (const label of manualLabels) stagingChecked.push(await page.getByLabel(label).isChecked())
+  await page.getByLabel('Deployment environment').selectOption('Production')
+  await page.waitForTimeout(500)
+  const productionLeaked = []
+  for (const label of manualLabels) productionLeaked.push(await page.getByLabel(label).isChecked())
+  await page.getByLabel('Deployment environment').selectOption('Staging')
+  await page.waitForTimeout(500)
+  const stagingRestored = []
+  for (const label of manualLabels) stagingRestored.push(await page.getByLabel(label).isChecked())
+  await page.getByLabel('Deployment environment').selectOption('Production')
+  await page.waitForTimeout(500)
+  const envScope = {
+    stagingChecked: stagingChecked.every(Boolean),
+    productionClean: productionLeaked.every((v) => !v),
+    stagingRestored: stagingRestored.every(Boolean),
+  }
+  record('Preflight env scoped', Object.values(envScope).every(Boolean), JSON.stringify(envScope))
   for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
     const box = page.getByLabel(label)
     if (!(await box.isChecked())) await box.check()
@@ -396,6 +463,20 @@ try {
   await page.waitForTimeout(1500)
   const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
   record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, 'A=' + handoff.run.runId.slice(0,12) + ' B=' + handoffB.run.runId.slice(0,12) + ' Bbase=' + handoffB.run.baseCommit?.slice(0,7) + ' head=' + head.slice(0,7))
+  // Stale checkmarks (Astra slice 2 P2): with run B exported and no
+  // result answering it, Development/Testing must not display
+  // complete and Deploy stays not ready.
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
+  await page.waitForTimeout(800)
+  const stepComplete = await page.evaluate(() =>
+    [...document.querySelectorAll('.stage-step')].map((el) => el.classList.contains('complete')))
+  const staleChecks = {
+    developmentNotComplete: stepComplete[3] === false,
+    testingNotComplete: stepComplete[4] === false,
+    deployNotReady: await page.getByText('Not ready to deploy').isVisible(),
+  }
+  record('Run B clears stale checkmarks', Object.values(staleChecks).every(Boolean), JSON.stringify({ ...staleChecks, stepComplete }))
+  await shot('07b-run-b-stale-checkmarks')
   await page.locator('.stage-step').nth(2).click()
   await exerciseDesignStarters(page)
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
@@ -425,7 +506,7 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Deploy (no publish)','New confirmation fresh run B','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','New confirmation fresh run B','Run B clears stale checkmarks','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
 const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]

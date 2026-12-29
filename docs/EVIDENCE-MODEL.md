@@ -218,7 +218,23 @@ it ships, do not claim run history.
   in the bound repo, bound to runId/ctx/digests + repo/head, session
   evidence only (never persisted/imported/exported); drift or
   disconnect downgrades it, and failed/interrupted/unknown outcomes
-  are shown as such, never as verified.
+  are shown as such, never as verified. Qualification is
+  repository-bound: the live checkout must be the repository recorded
+  at export — another checkout at the same commit never qualifies,
+  and an export that recorded no repository identity cannot qualify
+  until re-exported while the bridge is connected.
+- **Strict evidence lifecycle**: once bridge mode binds a v3
+  execution (ctx + runId + spec/handoff digests), disconnecting and
+  re-importing the identical result JSON offline does not relax the
+  gate — import timestamps and agent-claimed fields are not part of
+  the execution identity, so editing the result cannot relax it
+  either. Only an explicit return to manual mode, or a genuinely
+  different run, leaves strict mode. Manual preflight attestations
+  are scoped per environment (Staging never attests Production;
+  legacy unscoped attestations count for no environment), and
+  Development/Testing stage completion is derived from current
+  evidence: exporting a new run clears their persisted approvals and
+  checkmarks until that run's result establishes them again.
 - **GitHub observed** (PR #20) is remote provenance, an independent
   dimension — not a rung above Locally verified and not deployment
   proof. It states only that GitHub reported the operator-bound

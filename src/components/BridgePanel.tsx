@@ -9,6 +9,7 @@ import {
   expectedBindingFromRecord,
   reconcilePin,
   resultId,
+  strictRecordFor,
   sameRepoObservation,
   type DiffSummary,
   type EvidencePin,
@@ -28,6 +29,7 @@ import {
 } from '../result-watch'
 import {
   locallyVerified,
+  verificationRepoBlock,
   validateVerificationRecord,
   type LocalVerification,
   type VerificationRecord,
@@ -111,6 +113,9 @@ export type BridgeConnection = {
    * run/head/digest/repo bindings all still hold. */
   verification: VerificationRecord | null
   localVerification: LocalVerification
+  /** Repository-identity block on verification qualification (wrong
+   * checkout / no exported identity); null when not blocked. */
+  verificationBlockedReason: string | null
   verificationRunning: boolean
   runVerification: (commandId: string) => Promise<void>
   /** GitHub read-only observation (PR #20): session-only, minted by
@@ -309,10 +314,7 @@ export function useBridgeConnection(
       // re-earn a pin, and a different repository/base cannot match.
       // Entering bridge mode is explicit strict mode for this
       // project/run, whether or not a match is earned yet.
-      setStrict({
-        project,
-        resultId: importedResult ? resultId(importedResult) : null,
-      })
+      setStrict(strictRecordFor(project, importedResult))
       // Pin earning waits for the observed run diff (PR #17 S1b):
       // repo state alone no longer raises Repo matched, so a result
       // whose reported changed files mismatch the observed diff can
@@ -753,6 +755,13 @@ export function useBridgeConnection(
         setError('Working tree is dirty — locally verified requires a clean tree at the bound head.')
         return
       }
+      // Repository-bound qualification: never run (let alone qualify)
+      // in a checkout other than the one recorded at export.
+      const repoBlock = verificationRepoBlock({ repo, activeRun })
+      if (repoBlock) {
+        setError(repoBlock)
+        return
+      }
       const seq = ++verifySeq.current
       setVerification(null)
       setVerificationRunning(true)
@@ -1104,6 +1113,10 @@ export function useBridgeConnection(
       currentCtxId: options?.currentCtxId,
     }),
     verificationRunning,
+    verificationBlockedReason: verificationRepoBlock({
+      repo,
+      activeRun: options?.activeRun ?? null,
+    }),
     runVerification,
     githubObservation,
     githubRunning,
@@ -1388,12 +1401,17 @@ export function BridgePanel({
                 {bridge.verification &&
                   ` · ${bridge.verification.argv.join(' ')} · exit ${bridge.verification.exitCode ?? '—'} · ${(bridge.verification.durationMs / 1000).toFixed(1)}s${bridge.verification.truncated ? ' · output truncated' : ''}`}
               </p>
+              {bridge.verificationBlockedReason && (
+                <p className="handoff-note import-error" role="alert">
+                  {bridge.verificationBlockedReason}
+                </p>
+              )}
               {(repo.capabilities.verifyCommands ?? []).map((command) => (
                 <button
                   key={command.id}
                   type="button"
                   className="secondary-btn full-width"
-                  disabled={bridge.verificationRunning || repo.dirty || !importedResult}
+                  disabled={bridge.verificationRunning || repo.dirty || !importedResult || Boolean(bridge.verificationBlockedReason)}
                   onClick={() => void bridge.runVerification(command.id)}
                 >
                   Run verification: {command.argv.join(' ')}

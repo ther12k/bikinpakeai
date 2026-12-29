@@ -82,3 +82,45 @@ export function deployReadiness(input: {
     effectiveChecks,
   }
 }
+
+/** Manual preflight attestations scoped per environment (Astra slice
+ * 2 P2): "Environment configured" / "Local storage initialized" /
+ * "Release settings reviewed" attested for Staging must never read as
+ * attested for Production. Stored as { [environment]: boolean[5] }
+ * under the existing 'preflight' key. A legacy bare boolean[] was
+ * recorded without an environment, so it is attributed to NO
+ * environment (fail closed: re-attest per environment) rather than
+ * leaking into whichever environment happens to be selected. */
+export type PreflightByEnv = Record<string, boolean[]>
+
+const normalizedChecks = (value: unknown): boolean[] =>
+  Array.from(
+    { length: PREFLIGHT_CHECK_COUNT },
+    (_, i) => Array.isArray(value) && value[i] === true,
+  )
+
+export function normalizePreflightByEnv(value: unknown): PreflightByEnv {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  const out: PreflightByEnv = {}
+  for (const [env, checks] of Object.entries(value as Record<string, unknown>))
+    if (env.trim()) out[env] = normalizedChecks(checks)
+  return out
+}
+
+/** Stored checks for exactly this environment; another environment's
+ * attestations are invisible here. */
+export const preflightChecksForEnv = (
+  byEnv: PreflightByEnv,
+  environment: string,
+): boolean[] => normalizedChecks(byEnv[environment])
+
+/** Record checks for one environment, preserving every other
+ * environment's attestations untouched. */
+export const withPreflightChecksForEnv = (
+  byEnv: PreflightByEnv,
+  environment: string,
+  checks: boolean[],
+): PreflightByEnv => ({
+  ...byEnv,
+  [environment]: normalizedChecks(checks),
+})
