@@ -485,7 +485,7 @@ const handoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite'],
-  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'] },
+  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'], requirements: [], flows: [], scope: [] },
   boardTasks: [{
     id: 'task-1', number: 1, title: 'Build booking flow',
     description: 'Service, schedule, details, confirm.', status: 'todo' as const,

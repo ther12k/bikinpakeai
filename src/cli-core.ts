@@ -163,7 +163,7 @@ export type CliTask = {
   source: 'tasks' | 'implementation' | 'board'
 }
 
-const DONE = new Set(['done', 'skipped'])
+const TERMINAL = new Set(['done', 'skipped'])
 const priorityRank = (p: string | null) =>
   p === 'High' ? 0 : p === 'Medium' ? 1 : p === 'Low' ? 2 : 3
 const statusRank = (s: string) =>
@@ -183,7 +183,7 @@ const statusRank = (s: string) =>
 export function nextTasks(tasks: CliTask[], limit: number): CliTask[] {
   return tasks
     .map((task, index) => ({ task, index }))
-    .filter(({ task }) => !DONE.has(task.status))
+    .filter(({ task }) => !TERMINAL.has(task.status))
     .sort(
       (a, b) =>
         Number(a.task.status === 'blocked') -
@@ -254,7 +254,7 @@ export type CliSummary = {
   project: string
   source: string
   stages: { name: string; state: string }[]
-  tasks: { total: number; done: number; unfinished: number; blocked: number }
+  tasks: { total: number; done: number; skipped: number; unfinished: number; blocked: number }
   evidence: {
     result: string
     verification: string
@@ -265,8 +265,9 @@ export type CliSummary = {
 
 const countTasks = (tasks: CliTask[]) => ({
   total: tasks.length,
-  done: tasks.filter((t) => DONE.has(t.status)).length,
-  unfinished: tasks.filter((t) => !DONE.has(t.status)).length,
+  done: tasks.filter((t) => t.status === 'done').length,
+  skipped: tasks.filter((t) => t.status === 'skipped').length,
+  unfinished: tasks.filter((t) => !TERMINAL.has(t.status)).length,
   blocked: tasks.filter((t) => t.status === 'blocked').length,
 })
 
@@ -294,7 +295,7 @@ export function summarizeHandoff(
       {
         name: 'Development',
         state: result
-          ? `${counts.done}/${counts.total} tasks done (Agent reported)`
+          ? `${counts.done}/${counts.total} tasks done, ${counts.skipped} skipped (Agent reported)`
           : `${counts.done}/${counts.total} tasks done in handoff; no result yet`,
       },
       {
@@ -395,7 +396,7 @@ export function renderSummary(summary: CliSummary): string {
     `Project: ${summary.project} (${summary.source})`,
     'Stages:',
     ...summary.stages.map((s) => `  ${s.name}: ${s.state}`),
-    `Tasks: ${summary.tasks.done}/${summary.tasks.total} done, ` +
+    `Tasks: ${summary.tasks.done}/${summary.tasks.total} done, ${summary.tasks.skipped} skipped, ` +
       `${summary.tasks.unfinished} unfinished, ${summary.tasks.blocked} blocked`,
     'Evidence:',
     `  Result: ${summary.evidence.result}`,

@@ -5,7 +5,9 @@
 // rejected result (ctx mismatch, unknown task id) changes nothing.
 
 import {
+  implTaskId,
   parseResultJson,
+  resultTaskMembershipErrors,
   runProvenanceOf,
   type Result,
   type ResultTaskStatus,
@@ -26,6 +28,7 @@ import {
 
 export type { RunProvenance }
 export type { ManualCheckAttestationRecord, RequiredCheckId, RequiredCheckMatrix }
+export { implTaskId } from './handoff-contract'
 
 export type ImportedResult = Result & { importedAt: string }
 
@@ -48,9 +51,6 @@ export type AppliedResult = {
   testingRows: TestingRow[]
 }
 
-export const implTaskId = (index: number) =>
-  `impl-${String(index + 1).padStart(2, '0')}`
-
 /**
  * Validate + match + apply a result file's text. `expectedCtxId` is the
  * ctxId of the handoff this project last exported (or would export now);
@@ -70,10 +70,8 @@ export const implTaskId = (index: number) =>
  * undefined` means the export record is unknown, so no base check is
  * enforceable; `null` is a known value and is enforced.
  *
- * A legacy v1 result has no binding to check: it stays readable and
- * importable with 'legacy-v1' provenance, never upgraded — but while a
- * v3 run is active it is expired for readiness (see resultExpiry): it
- * cannot satisfy that run merely by carrying a different label.
+ * A legacy v1 result stays readable, but cannot answer a current
+ * intent-bound spec even if its ctxId matches.
  */
 export function applyResultImport(input: {
   text: string
@@ -121,18 +119,17 @@ export function applyResultImport(input: {
       errors.push(
         `baseCommit mismatch: result echoes base ${result.run.baseCommit ?? 'null'}, last exported run started from ${input.expectedBaseCommit ?? 'null'}. A result for a different base cannot satisfy the current run.`,
       )
+  } else if (input.expectedSpecDigest) {
+    errors.push('Legacy v1 result does not bind approved intent. Export a fresh handoff and import its v3 result.')
   }
   if (result.project.name !== input.projectName)
     errors.push(
       `project mismatch: result is for "${result.project.name}", current project is "${input.projectName}".`,
     )
-  const known = new Set([
+  errors.push(...resultTaskMembershipErrors(result, [
     ...input.boardTaskIds,
     ...input.implementation.map((_, i) => implTaskId(i)),
-  ])
-  for (const task of result.tasks)
-    if (!known.has(task.id))
-      errors.push(`unknown task id "${task.id}": not in this project's board or implementation checklist.`)
+  ]))
   if (errors.length) return { ok: false, errors }
 
   const taskStatuses: Record<string, ResultTaskStatus> = {}
@@ -188,17 +185,20 @@ export type ResultExpiry =
  *   readiness until the new run's result is accepted.
  * - legacy-no-run-binding: a legacy v1 result while a v3 run is
  *   active. Readable, but it cannot satisfy the active run.
- * With no active run (nothing exported for this spec, or an old
- * snapshot without a record) a ctx-matching result — v3 or legacy —
- * remains current under the pre-existing rules.
+ * When the current spec digest is known, a matching ctxId alone is not
+ * enough, including on reload without an active export record.
  */
 export function resultExpiry(
   imported: ImportedResult | null,
   currentCtxId: string,
   activeRun?: ActiveRun,
+  currentSpecDigest?: string,
 ): ResultExpiry | null {
   if (!imported) return null
   if (imported.ctxId !== currentCtxId) return 'spec-changed'
+  if (currentSpecDigest && imported.schemaVersion !== 3) return 'legacy-no-run-binding'
+  if (currentSpecDigest && imported.schemaVersion === 3 && imported.run.specDigest !== currentSpecDigest)
+    return 'spec-changed'
   if (!activeRun || activeRun.ctxId !== currentCtxId) return null
   if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
   if (imported.run.runId !== activeRun.runId) return 'superseded-run'
@@ -209,7 +209,8 @@ export const isResultExpired = (
   imported: ImportedResult | null,
   currentCtxId: string,
   activeRun?: ActiveRun,
-) => resultExpiry(imported, currentCtxId, activeRun) !== null
+  currentSpecDigest?: string,
+) => resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest) !== null
 
 /** The result that may be used as current evidence right now, or null
  * when the accepted result is expired/superseded history. Readiness,
@@ -218,8 +219,9 @@ export const currentResult = (
   imported: ImportedResult | null,
   currentCtxId: string,
   activeRun?: ActiveRun,
+  currentSpecDigest?: string,
 ): ImportedResult | null =>
-  imported && !isResultExpired(imported, currentCtxId, activeRun)
+  imported && !isResultExpired(imported, currentCtxId, activeRun, currentSpecDigest)
     ? imported
     : null
 
@@ -229,13 +231,14 @@ export function resultExpiryMessage(
   imported: ImportedResult | null,
   currentCtxId: string,
   activeRun?: ActiveRun,
+  currentSpecDigest?: string,
 ): string | null {
-  const expiry = resultExpiry(imported, currentCtxId, activeRun)
+  const expiry = resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest)
   if (!imported || !expiry) return null
   if (expiry === 'spec-changed')
     return `Imported result ${imported.ctxId} is expired for the current spec (${currentCtxId}) — it cannot pass Development, Testing, or readiness. Export a fresh handoff and import its result.`
   if (expiry === 'legacy-no-run-binding')
-    return `Legacy v1 result has no run binding and cannot satisfy the active run ${activeRun ? shortRunId(activeRun.runId) : ''} — it is history only and cannot pass Development, Testing, or readiness. Import the v3 result for the active run.`
+    return `Legacy v1 result has no run binding and cannot satisfy ${activeRun ? `the active run ${shortRunId(activeRun.runId)}` : 'the current spec'} — it is history only and cannot pass Development, Testing, or readiness. Import a fresh v3 result.`
   const answered =
     imported.schemaVersion === 3 ? shortRunId(imported.run.runId) : 'an earlier run'
   return `Result for ${answered} is superseded history: a newer run (${activeRun ? shortRunId(activeRun.runId) : ''}) was exported for the same spec. It cannot pass Development, Testing, or readiness until the new run's result is accepted.`
@@ -414,6 +417,7 @@ export const realTestsPassed = (
 export function buildTestsDone(input: {
   imported: ImportedResult | null
   currentCtxId: string
+  currentSpecDigest?: string
   activeRun?: ActiveRun
   /** Every implementation item agent-reported or manually attested
    *  (see implementationCompletion); simulated checks excluded. */
@@ -438,12 +442,14 @@ export function buildTestsDone(input: {
     input.imported,
     input.currentCtxId,
     input.activeRun,
+    input.currentSpecDigest,
   )
   const awaitingActiveRunResult = Boolean(active) && !current
   const expired = isResultExpired(
     input.imported,
     input.currentCtxId,
     input.activeRun,
+    input.currentSpecDigest,
   )
   // A current result with unfinished (blocked/in-progress) tasks
   // holds Build too, even if every implementation item is attested:

@@ -760,12 +760,13 @@ export function evidenceLabel(input: {
   repo: RepoState | null
   pin: EvidencePin | null
   currentCtxId?: string
+  currentSpecDigest?: string
   activeRun?: ExportedRunRecord | null
 }): EvidenceAssessment {
   if (!input.result)
     return { label: 'Simulated', stale: false, binding: null, bindingNote: null }
   const ctxId = input.currentCtxId ?? input.activeRun?.ctxId ?? input.result.ctxId
-  const expired = isResultExpired(input.result, ctxId, input.activeRun)
+  const expired = isResultExpired(input.result, ctxId, input.activeRun, input.currentSpecDigest)
   if (
     !expired &&
     input.pin &&

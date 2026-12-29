@@ -674,10 +674,10 @@ function Workspace({
   // spec supersedes accepted result A at USE time: A stays as history
   // but Build/Testing/readiness/pin are held until B's result is
   // accepted, and a legacy v1 result cannot satisfy B (Dot P1).
-  const storedRun = activeExportedRun(handoffRun, currentCtxId)
-  const resultExpired = isResultExpired(importedResult, currentCtxId, storedRun)
-  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun)
-  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun)
+  const storedRun = activeExportedRun(handoffRun, currentCtxId, currentSpec.specDigest)
+  const resultExpired = isResultExpired(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
+  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
+  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
   // Active v3 run with no matching result yet holds Build/Testing/
   // readiness: manual checklist + simulation only count when no run
   // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
@@ -705,6 +705,7 @@ function Workspace({
   const stageEvidence = buildTestsDone({
     imported: importedResult,
     currentCtxId,
+    currentSpecDigest: currentSpec.specDigest,
     activeRun: storedRun,
     implementationComplete: implCompletion.complete,
     manualCheckAttestations,
@@ -797,8 +798,9 @@ function Workspace({
     onAcceptResult: acceptResult,
     // A new export (new runId/base/repository) revalidates a pending
     // result too, and downgrades the previous result/pin at use time.
-    validationKey: `${currentCtxId}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
+    validationKey: `${currentSpec.specDigest}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
     currentCtxId,
+    currentSpecDigest: currentSpec.specDigest,
     activeRun: storedRun,
     // Raw recorded export, even while spec drift makes it inactive:
     // strict binding must distinguish outstanding from absent.

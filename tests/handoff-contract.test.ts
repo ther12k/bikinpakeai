@@ -19,7 +19,7 @@ const input: HandoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
-  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'] },
+  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'], requirements: [], flows: [], scope: [] },
   boardTasks: [
     {
       id: 'task-1',

@@ -163,7 +163,7 @@ describe('handoff write capability (PR #18)', () => {
     const sha = (s: string) => createHash('sha256').update(s).digest('hex')
     const handoff = buildHandoff({
       project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
-      stack: ['React + Vite'], plan: { overview: 'O', criteria: ['C'] },
+      stack: ['React + Vite'], plan: { overview: 'O', criteria: ['C'], requirements: [], flows: [], scope: [] },
       boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
       screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
       exportedAt: new Date('2026-12-15T00:00:00.000Z'),
@@ -227,7 +227,7 @@ describe('handoff write capability (PR #18)', () => {
       // Overwrite without previewed digests conflicts; with them succeeds.
       const handoff2 = buildHandoff({
         project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
-        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'] },
+        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'], requirements: [], flows: [], scope: [] },
         boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
         screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
         exportedAt: new Date('2026-12-15T01:00:00.000Z'),
@@ -272,7 +272,7 @@ describe('handoff write capability (PR #18)', () => {
       const { buildHandoff: buildHandoff3 } = await import('../src/handoff-contract')
       const wrongBase = buildHandoff3({
         project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
-        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'] },
+        stack: ['React + Vite'], plan: { overview: 'O2', criteria: ['C'], requirements: [], flows: [], scope: [] },
         boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
         screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
         exportedAt: new Date('2026-12-15T02:00:00.000Z'),
@@ -314,7 +314,7 @@ describe('handoff write recovery (Gemini P3)', () => {
     // have been replaced by the symlink case cleanup; normalize.
     const mk = (overview: string) => buildHandoff({
       project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
-      stack: ['React + Vite'], plan: { overview, criteria: ['C'] },
+      stack: ['React + Vite'], plan: { overview, criteria: ['C'], requirements: [], flows: [], scope: [] },
       boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
       screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
       exportedAt: new Date('2026-12-15T03:00:00.000Z'),
@@ -368,7 +368,7 @@ describe('handoff write original-inode rollback (Dot 89)', () => {
     const priorJson = fs.readFileSync(join(dir, 'bikinpakeai-handoff.v3.json'))
     const next = buildHandoff({
       project: 'Write Test', template: 'blank', agent: 'Pi', branch: 'main',
-      stack: ['React + Vite'], plan: { overview: 'next2', criteria: ['C'] },
+      stack: ['React + Vite'], plan: { overview: 'next2', criteria: ['C'], requirements: [], flows: [], scope: [] },
       boardTasks: [], implementationTasks: [{ name: 'Do it', done: false }],
       screens: [], settings: { accent: '#000000', typography: 'Editorial', headline: 'H' },
       exportedAt: new Date('2026-12-15T04:00:00.000Z'),

@@ -62,9 +62,11 @@ bun cli/cli.ts validate bikinpakeai-handoff.v3.json bikinpakeai-result.v3.json
 `bikinpakeai-handoff.v3.json` / `bikinpakeai-result.v3.json` (legacy v1
 only when v3 is absent), and an explicit path may also be a project
 snapshot export. Symlinks are refused, reads are size-capped, and
-nothing is written. Exit codes: 0 ok, 1 validation failed, 2 usage or
-unreadable input. The package `bin` entry points at the same file for
-local linking; it is not published to npm.
+nothing is written. Status counts skipped tasks separately from done.
+Handoff/result pairs predating approved-intent binding remain readable
+as individual files but are not valid current pairs. Exit codes: 0 ok,
+1 validation failed, 2 usage or unreadable input. The package `bin` entry
+points at the same file for local linking; it is not published to npm.
 
 ## Explore the prototype
 

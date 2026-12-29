@@ -41,7 +41,7 @@ const input: HandoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite'],
-  plan: { overview: 'Overview.', criteria: ['Book fast'] },
+  plan: { overview: 'Overview.', criteria: ['Book fast'], requirements: [], flows: [], scope: [] },
   boardTasks: [
     {
       id: 'low-todo', number: 1, title: 'Low todo', description: '',
@@ -167,7 +167,7 @@ test('summary evidence labels stay honest without a result', () => {
   expect(summary.stages.map((s) => s.name)).toEqual([
     'Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy',
   ])
-  expect(summary.tasks).toEqual({ total: 5, done: 1, unfinished: 4, blocked: 0 })
+  expect(summary.tasks).toEqual({ total: 5, done: 1, skipped: 0, unfinished: 4, blocked: 0 })
 })
 
 test('CLI status/task next/validate on a directory, read-only', () => {
@@ -259,15 +259,19 @@ test('CLI directory with handoff + result overlays reported status', () => {
   result.tasks = [
     { id: 'high-progress', status: 'done' },
     { id: 'high-backlog', status: 'blocked', notes: 'waiting' },
+    { id: 'impl-01', status: 'skipped' },
   ]
   writeFileSync(join(dir, 'bikinpakeai-result.v3.json'), JSON.stringify(result))
   const status = run(['status', dir, '--json'])
   expect(status.status).toBe(0)
   const parsed = JSON.parse(status.stdout)
   expect(parsed.evidence.result).toContain('Agent reported')
-  expect(parsed.tasks.blocked).toBe(1)
-  const next = run(['task', 'next', dir, '--json'])
-  expect(JSON.parse(next.stdout).next[0].id).toBe('low-todo')
+  expect(parsed.tasks).toEqual({ total: 5, done: 2, skipped: 1, unfinished: 2, blocked: 1 })
+  expect(run(['status', dir]).stdout).toContain('2/5 done, 1 skipped, 2 unfinished, 1 blocked')
+  expect(run(['status', join(dir, 'bikinpakeai-result.v3.json')]).stdout).toContain('1/3 done, 1 skipped, 1 unfinished, 1 blocked')
+  const next = run(['task', 'next', dir, '--json', '--limit', '5'])
+  expect(JSON.parse(next.stdout).next.map(({ id }: { id: string }) => id)).toEqual(['low-todo', 'high-backlog'])
+  expect(run(['validate', dir]).status).toBe(0)
 })
 
 test('validatePair binds result to its handoff (Dot PR45 P2)', () => {
@@ -278,6 +282,7 @@ test('validatePair binds result to its handoff (Dot PR45 P2)', () => {
   if (!example.ok || example.kind !== 'result') throw new Error('fixture')
   const bound = {
     ...example.value,
+    tasks: [{ id: 'high-progress', status: 'done' as const }, { id: 'impl-01', status: 'done' as const }],
     ctxId: handoff.ctxId,
     project: { name: handoff.project.name },
     run: {
@@ -297,11 +302,11 @@ test('validatePair binds result to its handoff (Dot PR45 P2)', () => {
   const foreignErrors = validatePair(handoff, foreign).join(' ')
   expect(foreignErrors).toContain('ctxId mismatch')
   expect(foreignErrors).toContain('project mismatch')
-  // Shipped example pairs bind; v1/v3 mix refused.
+  // Shipped examples parse but predate approved-intent binding.
   const h3 = classifyAndValidate(readFileSync(join(root, 'examples', 'bikinpakeai-handoff.v3.json'), 'utf8'))
   const r1 = classifyAndValidate(readFileSync(join(root, 'examples', 'bikinpakeai-result.v1.json'), 'utf8'))
   if (!h3.ok || h3.kind !== 'handoff' || !r1.ok || r1.kind !== 'result') throw new Error('fixture')
-  expect(validatePair(h3.value, example.value)).toEqual([])
+  expect(validatePair(h3.value, example.value).join(' ')).toContain('does not bind approved intent')
   expect(validatePair(h3.value, r1.value).join(' ')).toContain('schema version mismatch')
 })
 
@@ -327,12 +332,14 @@ test('CLI refuses stale result overlay in directory and explicit pair', () => {
   ])
   expect(pair.status).toBe(1)
   expect(pair.stdout).toContain('(pair)')
-  // Matching shipped pair validates clean.
-  expect(run([
+  const historical = run([
     'validate',
     join(root, 'examples', 'bikinpakeai-handoff.v3.json'),
     join(root, 'examples', 'bikinpakeai-result.v3.json'),
-  ]).status).toBe(0)
+  ])
+  expect(historical.status).toBe(1)
+  expect(historical.stdout).toContain('does not bind approved intent')
+  expect(run(['status', join(root, 'examples')]).status).toBe(2)
   expect(fingerprint(dir)).not.toBe(before) // only our fixture copy added
 })
 
@@ -341,7 +348,8 @@ test('validate directory pair row labels the actual legacy v1 filenames', () => 
   for (const name of ['bikinpakeai-handoff.v1.json', 'bikinpakeai-result.v1.json'])
     copyFileSync(join(root, 'examples', name), join(dir, name))
   const validate = run(['validate', dir])
-  expect(validate.status).toBe(0)
+  expect(validate.status).toBe(1)
+  expect(validate.stdout).toContain('does not bind approved intent')
   expect(validate.stdout).toContain(
     `${join(dir, 'bikinpakeai-handoff.v1.json')} + ${join(dir, 'bikinpakeai-result.v1.json')} (pair)`,
   )
@@ -389,7 +397,7 @@ test('CLI reads app v2 snapshot exports and legacy v1, refuses corrupt v2', () =
   expect(snapshotTasks(classified.value).map((t) => t.id)).toEqual(['board-1'])
   const summary = summarizeSnapshot(classified.value)
   expect(summary.source).toBe('project snapshot v2')
-  expect(summary.tasks).toEqual({ total: 1, done: 0, unfinished: 1, blocked: 0 })
+  expect(summary.tasks).toEqual({ total: 1, done: 0, skipped: 0, unfinished: 1, blocked: 0 })
   expect(summary.stages[3].state).toBe('current stage in snapshot')
 
   const dir = mkdtempSync(join(tmpdir(), 'bikin-cli-'))

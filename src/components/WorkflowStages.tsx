@@ -55,7 +55,6 @@ import {
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
   RESULT_FILENAME,
-  RESULT_FILENAME_V1,
   type ExportedRunRecord,
 } from '../handoff-contract'
 import { shortRunId } from '../run-contract'
@@ -195,7 +194,7 @@ export function DevelopmentWorkspace({
   run: () => void
   branch: string
   boardTasks: BoardTask[]
-  plan: Pick<ProjectPlan, 'overview' | 'criteria'>
+  plan: ProjectPlan
   screens: Screen[]
   settings: DesignSettings
 }) {
@@ -205,6 +204,7 @@ export function DevelopmentWorkspace({
   const [importError, setImportError] = useState('')
   const [writePreview, setWritePreview] = useState<{
     ctxId: string
+    specDigest: string
     runId: string
     handoffDigest: string
     repoId: string
@@ -253,10 +253,10 @@ export function DevelopmentWorkspace({
       : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
   }
   const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId)
-  const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId)
-  const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun)
+  const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId, currentSpec.specDigest)
+  const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest)
   const expiryMessage = resultExpiryMessage(
-    importedResult, currentSpec.ctxId, activeRun,
+    importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest,
   )
   const badge =
     bridge.label.label === 'Repo matched' && !resultExpired
@@ -314,7 +314,7 @@ export function DevelopmentWorkspace({
     // reuse the outstanding stored run — same runId + handoffDigest —
     // instead of minting conflicting runs (Gemini P3). Re-export after
     // a result for the stored run was accepted mints a fresh run.
-    const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun)
+    const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest)
     const handoff = buildHandoffForExport(
       {
         project,
@@ -381,8 +381,7 @@ export function DevelopmentWorkspace({
         mounted.current &&
         exportGuard.current.isCurrent(generation, owner) &&
         latestImport.current.project === owner &&
-        specIdentityOf(latestImport.current.specInput).ctxId ===
-          handoff.ctxId,
+        specIdentityOf(latestImport.current.specInput).specDigest === handoff.run.specDigest,
       onStale: () => {
         stale = true
       },
@@ -442,6 +441,7 @@ export function DevelopmentWorkspace({
     }
     setWritePreview({
       ctxId: handoff.ctxId,
+      specDigest: handoff.run.specDigest,
       runId: handoff.run.runId,
       handoffDigest: handoff.run.handoffDigest,
       repoId: bridge.repo.repoId,
@@ -464,7 +464,7 @@ export function DevelopmentWorkspace({
       execConfirmation?.fingerprint !== preview.confirmationFingerprint ||
       !mounted.current ||
       latestImport.current.project !== project ||
-      specIdentityOf(latestImport.current.specInput).ctxId !== preview.ctxId ||
+      specIdentityOf(latestImport.current.specInput).specDigest !== preview.specDigest ||
       bridge.repo?.repoId !== preview.repoId ||
       bridge.repo?.head !== preview.repoHead ||
       !bridge.repo?.capabilities?.handoffWrite ||
@@ -496,7 +496,7 @@ export function DevelopmentWorkspace({
     setWriteError('')
     if (
       exportGuard.current.isCurrent(generation, project) &&
-      specIdentityOf(latestImport.current.specInput).ctxId === preview.ctxId
+      specIdentityOf(latestImport.current.specInput).specDigest === preview.specDigest
     ) {
       const handoff = JSON.parse(preview.json)
       onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff), true)
@@ -510,7 +510,7 @@ export function DevelopmentWorkspace({
     // The stored exported run binds only while it answers the current
     // spec; after a spec change the ctx/specDigest checks reject stale
     // results and a fresh export mints the next run.
-    const storedRun = activeExportedRun(state.handoffRun, spec.ctxId)
+    const storedRun = activeExportedRun(state.handoffRun, spec.ctxId, spec.specDigest)
     return {
       projectName: state.project,
       ctxId: spec.ctxId,
@@ -664,8 +664,8 @@ export function DevelopmentWorkspace({
           <p className="handoff-note">
             Export the approved plan, tasks, and design for {agent}. The agent
             replies with <code>{RESULT_FILENAME}</code> echoing the run
-            binding (legacy <code>{RESULT_FILENAME_V1}</code> still imports,
-            labeled legacy).
+            binding. Results from older handoffs are history; export a fresh
+            handoff for the current plan.
           </p>
           <button
             type="button"
@@ -799,7 +799,7 @@ export function DevelopmentWorkspace({
             </p>
           )}
           {activeRun &&
-            !currentResult(importedResult, currentSpec.ctxId, activeRun) &&
+            !currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest) &&
             !expiryMessage && (
               <p className="handoff-note import-error" role="alert">
                 Run {shortRunId(activeRun.runId)} is exported but no

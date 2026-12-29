@@ -95,8 +95,10 @@ export const exportedRunRecordOf = (handoff: {
 export const activeExportedRun = (
   record: ExportedRunRecord | null | undefined,
   currentCtxId: string,
+  currentSpecDigest?: string,
 ): ExportedRunRecord | null =>
-  record && record.ctxId === currentCtxId ? record : null
+  record && record.ctxId === currentCtxId &&
+  (!currentSpecDigest || record.specDigest === currentSpecDigest) ? record : null
 
 export const RUN_ID_RE =
   /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

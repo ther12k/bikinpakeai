@@ -206,6 +206,7 @@ export function useBridgeConnection(
     validationKey?: string
     /** Current spec ctx; expires a result/pin from another spec. */
     currentCtxId?: string
+    currentSpecDigest?: string
     /** Active exported run for the current spec. Exporting a newer run
      * downgrades the previous result/pin at use time (Dot PR #16 P1)
      * and binds repo matching to the recorded base/repository (P2). */
@@ -1080,6 +1081,7 @@ export function useBridgeConnection(
     repo,
     pin,
     currentCtxId: options?.currentCtxId,
+    currentSpecDigest: options?.currentSpecDigest,
     activeRun: options?.activeRun ?? null,
   })
   return {

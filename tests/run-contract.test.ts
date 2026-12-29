@@ -59,7 +59,7 @@ const input: HandoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
-  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'] },
+  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'], requirements: [], flows: [], scope: [] },
   boardTasks: [
     {
       id: 'task-1', number: 1, title: 'Build booking flow',
@@ -184,7 +184,7 @@ describe('handoff v3 run binding', () => {
     expect(a.run.handoffDigest).not.toBe(b.run.handoffDigest)
     const changed = buildHandoff({
       ...input,
-      plan: { overview: 'Different scope.', criteria: [] },
+      plan: { ...input.plan, overview: 'Different scope.', criteria: [] },
     })
     expect(changed.ctxId).not.toBe(a.ctxId)
     expect(changed.run.specDigest).not.toBe(a.run.specDigest)
@@ -357,21 +357,22 @@ describe('import run binding', () => {
     expect(applyResultImport(specOnly).ok).toBe(true)
   })
 
-  test('legacy v1 imports as legacy provenance, never upgraded', () => {
+  test('legacy v1 stays readable but cannot answer the intent-bound spec', () => {
     const legacyText = readFileSync(
       new URL('../examples/bikinpakeai-result.v1.json', import.meta.url),
       'utf8',
     )
-    const applied = applyResultImport({
+    const historical = {
       text: legacyText,
       expectedCtxId: 'ctx-09511932',
-      expectedSpecDigest: handoff.run.specDigest,
-      expectedRunId: handoff.run.runId,
-      expectedHandoffDigest: handoff.run.handoffDigest,
       projectName: 'Klinik Gigi',
       boardTaskIds: ['task-1', 'task-2'],
       implementation: [true, false, false],
+    }
+    expect(applyResultImport({ ...historical, expectedSpecDigest: handoff.run.specDigest })).toMatchObject({
+      ok: false, errors: [expect.stringContaining('does not bind approved intent')],
     })
+    const applied = applyResultImport(historical)
     expect(applied.ok).toBe(true)
     if (!applied.ok) return
     expect(applied.value.provenance).toBe('legacy-v1')
@@ -758,7 +759,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
   test('record for another spec is not the active run', () => {
     const otherSpec = buildHandoff({
       ...input,
-      plan: { overview: 'Other scope.', criteria: [] },
+      plan: { ...input.plan, overview: 'Other scope.', criteria: [] },
     })
     expect(activeExportedRun(recordA, otherSpec.ctxId)).toBeNull()
     const applied = importFor(handoffA)
@@ -895,7 +896,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(
       specIdentityOf({
         ...input,
-        plan: { overview: 'Different.', criteria: [] },
+        plan: { ...input.plan, overview: 'Different.', criteria: [] },
       }).ctxId,
     ).not.toBe(identity.ctxId)
     // Bare export records explicit null repository, not a missing field.
@@ -1154,7 +1155,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
       { ...bareInput, repositoryId: null, baseCommit: null },
       {
         ...bareInput, repositoryId: 'repo-1',
-        plan: { overview: 'Other scope.', criteria: [] },
+        plan: { ...input.plan, overview: 'Other scope.', criteria: [] },
       },
       // Non-spec content drift (agent) changes the handoff digest:
       // mint rather than rebind the same runId to different content.
