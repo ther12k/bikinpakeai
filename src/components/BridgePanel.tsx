@@ -206,6 +206,10 @@ export function useBridgeConnection(
      * downgrades the previous result/pin at use time (Dot PR #16 P1)
      * and binds repo matching to the recorded base/repository (P2). */
     activeRun?: ExportedRunRecord | null
+    /** Locally recorded export even when temporarily inactive (spec
+     * drift): strict binding must not bind expired history while an
+     * export is outstanding. */
+    exportedRun?: ExportedRunRecord | null
   },
 ): BridgeConnection {
   const [repo, setRepo] = useState<RepoState | null>(null)
@@ -320,6 +324,7 @@ export function useBridgeConnection(
           project,
           result: importedResult,
           activeRun: callbacks.current?.activeRun ?? null,
+          outstandingRun: callbacks.current?.exportedRun ?? null,
         }),
       )
       // Pin earning waits for the observed run diff (PR #17 S1b):
@@ -430,6 +435,7 @@ export function useBridgeConnection(
         project,
         result: importedResult,
         activeRun: callbacks.current?.activeRun ?? null,
+        outstandingRun: callbacks.current?.exportedRun ?? null,
       }),
     )
   }, [repo, project, importedResult])

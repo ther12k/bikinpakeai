@@ -301,6 +301,52 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(bound?.executionId).toBe(stableExecutionId(v3()))
   })
 
+  test('expired history never becomes binding: first connection + spec drift (Astra round3 P1)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    const legacy = v3({ schemaVersion: 1 })
+    // Variant A: export A offline, import legacy (expired), connect
+    // first time, disconnect, import valid v3 A — strict, not manual.
+    let strict = nextStrictRecord({
+      strict: null, project: 'Demo', result: legacy,
+      activeRun: exportA, outstandingRun: exportA,
+    })
+    expect(strict?.resultId).toBeNull()
+    expect(strictRequired(strict, 'Demo', v3(), exportA)).toBe(true)
+    // Variant B: pending wildcard, temporary spec drift (activeRun
+    // null, export still outstanding), legacy import/observation must
+    // not consume the wildcard; spec restored, v3 A stays strict.
+    strict = strictRecordFor('Demo', null)
+    strict = nextStrictRecord({
+      strict, project: 'Demo', result: legacy,
+      activeRun: null, outstandingRun: exportA,
+    })
+    strict = bindStrictOnImport({
+      strict, connected: true, project: 'Demo', result: legacy,
+      activeRun: null, outstandingRun: exportA,
+    })
+    expect(strict?.resultId).toBeNull()
+    expect(strictRequired(strict, 'Demo', v3(), exportA)).toBe(true)
+    // Positive controls: result answering the outstanding export binds
+    // its execution on first connection; no outstanding export binds
+    // the current claim as before.
+    expect(
+      nextStrictRecord({
+        strict: null, project: 'Demo', result: v3(),
+        activeRun: exportA, outstandingRun: exportA,
+      })?.executionId,
+    ).toBe(stableExecutionId(v3()))
+    expect(
+      nextStrictRecord({
+        strict: null, project: 'Demo', result: legacy,
+        activeRun: null, outstandingRun: null,
+      })?.resultId,
+    ).toBe(resultId(legacy))
+  })
+
   test('snapshot validation accepts executionId, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),

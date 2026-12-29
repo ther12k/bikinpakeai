@@ -928,28 +928,34 @@ export const answersExportedRun = (
  * must NOT overwrite (and thereby relax) the strict v3 binding —
  * disconnecting and re-importing the original v3 result would then
  * qualify in manual mode without explicit consent (Astra PR #55 P1).
- * Entering bridge mode with no prior binding binds the current result.
+ * `outstandingRun` is the locally recorded export whether or not it
+ * currently answers the spec (temporary spec drift makes activeRun
+ * null, but the export is still outstanding): expired history must
+ * never become the binding while such an export exists — not on
+ * first connection, and not by consuming a pending wildcard during
+ * spec drift (Astra PR #55 round 3 P1). The binding then stays the
+ * pending wildcard until a result answering the export binds its
+ * execution, a new export is made, or the user returns to manual.
  */
 export function nextStrictRecord(input: {
   strict: StrictEvidence
   project: string
   result: ImportedResult | null
   activeRun?: ExportedRunRecord | null
+  outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence {
   const { strict, project, result, activeRun } = input
+  const outstanding = input.outstandingRun ?? activeRun ?? null
+  const expiredHistory =
+    Boolean(outstanding) &&
+    Boolean(result) &&
+    !answersExportedRun(result, outstanding)
   if (!strict || strict.project !== project)
-    return strictRecordFor(project, result)
+    return expiredHistory
+      ? strictRecordFor(project, null)
+      : strictRecordFor(project, result)
   if (strict.resultId === null && !strict.executionId) {
-    // Pending (pre-result) binding: an incoming result that does not
-    // answer the active export (legacy/expired history) must not
-    // consume the wildcard — the exported run's result, imported
-    // later offline, would then read as an authorized new execution
-    // although no new export or manual return occurred (Astra PR #55
-    // round 2 P1). With no active export, binding the current claim
-    // is safe: any later different claim is unanchored and stays
-    // strict, and a later export is an operator-authorized new run.
-    if (activeRun && result && !answersExportedRun(result, activeRun))
-      return strict
+    if (expiredHistory) return strict
     return strictRecordFor(project, result)
   }
   if (!result) return strict
@@ -986,6 +992,7 @@ export const bindStrictOnImport = (input: {
   project: string
   result: ImportedResult | null
   activeRun?: ExportedRunRecord | null
+  outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence =>
   input.connected && input.result
     ? nextStrictRecord(input)

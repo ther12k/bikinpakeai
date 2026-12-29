@@ -800,6 +800,9 @@ function Workspace({
     validationKey: `${currentCtxId}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
     currentCtxId,
     activeRun: storedRun,
+    // Raw recorded export, even while spec drift makes it inactive:
+    // strict binding must distinguish outstanding from absent.
+    exportedRun: handoffRun,
   })
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
