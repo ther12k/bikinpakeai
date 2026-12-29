@@ -62,7 +62,7 @@ describe('mcp server', () => {
       { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'result_read', arguments: {} } },
     ])
     const body = JSON.parse(ok[1].result.content[0].text)
-    expect(body).toMatchObject({ present: true, valid: false, label: 'Agent reported' })
+    expect(body).toMatchObject({ present: true, valid: false, label: null, binding: 'invalid' })
   })
 })
 
@@ -178,24 +178,21 @@ describe('mcp pair binding (Astra P2)', () => {
     writeFileSync(join(root, 'bikinpakeai-handoff.v3.json'), handoff)
     writeFileSync(join(root, 'bikinpakeai-result.v3.json'), result)
     const paired = await call(root, 'evidence_read')
-    // Examples may or may not pair; force stale by mutating ctxId in a copy that stays valid-shaped only if paired.
-    if (paired.binding === 'current') {
-      expect(paired.agentReported).toBe(JSON.parse(result).status)
-      const mutated = JSON.parse(result); mutated.ctxId = 'ctx-stale000'
-      writeFileSync(join(root, 'bikinpakeai-result.v3.json'), JSON.stringify(mutated))
-      const stale = await call(root, 'evidence_read')
-      expect(stale.binding).toBe('stale')
-      expect(stale.agentReported).toBe('stale')
-      expect(stale.historicalAgentReported).toBe(JSON.parse(result).status)
-      expect((await call(root, 'result_read')).currentStatus).toBeNull()
-    } else {
-      expect(paired.binding).toBe('stale')
-      expect(paired.agentReported).toBe('stale')
-    }
+    expect(paired.binding).toBe('current')
+    expect(paired.agentReported).toBe(JSON.parse(result).status)
+    const mutated = JSON.parse(result); mutated.ctxId = 'ctx-stale000'
+    writeFileSync(join(root, 'bikinpakeai-result.v3.json'), JSON.stringify(mutated))
+    const stale = await call(root, 'evidence_read')
+    expect(stale.binding).toBe('stale')
+    expect(stale.agentReported).toBe('stale')
+    expect(stale.historicalAgentReported).toBe(JSON.parse(result).status)
+    expect((await call(root, 'result_read')).currentStatus).toBeNull()
   })
   test('invalid result is invalid, not completed', async () => {
     const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
     writeFileSync(join(root, 'bikinpakeai-result.v3.json'), '{"bogus":true}')
     expect(await call(root, 'evidence_read')).toMatchObject({ binding: 'invalid', agentReported: 'invalid' })
+    expect(await call(root, 'project_status')).toMatchObject({ result: 'present-invalid (invalid)', binding: 'invalid' })
+    expect(await call(root, 'result_read')).toMatchObject({ valid: false, label: null, binding: 'invalid', currentStatus: null })
   })
 })
