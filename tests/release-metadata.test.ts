@@ -5,6 +5,7 @@ import {
   invalidatePublishOwner,
   setupPublishOwner,
   createReleaseRecord,
+  currentRecordedRelease,
   decideRecordRelease,
   exportReleaseMetadata,
   isRecordedRelease,
@@ -373,4 +374,36 @@ describe('release metadata snapshot validation', () => {
     expect(validateReleaseMetadata(withUrl.metadata)).toBe(false)
     expect(JSON.stringify(exportReleaseMetadata('Demo', [recorded()]))).not.toContain('127.0.0.1')
   })
+})
+
+describe('currentRecordedRelease currency (Astra P1)', () => {
+  const staging = () => createReleaseRecord({ version: 'v0.4.2', env: 'Staging', project: 'Demo', branch: 'main', result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T02:00:00.000Z') })
+  test('staging record never implies production; matching identity is current', () => {
+    const releases = [staging()]
+    expect(currentRecordedRelease(releases, { env: 'Production', branch: 'main', ctxId: result.ctxId })).toBeNull()
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'main', ctxId: result.ctxId })?.version).toBe('v0.4.2')
+  })
+  test('branch or spec drift and legacy rows are history only', () => {
+    const releases = [staging(), { version: 'v0.4.1', env: 'Staging', date: '2026-12-14' }]
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'feature', ctxId: result.ctxId })).toBeNull()
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'main', ctxId: 'ctx-other' })).toBeNull()
+    expect(currentRecordedRelease([releases[1]], { env: 'Staging', branch: 'main', ctxId: result.ctxId })).toBeNull()
+  })
+})
+
+describe('same-spec renewal supersedes release currency (Dot PR51 P2)', () => {
+  test('new runId or revision makes prior record historical', () => {
+    const v3result = { ...result, schemaVersion: 3, run: { runId: 'run-aaa' } } as unknown as ImportedResult
+    const rec = createReleaseRecord({ version: 'v0.4.3', env: 'Production', project: 'Demo', branch: 'main', result: v3result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T03:00:00.000Z') })
+    expect(rec.metadata?.runId).toBe('run-aaa')
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: HEAD })).not.toBeNull()
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-bbb', commitSha: HEAD })).toBeNull()
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: 'b'.repeat(40) })).toBeNull()
+  })
+})
+
+test('committed record is historical after same-run uncommitted result (Dot delta P2)', () => {
+  const v3result = { ...result, schemaVersion: 3, run: { runId: 'run-aaa' } } as unknown as ImportedResult
+  const rec = createReleaseRecord({ version: 'v0.4.4', env: 'Production', project: 'Demo', branch: 'main', result: v3result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T04:00:00.000Z') })
+  expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: null })).toBeNull()
 })

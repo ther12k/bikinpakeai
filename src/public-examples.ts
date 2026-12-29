@@ -38,7 +38,7 @@ export const EVIDENCE_LABEL_MEANING: Record<EvidenceLabel, string> = {
   'Repo matched':
     'A connected local repository was observed to match the reported revision and changed files.',
   'Locally verified':
-    'Required checks were independently executed against the matched revision.',
+    'A selected command was independently executed against the matched revision; other required checks are not established.',
   'GitHub observed':
     'Read-only GitHub state (for example a merged pull request) was observed directly.',
   'Preview reachable':

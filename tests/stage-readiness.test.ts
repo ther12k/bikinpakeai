@@ -173,3 +173,11 @@ test('completed result with blocked board task never passes readiness (Astra 202
   expect(deploy.upstreamDone).toBe(false)
   expect(deploy.firstIncompleteStage).toBe(3)
 })
+
+describe('stage 5 completion derived from current release (Dot PR51 P2)', () => {
+  test('persisted approved[5] does not complete Deploy for another env/run', () => {
+    const done = completedStages({ approved: [0,1,2,5], buildDone: true, testsDone: true, releaseCurrent: false, staleStages: [] })
+    expect(done.has(5)).toBe(false)
+    expect(completedStages({ approved: [0,1,2], buildDone: true, testsDone: true, releaseCurrent: true, staleStages: [] }).has(5)).toBe(true)
+  })
+})

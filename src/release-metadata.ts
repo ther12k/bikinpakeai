@@ -35,6 +35,8 @@ export type ReleaseMetadata = {
   branch: string
   /** Handoff ctx the recorded run answered; null = manual, no result. */
   ctxId: string | null
+  /** Exact exported run the recorded result answered; null = manual/legacy. */
+  runId?: string | null
   commit: { sha: string; branch: string | null } | null
   agent: string | null
   resultStatus: string | null
@@ -62,6 +64,32 @@ export const isRecordedRelease = (
  * Simulated, never upgraded. */
 export const releaseLabel = (release: Release): string =>
   isRecordedRelease(release) ? release.metadata.evidenceLabel : 'Simulated'
+
+/** Currency is derived from the recorded identity, never a bare
+ * published flag: a Staging record stays historical when the selector
+ * moves to Production, and branch/spec (ctx) drift does the same.
+ * Legacy/simulated rows are history only. Latest matching record wins. */
+export function currentRecordedRelease(
+  releases: Release[],
+  identity: { env: string; branch: string; ctxId: string; runId?: string | null; commitSha?: string | null },
+): (Release & { metadata: ReleaseMetadata }) | null {
+  for (const release of releases) {
+    if (!isRecordedRelease(release)) continue
+    if (release.env !== identity.env) continue
+    if (release.metadata.branch !== identity.branch) continue
+    // Manual records (ctxId null) bind no spec run; they cannot prove
+    // the current spec was released.
+    if (release.metadata.ctxId !== identity.ctxId) continue
+    // Same-spec renewal supersedes: an active newer run (or a different
+    // accepted revision) makes the prior record historical.
+    // Exact nullable equality: undefined = legacy caller, no constraint;
+    // explicit null (uncommitted accepted result) must match exactly.
+    if (identity.runId !== undefined && (release.metadata.runId ?? null) !== identity.runId) continue
+    if (identity.commitSha !== undefined && (release.metadata.commit?.sha ?? null) !== identity.commitSha) continue
+    return release
+  }
+  return null
+}
 
 const recordId = (seed: string) => {
   let hash = 0x811c9dc5
@@ -130,6 +158,7 @@ export function createReleaseRecord(input: {
       project: input.project,
       branch: input.branch,
       ctxId: input.result?.ctxId ?? null,
+      runId: input.result?.schemaVersion === 3 ? input.result.run.runId : null,
       commit: input.result?.commit
         ? { sha: input.result.commit.sha, branch: input.result.commit.branch ?? null }
         : null,
@@ -298,7 +327,7 @@ const isSha = (v: unknown): v is string =>
  * A Repo matched claim without commit/ctx, a Simulated claim carrying
  * a run, or a preview label without its status/timestamp is rejected —
  * partial metadata must not mint an evidence-backed record. */
-export function validateReleaseMetadata(value: unknown): boolean {
+export function validateReleaseMetadata(value: unknown): boolean { // runId optional for legacy records
   if (!isRecord(value) || value.source !== 'evidence') return false
   if (
     typeof value.id !== 'string' || !value.id ||
@@ -308,6 +337,7 @@ export function validateReleaseMetadata(value: unknown): boolean {
     !isIso(value.recordedAt)
   )
     return false
+  if (value.runId !== undefined && value.runId !== null && (typeof value.runId !== 'string' || !value.runId)) return false
   const label = value.evidenceLabel
   if (!['Simulated', 'Agent reported', 'Repo matched'].includes(label as string))
     return false
@@ -327,6 +357,7 @@ export function validateReleaseMetadata(value: unknown): boolean {
   } else {
     // Simulated = manual record: no run identity may be claimed.
     if (value.ctxId !== null || value.commit !== null) return false
+    if (value.runId !== undefined && value.runId !== null) return false
     if (value.agent !== null || value.resultStatus !== null) return false
     if (value.repoMatchRequired !== false) return false
   }

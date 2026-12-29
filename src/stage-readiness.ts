@@ -12,7 +12,10 @@ export function completedStages(input: {
   const done = new Set(input.approved)
   if (input.buildDone) done.add(3)
   if (input.testsDone) done.add(4)
+  // Stage 5 completion is derived solely from current release
+  // identity; a persisted approved[5] from another env/run is history.
   if (input.releaseCurrent) done.add(5)
+  else done.delete(5)
   for (const stale of input.staleStages) done.delete(stale)
   return done
 }

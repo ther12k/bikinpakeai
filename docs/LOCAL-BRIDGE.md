@@ -133,7 +133,7 @@ Start bridge → pair → bind repo → show branch → show HEAD
   Handoff files are transport, like the result file: excluded from
   dirty/changed-files/diff so writing one cannot dirty the evidence
   pin.
-- Locally verified runner (PR #19, separate capability): the operator
+- Selected-command locally verified runner (PR #19, separate capability; one selected command only, other required checks not established): the operator
   allowlists exact argv commands at startup
   (`--verify-command '["bun","test","tests/"]'`, repeatable, max 8)
   and explicitly acknowledges trusted-code-only execution with

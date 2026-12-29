@@ -896,3 +896,57 @@ export function validateHandoff(value: unknown): Validation<Handoff> {
     ? { ok: false, errors }
     : { ok: true, value: root as unknown as Handoff }
 }
+
+/** A result may only answer the handoff it was produced for. Matching
+ * task ids prove nothing: v3 pairs echo the exact run binding, legacy
+ * v1 pairs share ctxId+project, v1/v3 mixes are refused. Canonical
+ * decision shared by app, CLI, and MCP. */
+export function validatePair(handoff: Handoff, result: Result): string[] {
+  const errors: string[] = []
+  if (handoff.schemaVersion !== result.schemaVersion)
+    errors.push(
+      `schema version mismatch: handoff v${handoff.schemaVersion} with result v${result.schemaVersion}`,
+    )
+  if (result.ctxId !== handoff.ctxId)
+    errors.push(
+      `ctxId mismatch: result answers ${result.ctxId}, handoff is ${handoff.ctxId} (stale or foreign result)`,
+    )
+  if (result.project.name !== handoff.project.name)
+    errors.push(
+      `project mismatch: result is for "${result.project.name}", handoff is "${handoff.project.name}"`,
+    )
+  if (handoff.schemaVersion === 3 && result.schemaVersion === 3) {
+    for (const field of ['runId', 'specDigest', 'handoffDigest', 'baseCommit'] as const)
+      if (result.run[field] !== handoff.run[field])
+        errors.push(
+          `run.${field} mismatch: result answers ${String(result.run[field])}, handoff run is ${String(handoff.run[field])} (stale result from a prior export)`,
+        )
+  }
+  return errors
+}
+
+export type PairBinding = {
+  status: 'current' | 'stale' | 'unpaired' | 'invalid'
+  errors: string[]
+}
+
+/** Classify a handoff/result pair. Only `current` may present the
+ * result status as answering the present handoff; stale is history,
+ * unpaired has no counterpart, invalid failed validation/refusal. */
+export function classifyPair(input: {
+  handoff: Handoff | null
+  result: Result | null
+  invalidErrors?: string[]
+}): PairBinding {
+  if (input.invalidErrors?.length)
+    return { status: 'invalid', errors: input.invalidErrors }
+  if (!input.handoff || !input.result)
+    return {
+      status: 'unpaired',
+      errors: [!input.handoff ? 'no handoff to pair with' : 'no result answers this handoff yet'],
+    }
+  const errors = validatePair(input.handoff, input.result)
+  return errors.length
+    ? { status: 'stale', errors }
+    : { status: 'current', errors: [] }
+}

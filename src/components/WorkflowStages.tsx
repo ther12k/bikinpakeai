@@ -579,8 +579,9 @@ export function DevelopmentWorkspace({
           <div className="section-eyebrow section-gap">REPOSITORY</div>
           <div className="repo-link">
             <Github size={16} />
-            <strong>studio/{project.toLowerCase().replace(/\s/g, '-')}</strong>
+            <strong>Repository not observed</strong>
           </div>
+          <p className="handoff-note">Suggested slug only: studio/{project.toLowerCase().replace(/\s/g, '-')} — not a connected repository.</p>
           <div className="repo-branch">
             <GitBranch size={14} />
             {branch}
@@ -1396,7 +1397,7 @@ export function TestingWorkspace({
                   Local verification:{' '}
                   <strong>
                     {bridge.localVerification.verified
-                      ? 'Locally verified'
+                      ? 'Selected command locally verified'
                       : `not verified — ${bridge.localVerification.reason ?? bridge.verification.outcome}`}
                   </strong>
                   {` · ${bridge.verification.argv.join(' ')} · exit ${bridge.verification.exitCode ?? '—'} at ${bridge.verification.head.slice(0, 7)} (bridge-run, bound to this run)`}
@@ -2119,14 +2120,12 @@ export function DeployWorkspace({
         <section className="panel">
           <div className="panel-heading">
             <GitBranch size={15} />
-            <h2>Connected repository</h2>
+            <h2>Repository</h2>
           </div>
           <div className="workflow-padding">
             <div className="repo-link">
               <Github size={16} />
-              <strong>
-                studio/{project.toLowerCase().replace(/\s/g, '-')}
-              </strong>
+              <strong>Repository not observed</strong>
             </div>
             <div className="repo-branch">
               <GitBranch size={13} />

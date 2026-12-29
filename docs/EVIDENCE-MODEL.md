@@ -29,7 +29,7 @@ logic can depend on it.
 | **Simulated** | Demonstration data | Built-in sample/mock state |
 | **Agent reported** | Valid imported result, not independently checked | Manual import or bridge-detected result that passes contract validation |
 | **Repo matched** | Local repository state independently matches the reported revision/changes | Bridge observes HEAD/branch/changed files consistent with `headCommit` and reported files |
-| **Locally verified** | Required checks independently executed against the relevant revision | User-approved verification run (bridge or workspace) on the matched revision |
+| **Locally verified** | A selected operator-allowlisted command independently executed against the relevant revision; other required checks are not established by that one command | User-approved selected-command verification run on the matched revision |
 
 Rules:
 
@@ -179,8 +179,11 @@ single imported-result slot migrates as one historical run.
   required checks are shown as missing, not omitted.
 - Each verification row records: name, command (as reported), status,
   output excerpt, evidence label, and the revision it applies to.
-- **Locally verified** requires executing the required checks against
+- **Locally verified** (shown in the UI as "Selected command locally
+  verified") covers only the one selected command that ran against
   the matched revision through a user-approved, allowlisted mechanism.
+  It does not establish that every required check (typecheck, unit
+  tests, build) ran; missing required checks stay missing.
   Commands from result/task files are never executed automatically.
   PR #12's bridge HTTP probe of the user-confirmed loopback preview
   URL is transport-only: it proves something answered, not that the
