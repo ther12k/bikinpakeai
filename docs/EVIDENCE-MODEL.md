@@ -57,7 +57,7 @@ only while that pin still describes the connected repository.
   or a working-tree change that alters the matched file set
   **downgrades the displayed label to Agent reported** (with "repo
   match stale — reconnect to re-check" shown). The historical match
-  record is kept in run history; it just stops being current evidence.
+  record stops being current evidence (see the latest-slot limit below).
 - Release readiness re-evaluates the pin at gate time: a run matched
   against an old HEAD does not satisfy a Repo-matched gate for a newer
   HEAD, and vice versa. Reconnecting and re-observing the same
@@ -87,8 +87,8 @@ identity, and the result echoes them plus `headCommit`. Import checks the
 spec digest always and the exact exported run when known, so a stale
 or replayed result cannot satisfy the current run. Currency is also
 checked at use time: exporting a newer run of the same spec
-supersedes the accepted result and its pin immediately (history, not
-evidence), a legacy v1 result cannot satisfy an active v3 run, and
+supersedes the accepted result and its pin immediately (displaced, not
+evidence and not archived — latest-slot limit below), a legacy v1 result cannot satisfy an active v3 run, and
 with an active run but no result yet, manual checks + simulation
 cannot pass Development/Testing/readiness.
 Repo matching for v3 requires `headCommit` to match observed HEAD,
@@ -162,14 +162,20 @@ detected/imported → validated → (repo matched?) → reviewed by user
   (M1 behavior, keep). Expired runs block readiness; simulation cannot
   clear them.
 - **Superseded**: a newer accepted run for the same spec replaces an
-  older one; the older run stays in history, labeled superseded.
-  Arrival order never silently overwrites an accepted run — the user
-  reviews "New result available" first.
+  older one as current evidence. Arrival order never silently
+  overwrites an accepted run — the user reviews "New result
+  available" first. (Retention limit below: the replaced run is not
+  archived.)
 - **Accepted**: user action (or explicit auto-accept setting, off by
   default) that makes the run the workspace's current evidence.
 
-Run history is stored per project (schema v2 `runs` store); M1's
-single imported-result slot migrates as one historical run.
+**Current implementation (honest limit):** there is no run-history
+archive yet. Each project keeps a single latest imported-result slot
+(schema v2 `runs` store, one value keyed by project id, overwritten
+on each save); a superseded/expired older run is displaced, not
+retained or labeled in a history list. Release records, by contrast,
+are a real retained list. A multi-run archive is future work; until
+it ships, do not claim run history.
 
 ## Verification evidence
 

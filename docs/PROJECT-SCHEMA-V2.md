@@ -68,7 +68,7 @@ Conceptual IndexedDB stores:
 | `projects` | Stable identity and metadata |
 | `specs` | Approved specification revisions |
 | `workspace` | Current editable state |
-| `runs` | Execution history and results (EVIDENCE-MODEL.md) |
+| `runs` | Latest imported result only, one slot per project — not a run-history archive (EVIDENCE-MODEL.md) |
 | `repoBindings` | Local repository association (bridge) |
 | `evidence` | Verification records and artifact references |
 
