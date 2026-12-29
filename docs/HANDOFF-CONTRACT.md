@@ -66,6 +66,12 @@ Rules:
 - A result can only report task IDs from that handoff's board and
   implementation checklist. App import, CLI pair validation, and MCP
   binding reject unknown IDs even when every echoed binding field matches.
+  Board and implementation IDs must be unique across both lists; a
+  board task cannot claim an implementation checkbox by sharing its ID.
+- Restoring a project backup preserves the original result as history.
+  Before it can count as current evidence, the workspace rechecks task
+  IDs and the complete active export binding, including the handoff digest
+  and explicit base commit. A failed recheck cannot establish readiness.
 - `headCommit` is null exactly when `commit` is null, and equals
   `commit.sha` when both are present. `baseCommit`/`headCommit` are
   7–40 hex chars or explicit `null` — omitting them is invalid.

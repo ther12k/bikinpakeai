@@ -23,6 +23,17 @@ import {
   type StorageLike,
 } from '../src/project-snapshot'
 import { projectKey } from '../src/storage-keys'
+import { activeExportedRun, buildHandoff, exportedRunRecordOf, specIdentityOf, validateHandoff, type HandoffInput, type ResultV3 } from '../src/handoff-contract'
+import { taskNames } from '../src/components/WorkflowStages'
+import { generatePlanTasks, type BoardTask } from '../src/planning'
+import {
+  applyResultImport, buildTestsDone, currentResult, effectiveTaskSources,
+  implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf,
+  type ImportedResult, type TaskSourceRecord,
+} from '../src/result-import'
+import type { ExportedRunRecord } from '../src/run-contract'
+import { deployReadiness } from '../src/stage-readiness'
+import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 
 class MemoryStorage implements StorageLike {
   private map = new Map<string, string>()
@@ -150,6 +161,112 @@ test('snapshot v2 round-trip: private keeps env, shareable strips secrets + glob
   const restored = await fresh.load(summary.projectId)
   expect(restored!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
 })
+
+const restoredResultCases: {
+  label: string
+  error?: string
+  change?: (result: ResultV3) => void
+  collision?: boolean
+  omitExport?: boolean
+}[] = [
+  { label: 'exact export and known tasks' },
+  {
+    label: 'unknown implementation task', error: 'unknown task id "impl-99"',
+    change: (result) => result.tasks.push({ id: 'impl-99', status: 'done' }),
+  },
+  {
+    label: 'unknown task with no active export', error: 'unknown task id "impl-99"', omitExport: true,
+    change: (result) => result.tasks.push({ id: 'impl-99', status: 'done' }),
+  },
+  {
+    label: 'foreign handoff digest for the same spec and run', error: 'handoffDigest mismatch',
+    change: (result) => { result.run.handoffDigest = `sha256:${'b'.repeat(64)}` },
+  },
+  {
+    label: 'reported base when the active export recorded null', error: 'baseCommit mismatch',
+    change: (result) => { result.run.baseCommit = 'a'.repeat(40) },
+  },
+  { label: 'board/checklist ID collision', error: 'duplicate task id "impl-01"', collision: true },
+]
+
+for (const { label, error, change, collision, omitExport } of restoredResultCases) {
+  test(`backup restore and direct import agree on result currency: ${label}`, async () => {
+    const { project, template, agent, plan, branch, screens, settings, stack } = approvedIntentInput
+    const [generated] = generatePlanTasks(plan, [], project, template)
+    const boardTasks = [{ ...generated, id: collision ? 'impl-01' : 'board-1' }]
+    const implementationTasks = taskNames.map((name) => ({ name, done: false }))
+    const handoff = buildHandoff({ ...approvedIntentInput, boardTasks, implementationTasks })
+    expect(validateHandoff(handoff).ok).toBe(!collision)
+    const result = resultForHandoff(handoff)
+    if (collision) result.tasks = [{ id: 'impl-01', status: 'done' }]
+    change?.(result)
+    const exportedRun = omitExport ? null : exportedRunRecordOf(handoff)
+    const direct = applyResultImport({
+      text: JSON.stringify(result), projectName: project,
+      expectedCtxId: handoff.ctxId, expectedSpecDigest: handoff.run.specDigest,
+      expectedRunId: exportedRun?.runId, expectedHandoffDigest: exportedRun?.handoffDigest,
+      expectedBaseCommit: exportedRun?.baseCommit,
+      boardTaskIds: boardTasks.map(({ id }) => id), implementation: taskNames.map(() => false),
+    })
+    if (error) expect(direct).toMatchObject({ ok: false, errors: [expect.stringContaining(error)] })
+    else expect(direct).toMatchObject({ ok: true, value: { implementation: taskNames.map(() => true) } })
+
+    const sourceStorage = new MemoryStorage()
+    const sourceStore = newStore()
+    seedV1(sourceStorage, project)
+    await migrateV1Projects(sourceStorage, sourceStore)
+    const [summary] = await sourceStore.list()
+    const backup = await sourceStore.export(summary.projectId, 'private-backup')
+    const imported = { ...result, importedAt: handoff.exportedAt }
+    const cache = new MemoryStorage()
+    const restored = parseSnapshotV2(JSON.stringify({
+      ...backup, project: { ...backup.project, template },
+      globals: { ...backup.globals, 'coding-agent': agent, 'tech-stack': stack },
+      state: {
+        ...backup.state, 'product-plan': plan, 'task-board': boardTasks, branch,
+        screens, design: settings, 'handoff-run': exportedRun,
+        'imported-result': imported, tasks: taskNames.map(() => true), 'evidence-strict': null, 'evidence-pin': null,
+        'task-sources': { ctxId: handoff.ctxId, resultKey: resultAttestationKey(imported), sources: taskNames.map(() => 'agent') },
+        preflight: { Production: [true, true, true, true, true] },
+      },
+    }))
+    expect((await importV2CrossStore(cache, newStore(), restored)).status).toBe('imported')
+    const cached = <Value>(key: string, global = false): Value =>
+      JSON.parse(cache.getItem(`studio-v1:${global ? key : projectKey(key, project)}`)!)
+    const embedded = cached<ImportedResult>('imported-result')
+    const savedRun = cached<ExportedRunRecord | null>('handoff-run')
+    expect(embedded).toEqual(imported)
+    const restoredBoard = cached<BoardTask[]>('task-board')
+    const { ctxId, specDigest } = specIdentityOf({
+      project, template: restored.project.template,
+      agent: cached('coding-agent', true), stack: cached('tech-stack', true), branch: cached('branch'),
+      plan: cached('product-plan'), boardTasks: restoredBoard, implementationTasks,
+      screens: cached<HandoffInput['screens']>('screens'), settings: cached('design'),
+    })
+    expect(ctxId).toBe(handoff.ctxId)
+    expect(specDigest).toBe(handoff.run.specDigest)
+    const activeRun = activeExportedRun(savedRun, ctxId, specDigest)
+    expect(activeRun).toEqual(exportedRun)
+    const scope = resultScopeOf(project, restoredBoard.map(({ id }) => id), implementationTasks.length)
+    const current = currentResult(embedded, ctxId, activeRun, specDigest, scope)
+    expect(current).toEqual(error ? null : embedded)
+    if (error) expect(resultExpiryMessage(embedded, ctxId, activeRun, specDigest, scope)).toContain(error)
+    const taskSources = effectiveTaskSources(
+      cached<TaskSourceRecord>('task-sources'), ctxId, resultAttestationKey(current),
+      new Set(current?.tasks.filter(({ status }) => status === 'done').map(({ id }) => id)),
+    )
+    const implementation = implementationCompletion(cached<boolean[]>('tasks'), taskSources, implementationTasks.length)
+    expect(implementation.agentReported).toBe(error ? 0 : implementationTasks.length)
+    const evidence = buildTestsDone({
+      imported: embedded, currentCtxId: ctxId, currentSpecDigest: specDigest, scope, activeRun,
+      implementationComplete: implementation.complete,
+    })
+    expect(evidence).toMatchObject({ buildDone: !error, testsDone: !error })
+    expect(deployReadiness({
+      ...evidence, designApproved: true, checks: cached<{ Production: boolean[] }>('preflight').Production,
+    }).ready).toBe(!error)
+  })
+}
 
 test('shareable snapshot smuggling secrets is rejected on import', async () => {
   const storage = new MemoryStorage()

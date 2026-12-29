@@ -68,8 +68,8 @@ import {
   implTaskId,
   establishedTaskDone,
   implementationCompletion,
-  isResultExpired,
   resultExpiryMessage,
+  resultScopeOf,
   runBadge,
   runBindingLabel,
   type AppliedResult,
@@ -252,11 +252,13 @@ export function DevelopmentWorkspace({
       ? 'Luna worker usage may cost money; no deploy is authorized.'
       : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
   }
-  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId)
   const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId, currentSpec.specDigest)
-  const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest)
+  const resultScope = resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length)
+  const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest, resultScope)
+  const resultExpired = importedResult !== null && accepted === null
+  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && accepted?.schemaVersion === 3 && accepted.run.runId === execConfirmation.runId)
   const expiryMessage = resultExpiryMessage(
-    importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest,
+    importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest, resultScope,
   )
   const badge =
     bridge.label.label === 'Repo matched' && !resultExpired
@@ -271,7 +273,7 @@ export function DevelopmentWorkspace({
           }
         : runBadge(importedResult)
   const taskStatuses = Object.fromEntries(
-    (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
+    (accepted?.tasks ?? []).map((t) => [t.id, t.status]),
   )
   const artifactContent = template === 'clinic' ? clinicArtifactContent : {
     'frontend/': 'Application screens\n\nSee the Design workspace for the current screen list.',
@@ -297,10 +299,10 @@ export function DevelopmentWorkspace({
   // accepted/imported. Further copy/download/write needs a new
   // confirmation, which mints a fresh run ID (never same ID, new digest).
   useEffect(() => {
-    if (execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId) {
+    if (execConfirmation && accepted?.schemaVersion === 3 && accepted.run.runId === execConfirmation.runId) {
       setExecConfirmation(null); setWritePreview(null); setReservedRunId(newRunId())
     }
-  }, [importedResult, execConfirmation])
+  }, [accepted, execConfirmation])
   useEffect(() => {
     mounted.current = true
     const guard = exportGuard.current
@@ -314,7 +316,6 @@ export function DevelopmentWorkspace({
     // reuse the outstanding stored run — same runId + handoffDigest —
     // instead of minting conflicting runs (Gemini P3). Re-export after
     // a result for the stored run was accepted mints a fresh run.
-    const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest)
     const handoff = buildHandoffForExport(
       {
         project,
@@ -782,7 +783,7 @@ export function DevelopmentWorkspace({
             <p className="handoff-note" role="status">
               {resultExpired ? 'Expired result (history)' : 'Agent-reported result attached'}: {importedResult.agent.name} ·{' '}
               {importedResult.status} · {importedResult.ctxId} ·{' '}
-              {runBindingLabel(importedResult, activeRun)}
+              {resultExpired ? 'history only' : runBindingLabel(importedResult, activeRun)}
               {importedResult.commit
                 ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
                 : ' · no commit'}
@@ -799,7 +800,7 @@ export function DevelopmentWorkspace({
             </p>
           )}
           {activeRun &&
-            !currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest) &&
+            !accepted &&
             !expiryMessage && (
               <p className="handoff-note import-error" role="alert">
                 Run {shortRunId(activeRun.runId)} is exported but no
@@ -819,7 +820,7 @@ export function DevelopmentWorkspace({
               {importError}
             </p>
           )}
-          <BridgePanel bridge={bridge} importedResult={importedResult} notify={notify} />
+          <BridgePanel bridge={bridge} importedResult={accepted} notify={notify} />
           <div className="section-eyebrow section-gap">TECH STACK</div>
           <dl className="stack-list">
             {stack.map((s, i) => (

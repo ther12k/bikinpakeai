@@ -11,6 +11,7 @@ import {
   runProvenanceOf,
   type Result,
   type ResultTaskStatus,
+  type ResultV3,
   type Validation,
 } from './handoff-contract'
 import {
@@ -49,6 +50,39 @@ export type AppliedResult = {
   taskStatuses: Record<string, ResultTaskStatus>
   /** Testing rows strictly from the result's verification log. */
   testingRows: TestingRow[]
+}
+
+export type ResultScope = { projectName: string; taskIds: readonly string[] }
+
+export const resultScopeOf = (
+  projectName: string,
+  boardTaskIds: readonly string[],
+  implementationCount: number,
+): ResultScope => ({
+  projectName,
+  taskIds: [...boardTaskIds, ...Array.from({ length: implementationCount }, (_, index) => implTaskId(index))],
+})
+
+function resultScopeErrors(result: Result, scope: ResultScope): string[] {
+  const errors = resultTaskMembershipErrors(result, scope.taskIds)
+  if (result.project.name !== scope.projectName)
+    errors.unshift(`project mismatch: result is for "${result.project.name}", current project is "${scope.projectName}".`)
+  return errors
+}
+
+type ExpectedRunBinding = Partial<Pick<ExportedRunRecord, 'specDigest' | 'runId' | 'handoffDigest' | 'baseCommit'>>
+
+function resultRunBindingErrors(run: ResultV3['run'], expected: ExpectedRunBinding): string[] {
+  const errors: string[] = []
+  if (expected.specDigest && run.specDigest !== expected.specDigest)
+    errors.push(`specDigest mismatch: result answers spec ${run.specDigest}, current spec is ${expected.specDigest}. Export a fresh handoff and run the agent against it.`)
+  if (expected.runId && run.runId !== expected.runId)
+    errors.push(`runId mismatch: result answers run ${run.runId}, last exported run is ${expected.runId}. A stale or replayed result cannot satisfy the current run.`)
+  if (expected.handoffDigest && run.handoffDigest !== expected.handoffDigest)
+    errors.push(`handoffDigest mismatch: result answers handoff ${run.handoffDigest}, last exported handoff is ${expected.handoffDigest}.`)
+  if (expected.baseCommit !== undefined && !sameNullableCommit(run.baseCommit, expected.baseCommit))
+    errors.push(`baseCommit mismatch: result echoes base ${run.baseCommit ?? 'null'}, last exported run started from ${expected.baseCommit ?? 'null'}. A result for a different base cannot satisfy the current run.`)
+  return errors
 }
 
 /**
@@ -94,42 +128,16 @@ export function applyResultImport(input: {
       `ctxId mismatch: result answers ${result.ctxId}, current handoff is ${input.expectedCtxId}. Export a fresh handoff and run the agent against it.`,
     )
   if (result.schemaVersion === 3) {
-    if (
-      input.expectedSpecDigest &&
-      result.run.specDigest !== input.expectedSpecDigest
-    )
-      errors.push(
-        `specDigest mismatch: result answers spec ${result.run.specDigest}, current spec is ${input.expectedSpecDigest}. Export a fresh handoff and run the agent against it.`,
-      )
-    if (input.expectedRunId && result.run.runId !== input.expectedRunId)
-      errors.push(
-        `runId mismatch: result answers run ${result.run.runId}, last exported run is ${input.expectedRunId}. A stale or replayed result cannot satisfy the current run.`,
-      )
-    if (
-      input.expectedHandoffDigest &&
-      result.run.handoffDigest !== input.expectedHandoffDigest
-    )
-      errors.push(
-        `handoffDigest mismatch: result answers handoff ${result.run.handoffDigest}, last exported handoff is ${input.expectedHandoffDigest}.`,
-      )
-    if (
-      input.expectedBaseCommit !== undefined &&
-      !sameNullableCommit(result.run.baseCommit, input.expectedBaseCommit)
-    )
-      errors.push(
-        `baseCommit mismatch: result echoes base ${result.run.baseCommit ?? 'null'}, last exported run started from ${input.expectedBaseCommit ?? 'null'}. A result for a different base cannot satisfy the current run.`,
-      )
+    errors.push(...resultRunBindingErrors(result.run, {
+      specDigest: input.expectedSpecDigest,
+      runId: input.expectedRunId,
+      handoffDigest: input.expectedHandoffDigest,
+      baseCommit: input.expectedBaseCommit,
+    }))
   } else if (input.expectedSpecDigest) {
     errors.push('Legacy v1 result does not bind approved intent. Export a fresh handoff and import its v3 result.')
   }
-  if (result.project.name !== input.projectName)
-    errors.push(
-      `project mismatch: result is for "${result.project.name}", current project is "${input.projectName}".`,
-    )
-  errors.push(...resultTaskMembershipErrors(result, [
-    ...input.boardTaskIds,
-    ...input.implementation.map((_, i) => implTaskId(i)),
-  ]))
+  errors.push(...resultScopeErrors(result, resultScopeOf(input.projectName, input.boardTaskIds, input.implementation.length)))
   if (errors.length) return { ok: false, errors }
 
   const taskStatuses: Record<string, ResultTaskStatus> = {}
@@ -164,12 +172,14 @@ export function applyResultImport(input: {
  * evidence. Callers pass the persisted record only while it matches
  * the current spec ctx (see activeExportedRun); a record for another
  * ctx is ignored here too, defensively. */
-export type ActiveRun = Pick<ExportedRunRecord, 'ctxId' | 'runId'> | null
+export type ActiveRun = ExportedRunRecord | null
 
 export type ResultExpiry =
   | 'spec-changed'
   | 'superseded-run'
   | 'legacy-no-run-binding'
+  | 'run-binding-mismatch'
+  | 'result-scope-mismatch'
 
 /**
  * Why an accepted result no longer counts as current evidence, or null
@@ -185,6 +195,9 @@ export type ResultExpiry =
  *   readiness until the new run's result is accepted.
  * - legacy-no-run-binding: a legacy v1 result while a v3 run is
  *   active. Readable, but it cannot satisfy the active run.
+ * - run-binding-mismatch / result-scope-mismatch: restored evidence
+ *   does not answer the active export or belongs to a different task
+ *   namespace/project. Snapshot shape validation alone cannot prove this.
  * When the current spec digest is known, a matching ctxId alone is not
  * enough, including on reload without an active export record.
  */
@@ -193,15 +206,19 @@ export function resultExpiry(
   currentCtxId: string,
   activeRun?: ActiveRun,
   currentSpecDigest?: string,
+  scope?: ResultScope,
 ): ResultExpiry | null {
   if (!imported) return null
   if (imported.ctxId !== currentCtxId) return 'spec-changed'
   if (currentSpecDigest && imported.schemaVersion !== 3) return 'legacy-no-run-binding'
   if (currentSpecDigest && imported.schemaVersion === 3 && imported.run.specDigest !== currentSpecDigest)
     return 'spec-changed'
-  if (!activeRun || activeRun.ctxId !== currentCtxId) return null
-  if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
-  if (imported.run.runId !== activeRun.runId) return 'superseded-run'
+  if (activeRun?.ctxId === currentCtxId) {
+    if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
+    if (imported.run.runId !== activeRun.runId) return 'superseded-run'
+    if (resultRunBindingErrors(imported.run, activeRun).length) return 'run-binding-mismatch'
+  }
+  if (scope && resultScopeErrors(imported, scope).length) return 'result-scope-mismatch'
   return null
 }
 
@@ -210,7 +227,8 @@ export const isResultExpired = (
   currentCtxId: string,
   activeRun?: ActiveRun,
   currentSpecDigest?: string,
-) => resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest) !== null
+  scope?: ResultScope,
+) => resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest, scope) !== null
 
 /** The result that may be used as current evidence right now, or null
  * when the accepted result is expired/superseded history. Readiness,
@@ -220,8 +238,9 @@ export const currentResult = (
   currentCtxId: string,
   activeRun?: ActiveRun,
   currentSpecDigest?: string,
+  scope?: ResultScope,
 ): ImportedResult | null =>
-  imported && !isResultExpired(imported, currentCtxId, activeRun, currentSpecDigest)
+  imported && !isResultExpired(imported, currentCtxId, activeRun, currentSpecDigest, scope)
     ? imported
     : null
 
@@ -232,13 +251,18 @@ export function resultExpiryMessage(
   currentCtxId: string,
   activeRun?: ActiveRun,
   currentSpecDigest?: string,
+  scope?: ResultScope,
 ): string | null {
-  const expiry = resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest)
+  const expiry = resultExpiry(imported, currentCtxId, activeRun, currentSpecDigest, scope)
   if (!imported || !expiry) return null
   if (expiry === 'spec-changed')
     return `Imported result ${imported.ctxId} is expired for the current spec (${currentCtxId}) — it cannot pass Development, Testing, or readiness. Export a fresh handoff and import its result.`
   if (expiry === 'legacy-no-run-binding')
     return `Legacy v1 result has no run binding and cannot satisfy ${activeRun ? `the active run ${shortRunId(activeRun.runId)}` : 'the current spec'} — it is history only and cannot pass Development, Testing, or readiness. Import a fresh v3 result.`
+  if (expiry === 'run-binding-mismatch' && imported.schemaVersion === 3 && activeRun)
+    return `Imported result does not match the active handoff and is history only. ${resultRunBindingErrors(imported.run, activeRun).join(' ')}`
+  if (expiry === 'result-scope-mismatch' && scope)
+    return `Imported result does not match this workspace and is history only. ${resultScopeErrors(imported, scope).join(' ')}`
   const answered =
     imported.schemaVersion === 3 ? shortRunId(imported.run.runId) : 'an earlier run'
   return `Result for ${answered} is superseded history: a newer run (${activeRun ? shortRunId(activeRun.runId) : ''}) was exported for the same spec. It cannot pass Development, Testing, or readiness until the new run's result is accepted.`
@@ -418,6 +442,7 @@ export function buildTestsDone(input: {
   imported: ImportedResult | null
   currentCtxId: string
   currentSpecDigest?: string
+  scope?: ResultScope
   activeRun?: ActiveRun
   /** Every implementation item agent-reported or manually attested
    *  (see implementationCompletion); simulated checks excluded. */
@@ -438,19 +463,15 @@ export function buildTestsDone(input: {
     input.activeRun && input.activeRun.ctxId === input.currentCtxId
       ? input.activeRun
       : null
-  const current = currentResult(
-    input.imported,
-    input.currentCtxId,
-    input.activeRun,
-    input.currentSpecDigest,
-  )
-  const awaitingActiveRunResult = Boolean(active) && !current
   const expired = isResultExpired(
     input.imported,
     input.currentCtxId,
     input.activeRun,
     input.currentSpecDigest,
+    input.scope,
   )
+  const current = expired ? null : input.imported
+  const awaitingActiveRunResult = Boolean(active) && !current
   // A current result with unfinished (blocked/in-progress) tasks
   // holds Build too, even if every implementation item is attested:
   // the board task the agent left blocked is not done.

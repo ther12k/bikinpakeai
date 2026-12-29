@@ -7,6 +7,7 @@
 import {
   isResultExpired,
   type ImportedResult,
+  type ResultScope,
 } from './result-import'
 import {
   commitMatchesHead,
@@ -761,12 +762,13 @@ export function evidenceLabel(input: {
   pin: EvidencePin | null
   currentCtxId?: string
   currentSpecDigest?: string
+  resultScope?: ResultScope
   activeRun?: ExportedRunRecord | null
 }): EvidenceAssessment {
   if (!input.result)
     return { label: 'Simulated', stale: false, binding: null, bindingNote: null }
   const ctxId = input.currentCtxId ?? input.activeRun?.ctxId ?? input.result.ctxId
-  const expired = isResultExpired(input.result, ctxId, input.activeRun, input.currentSpecDigest)
+  const expired = isResultExpired(input.result, ctxId, input.activeRun, input.currentSpecDigest, input.resultScope)
   if (
     !expired &&
     input.pin &&
@@ -933,7 +935,7 @@ export const strictRequired = (
 }
 
 /** The result answers the locally recorded export exactly (ctx +
- * runId + spec/handoff digests) — an operator-authorized execution,
+ * runId + spec/handoff digests + base) — an operator-authorized execution,
  * not merely a claimed identity. */
 export const answersExportedRun = (
   result: ImportedResult | null,
@@ -946,7 +948,8 @@ export const answersExportedRun = (
       result.ctxId === activeRun.ctxId &&
       result.run.runId === activeRun.runId &&
       result.run.specDigest === activeRun.specDigest &&
-      result.run.handoffDigest === activeRun.handoffDigest,
+      result.run.handoffDigest === activeRun.handoffDigest &&
+      sameNullableCommit(result.run.baseCommit, activeRun.baseCommit),
   )
 
 /**

@@ -19,7 +19,7 @@ import {
   type StrictEvidence,
 } from '../bridge-evidence'
 import { sameCommit, type ExportedRunRecord } from '../run-contract'
-import type { AppliedResult, ImportedResult } from '../result-import'
+import { currentResult, type AppliedResult, type ImportedResult, type ResultScope } from '../result-import'
 import type { Validation } from '../handoff-contract'
 import {
   compareChangedFiles,
@@ -197,7 +197,7 @@ function diffIdentityOk(
  * Token is memory-only: never stored, never in snapshots/exports. */
 export function useBridgeConnection(
   project: string,
-  importedResult: ImportedResult | null,
+  storedResult: ImportedResult | null,
   options?: {
     /** Same validation as manual import (ctx/project/task matching). */
     validateResult?: (text: string) => Validation<AppliedResult>
@@ -207,6 +207,7 @@ export function useBridgeConnection(
     /** Current spec ctx; expires a result/pin from another spec. */
     currentCtxId?: string
     currentSpecDigest?: string
+    resultScope?: ResultScope
     /** Active exported run for the current spec. Exporting a newer run
      * downgrades the previous result/pin at use time (Dot PR #16 P1)
      * and binds repo matching to the recorded base/repository (P2). */
@@ -217,6 +218,13 @@ export function useBridgeConnection(
     exportedRun?: ExportedRunRecord | null
   },
 ): BridgeConnection {
+  const importedResult = currentResult(
+    storedResult,
+    options?.currentCtxId ?? storedResult?.ctxId ?? '',
+    options?.activeRun,
+    options?.currentSpecDigest,
+    options?.resultScope,
+  )
   const [repo, setRepo] = useState<RepoState | null>(null)
   // Strict mode + pin persist per project (PR #10): the release gate
   // must survive reload and the v1->v2 store migration. No token here.
@@ -1077,11 +1085,12 @@ export function useBridgeConnection(
   )
 
   const label = evidenceLabel({
-    result: importedResult,
+    result: storedResult,
     repo,
     pin,
     currentCtxId: options?.currentCtxId,
     currentSpecDigest: options?.currentSpecDigest,
+    resultScope: options?.resultScope,
     activeRun: options?.activeRun ?? null,
   })
   return {

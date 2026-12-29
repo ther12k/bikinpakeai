@@ -84,7 +84,7 @@ import {
 } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, isResultExpired, resultAttestationKey, resultExpiryMessage, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
 import {
@@ -478,6 +478,7 @@ function Workspace({
   openCreatePage: () => void
 }) {
   const isSample = template === 'clinic'
+  const implementationTaskNames = isSample ? taskNames : blankTaskNames
   const [stage, setStage] = useStored(projectKey('stage-v2', project), 0)
   const [approved, setApproved] = useStored<number[]>(
     projectKey('approved-v2', project),
@@ -531,12 +532,12 @@ function Workspace({
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [storedTasks, setTasks] = useStored(
     projectKey('tasks', project),
-    taskNames.map((_, i) => isSample && i < 5),
+    implementationTaskNames.map((_, i) => isSample && i < 5),
   )
   // Normalize against the authoritative checklist: a short legacy
   // stored array must not shrink the completion denominator — missing
   // entries are unestablished (Astra PR #54 P1).
-  const tasks = taskNames.map((_, i) => Boolean(storedTasks[i]))
+  const tasks = implementationTaskNames.map((_, i) => Boolean(storedTasks[i]))
   // Completion provenance per implementation item (P1.2), bound to the
   // spec + result it was recorded against: agent-reported and manually
   // attested items establish completion only under that binding;
@@ -545,7 +546,7 @@ function Workspace({
     useStored<TaskSourceRecord | null>(projectKey('task-sources', project), {
       ctxId: '',
       resultKey: null,
-      sources: taskNames.map((_, i) =>
+      sources: implementationTaskNames.map((_, i) =>
         isSample && i < 5 ? 'simulated' : null,
       ),
     })
@@ -663,7 +664,7 @@ function Workspace({
     // done:false so no raw checkbox can leak into an exported claim.
     // The exported handoff derives done from established provenance
     // in DevelopmentWorkspace.
-    implementationTasks: (isSample ? taskNames : blankTaskNames).map(
+    implementationTasks: implementationTaskNames.map(
       (name) => ({ name, done: false }),
     ),
     screens,
@@ -675,9 +676,11 @@ function Workspace({
   // but Build/Testing/readiness/pin are held until B's result is
   // accepted, and a legacy v1 result cannot satisfy B (Dot P1).
   const storedRun = activeExportedRun(handoffRun, currentCtxId, currentSpec.specDigest)
-  const resultExpired = isResultExpired(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
-  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
-  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun, currentSpec.specDigest)
+  const boardTaskIds = boardTasks.map(({ id }) => id)
+  const resultScope = resultScopeOf(project, boardTaskIds, implementationTaskNames.length)
+  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun, currentSpec.specDigest, resultScope)
+  const resultExpired = importedResult !== null && currentImportedResult === null
+  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun, currentSpec.specDigest, resultScope)
   // Active v3 run with no matching result yet holds Build/Testing/
   // readiness: manual checklist + simulation only count when no run
   // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
@@ -695,7 +698,7 @@ function Workspace({
   const implCompletion = implementationCompletion(
     tasks,
     taskSources,
-    taskNames.length,
+    implementationTaskNames.length,
   )
   const manualCheckAttestations = manualAttestationsFor(
     manualCheckRecord,
@@ -706,6 +709,7 @@ function Workspace({
     imported: importedResult,
     currentCtxId,
     currentSpecDigest: currentSpec.specDigest,
+    scope: resultScope,
     activeRun: storedRun,
     implementationComplete: implCompletion.complete,
     manualCheckAttestations,
@@ -792,15 +796,16 @@ function Workspace({
         // Recorded base (incl. explicit null) must be echoed (P2).
         expectedBaseCommit: storedRun ? storedRun.baseCommit : undefined,
         projectName: project,
-        boardTaskIds: boardTasks.map((t) => t.id),
+        boardTaskIds,
         implementation: tasks,
       }),
     onAcceptResult: acceptResult,
     // A new export (new runId/base/repository) revalidates a pending
     // result too, and downgrades the previous result/pin at use time.
-    validationKey: `${currentSpec.specDigest}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
+    validationKey: `${currentSpec.specDigest}:${storedRun?.runId ?? ''}:${storedRun?.handoffDigest ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
     currentCtxId,
     currentSpecDigest: currentSpec.specDigest,
+    resultScope,
     activeRun: storedRun,
     // Raw recorded export, even while spec drift makes it inactive:
     // strict binding must distinguish outstanding from absent.

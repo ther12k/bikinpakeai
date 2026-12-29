@@ -952,10 +952,17 @@ export function resultTaskMembershipErrors(
   result: Pick<Result, 'tasks'>,
   knownTaskIds: Iterable<string>,
 ): string[] {
-  const known = new Set(knownTaskIds)
-  return result.tasks
-    .filter(({ id }) => !known.has(id))
-    .map(({ id }) => `unknown task id "${id}": not in this project's board or implementation checklist.`)
+  const errors: string[] = []
+  const known = new Set<string>()
+  for (const id of knownTaskIds) {
+    if (known.has(id))
+      errors.push(`duplicate task id "${id}": task ids must be unique across tasks and implementation.`)
+    known.add(id)
+  }
+  for (const { id } of result.tasks)
+    if (!known.has(id))
+      errors.push(`unknown task id "${id}": not in this project's board or implementation checklist.`)
+  return errors
 }
 
 /** Only an intent-bound v3 pair with matching run and task IDs may be current. */
