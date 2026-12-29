@@ -671,6 +671,8 @@ describe('Astra/Dot ff788b2 final-review regressions', () => {
     expect(classifyVerificationCommand('bun run test:e2e:install-deps')).toEqual([])
     expect(classifyVerificationCommand('bun test --pass-with-no-tests missing')).toEqual([])
     expect(classifyVerificationCommand('bun test tests/readiness-truth.test.ts')).toEqual(['unit'])
+    expect(classifyVerificationCommand('bun run test')).toEqual([])
+    expect(classifyVerificationCommand('bun run test tests/x.test.ts')).toEqual([])
     expect(
       classifyVerificationCommand('tsc --noEmit missing.ts\necho finished'),
     ).toEqual([])

@@ -170,7 +170,9 @@ function classifySegment(segment: string): RequiredCheckId | null {
         )
     )
       return null
-    if (exe === 'bun' && script === 'test') return 'unit'
+    // Bare `bun test` is the built-in runner; `bun run test` is an
+    // arbitrary package script (generic, establishes nothing).
+    if (exe === 'bun' && script === 'test' && args[0] !== 'run') return 'unit'
     if ((exe === 'bun' || exe === 'deno') && script === 'build') return 'build'
     if (script === 'build' || script.startsWith('build:')) return 'build'
     if (script === 'typecheck' || script === 'type-check') return 'typecheck'
