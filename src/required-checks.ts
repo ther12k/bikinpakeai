@@ -246,7 +246,7 @@ export function requiredCheckMatrix(
   const zeroTest = (row: VerificationRow) =>
     row.status === 'passed' &&
     typeof row.output === 'string' &&
-    /\b0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed)|0 tests? ran/i.test(
+    /\b0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed)|0 tests? ran|(?:^|\n)\s*#?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b/i.test(
       row.output,
     )
   verification = verification.map((row) =>

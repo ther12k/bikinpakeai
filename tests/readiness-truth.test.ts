@@ -598,5 +598,23 @@ describe('setup/discovery/zero-test classification (Dot+Astra delta)', () => {
     ])
     expect(matrix.satisfied).toBe(false)
     expect(matrix.unestablished).toEqual(['unit', 'ui'])
+    // Node TAP count-after-label empty summary (Dot delta2).
+    const tap = requiredCheckMatrix([
+      { command: 'bun run build', status: 'passed' },
+      { command: 'bunx tsc --noEmit', status: 'passed' },
+      {
+        command: 'node --test test/',
+        status: 'passed',
+        output: 'TAP version 13\n1..0\n# tests 0\n# pass 0\n# fail 0',
+      },
+      { command: 'bun run e2e', status: 'passed', output: '12 passed' },
+    ])
+    expect(tap.satisfied).toBe(false)
+    expect(tap.unestablished).toEqual(['unit'])
+    // Non-zero TAP summary still establishes unit.
+    const tapOk = requiredCheckMatrix([
+      { command: 'node --test test/', status: 'passed', output: '# tests 3\n# pass 3\n# fail 0' },
+    ])
+    expect(tapOk.checks.find((c) => c.id === 'unit')?.state).toBe('agent-passed')
   })
 })
