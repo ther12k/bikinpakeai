@@ -196,7 +196,11 @@ it ships, do not claim run history.
   implementation items, never establishes a required check, and a
   simulation-only project gets no affirmative release preflight.
   Checked items with no recorded provenance (legacy state) establish
-  nothing until re-attested.
+  nothing until re-attested. Implementation provenance is bound to
+  the spec + result it was recorded against — a previous run's claims
+  never establish unreported items in a new run — and shareable
+  snapshots strip manual attestations so a recipient re-attests
+  explicitly instead of inheriting "manually attested by you".
 - Each verification row records: name, command (as reported), status,
   output excerpt, evidence label, and the revision it applies to.
 - **Locally verified** (shown in the UI as "Selected command locally

@@ -67,6 +67,7 @@ import {
   applyResultImportAfterRead,
   currentResult,
   implTaskId,
+  establishedTaskDone,
   implementationCompletion,
   isResultExpired,
   resultExpiryMessage,
@@ -229,8 +230,10 @@ export function DevelopmentWorkspace({
   // handoff or mints a runId that would be discarded (Dot PR #16 P3).
   const specInput = {
     project, template, agent, branch, stack, plan, boardTasks,
+    // Exported done = established provenance only: simulated or
+    // unrecorded items export as not done (Astra PR #54 P2).
     implementationTasks: implementationTasks.map((name, i) => ({
-      name, done: Boolean(tasks[i]),
+      name, done: establishedTaskDone(tasks, taskSources)[i] ?? false,
     })),
     screens, settings,
   }
@@ -243,7 +246,7 @@ export function DevelopmentWorkspace({
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · status ${boardTasks.map((t)=>t.status).join(',')}/${tasks.map((t)=>t?'1':'0').join('')} · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
+    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · status ${boardTasks.map((t)=>t.status).join(',')}/${establishedTaskDone(tasks, taskSources).map((t)=>t?'1':'0').join('')} · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
     steps: normalizeSteps(execSteps),
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'

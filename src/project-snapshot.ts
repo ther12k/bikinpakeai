@@ -687,20 +687,29 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'preflight':
       if (!isBooleanArray(value)) fail(`${key} must be an array of booleans.`)
       break
-    case 'task-sources':
-      if (
-        !Array.isArray(value) ||
-        !value.every(
-          (v) =>
-            v === null ||
-            v === 'agent' ||
-            v === 'manual' ||
-            v === 'simulated' ||
-            v === 'unknown',
+    case 'task-sources': {
+      const sourceOk = (v: unknown) =>
+        v === null ||
+        v === 'agent' ||
+        v === 'manual' ||
+        v === 'simulated' ||
+        v === 'unknown'
+      // Current shape is a spec/result-bound record; a legacy bare
+      // array is accepted as unbound provenance (establishes nothing).
+      const ok =
+        value === null ||
+        (Array.isArray(value) && value.every(sourceOk)) ||
+        (isRecord(value) &&
+          typeof value.ctxId === 'string' &&
+          (value.resultKey === null || typeof value.resultKey === 'string') &&
+          Array.isArray(value.sources) &&
+          value.sources.every(sourceOk))
+      if (!ok)
+        fail(
+          `${key} must be null, a completion-source array, or { ctxId, resultKey, sources }.`,
         )
-      )
-        fail(`${key} must be an array of completion sources or nulls.`)
       break
+    }
     case 'manual-check-attestations': {
       if (value === null) break
       const checksOk =

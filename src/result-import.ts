@@ -250,9 +250,65 @@ export function resultExpiryMessage(
  */
 export type CompletionSource = 'agent' | 'manual' | 'simulated' | 'unknown' | null
 
+/**
+ * Persisted provenance, bound to the spec + result it was recorded
+ * against (Astra PR #54 P1): agent-reported items count only for the
+ * exact result that reported them, manual attestations only for the
+ * spec (and result, when made against one) they were made under.
+ * Provenance from a previous run/spec never establishes unreported
+ * items in a new one. Simulated/unknown labels pass through — they
+ * never establish anything either way.
+ */
+export type TaskSourceRecord = {
+  ctxId: string
+  resultKey: string | null
+  sources: CompletionSource[]
+}
+
+export function effectiveTaskSources(
+  record: TaskSourceRecord | CompletionSource[] | null | undefined,
+  ctxId: string,
+  resultKey: string | null,
+): CompletionSource[] {
+  // Legacy unbound array (pre-binding state): provenance was not
+  // recorded against any spec/result, so agent/manual claims in it
+  // establish nothing; simulated labels are kept for display.
+  if (!record || Array.isArray(record))
+    return (record ?? []).map((s) => (s === 'simulated' ? s : null))
+  return record.sources.map((source) => {
+    if (source === 'simulated' || source === 'unknown' || source === null)
+      return source
+    if (record.ctxId !== ctxId) return null
+    if (source === 'agent')
+      return record.resultKey !== null && record.resultKey === resultKey
+        ? source
+        : null
+    // Manual: made in manual mode (no result) for this spec, or
+    // against exactly the current result.
+    return record.resultKey === null || record.resultKey === resultKey
+      ? source
+      : null
+  })
+}
+
+/** Per-item established completion (agent/manual only), for handoff
+ *  export: simulated or unrecorded items export as not done. */
+export const establishedTaskDone = (
+  tasks: boolean[],
+  sources: CompletionSource[],
+): boolean[] =>
+  tasks.map(
+    (checked, i) =>
+      checked && (sources[i] === 'agent' || sources[i] === 'manual'),
+  )
+
 export function implementationCompletion(
   tasks: boolean[],
   sources: CompletionSource[],
+  /** Authoritative implementation-item count. A short stored
+   *  checklist (legacy snapshot) must not shrink the denominator:
+   *  missing entries are unestablished. */
+  expectedCount: number = tasks.length,
 ): {
   complete: boolean
   established: number
@@ -272,7 +328,7 @@ export function implementationCompletion(
   })
   const established = agentReported + manuallyAttested
   return {
-    complete: tasks.length > 0 && established === tasks.length,
+    complete: expectedCount > 0 && established === expectedCount,
     established,
     agentReported,
     manuallyAttested,

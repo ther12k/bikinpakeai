@@ -77,7 +77,7 @@ import {
 } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, implementationCompletion, isResultExpired, resultAttestationKey, resultExpiryMessage, sourcesAfterImport, type AppliedResult, type CompletionSource, type ImportedResult, type ManualCheckAttestationRecord } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, isResultExpired, resultAttestationKey, resultExpiryMessage, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
 import {
@@ -522,18 +522,26 @@ function Workspace({
   const [dialog, setDialog] = useState<DialogName>(null)
   const [toast, setToast] = useState('')
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [tasks, setTasks] = useStored(
+  const [storedTasks, setTasks] = useStored(
     projectKey('tasks', project),
     taskNames.map((_, i) => isSample && i < 5),
   )
-  // Completion provenance per implementation item (P1.2): agent-reported
-  // and manually attested items establish completion; simulated or
-  // unrecorded-provenance checks (incl. legacy state written before
-  // sources existed) never do.
-  const [taskSources, setTaskSources] = useStored<CompletionSource[]>(
-    projectKey('task-sources', project),
-    taskNames.map((_, i) => (isSample && i < 5 ? 'simulated' : null)),
-  )
+  // Normalize against the authoritative checklist: a short legacy
+  // stored array must not shrink the completion denominator — missing
+  // entries are unestablished (Astra PR #54 P1).
+  const tasks = taskNames.map((_, i) => Boolean(storedTasks[i]))
+  // Completion provenance per implementation item (P1.2), bound to the
+  // spec + result it was recorded against: agent-reported and manually
+  // attested items establish completion only under that binding;
+  // simulated or unrecorded-provenance checks never do.
+  const [taskSourceRecord, setTaskSourceRecord] =
+    useStored<TaskSourceRecord | null>(projectKey('task-sources', project), {
+      ctxId: '',
+      resultKey: null,
+      sources: taskNames.map((_, i) =>
+        isSample && i < 5 ? 'simulated' : null,
+      ),
+    })
   // Simulated implementation progress: display only, never written
   // into tasks/taskSources, never readiness evidence.
   const [simulatedImplCount, setSimulatedImplCount] = useState(0)
@@ -634,6 +642,9 @@ function Workspace({
     implementationTasks: (isSample ? taskNames : blankTaskNames).map(
       (name, i) => ({ name, done: Boolean(tasks[i]) }),
     ),
+    // done above is status only (excluded from spec identity); the
+    // exported handoff derives done from established provenance in
+    // DevelopmentWorkspace.
     screens,
     settings,
   })
@@ -650,7 +661,16 @@ function Workspace({
   // readiness: manual checklist + simulation only count when no run
   // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
   // alone let the first export pass on simulation).
-  const implCompletion = implementationCompletion(tasks, taskSources)
+  const taskSources = effectiveTaskSources(
+    taskSourceRecord,
+    currentCtxId,
+    resultAttestationKey(currentImportedResult),
+  )
+  const implCompletion = implementationCompletion(
+    tasks,
+    taskSources,
+    taskNames.length,
+  )
   const manualCheckAttestations = manualAttestationsFor(
     manualCheckRecord,
     currentCtxId,
@@ -688,9 +708,21 @@ function Workspace({
   const acceptResult = (applied: AppliedResult) => {
     setImportedResult(applied.result)
     setTasks(applied.implementation)
-    setTaskSources((old) =>
-      sourcesAfterImport(old, applied.taskStatuses, applied.implementation.length),
-    )
+    // Unreported items keep only provenance still valid for this
+    // spec/result; a previous run's agent/manual claims do not carry.
+    setTaskSourceRecord({
+      ctxId: applied.result.ctxId,
+      resultKey: resultAttestationKey(applied.result),
+      sources: sourcesAfterImport(
+        effectiveTaskSources(
+          taskSourceRecord,
+          applied.result.ctxId,
+          resultAttestationKey(applied.result),
+        ),
+        applied.taskStatuses,
+        applied.implementation.length,
+      ),
+    })
     setSimulatedImplCount(0)
     setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
   }
@@ -698,10 +730,15 @@ function Workspace({
     const next = !tasks[index]
     setTasks(tasks.map((v, i) => (i === index ? next : v)))
     // A user toggle is a manual attestation (or its withdrawal) —
-    // labeled manual, never agent-reported, never simulated.
-    setTaskSources((old) =>
-      tasks.map((_, i) => (i === index ? (next ? 'manual' : null) : (old[i] ?? null))),
-    )
+    // labeled manual, never agent-reported, never simulated, bound
+    // to the current spec/result.
+    setTaskSourceRecord({
+      ctxId: currentCtxId,
+      resultKey: resultAttestationKey(currentImportedResult),
+      sources: tasks.map((_, i) =>
+        i === index ? (next ? 'manual' : null) : (taskSources[i] ?? null),
+      ),
+    })
   }
   const attestRequiredCheck = (id: RequiredCheckId, attested: boolean) => {
     setManualCheckRecord({
@@ -800,7 +837,7 @@ function Workspace({
         [projectKey('branch-snapshots', project)]: snapshots,
         [projectKey('notes', project)]: notes,
         [projectKey('tasks', project)]: tasks,
-        [projectKey('task-sources', project)]: taskSources,
+        [projectKey('task-sources', project)]: taskSourceRecord,
         [projectKey('manual-check-attestations', project)]: manualCheckRecord,
         [projectKey('tests', project)]: results,
         [projectKey('test-fix', project)]: fixed,
@@ -1048,7 +1085,7 @@ function Workspace({
     // A result/handoff for the old plan must not pass the new one —
     // including via a simulated verification run clearing stale stage 4.
     setImportedResult(null)
-    setTaskSources((old) => old.map(() => null))
+    setTaskSourceRecord(null)
     setManualCheckRecord(null)
     setSimulatedImplCount(0)
     setHandoffCtx('')

@@ -46,7 +46,10 @@ export type VerificationRow = {
 /**
  * Classify one reported command into the required check(s) it
  * establishes. Conservative by design:
- * - compound commands (`a && b`) classify per segment;
+ * - compound commands classify per segment only for `a && b` chains
+ *   (short-circuit success establishes each segment); `||`, `;`, and
+ *   pipe aggregates establish nothing, and neither do non-executing
+ *   shapes (`tsc --version`, `--help`, `echo bun test`);
  * - a generic `npm test` / `bun run check` establishes nothing — its
  *   scope is repo-defined and unknown here, so it is reported as
  *   unclassified rather than guessed into a check it may not cover;
@@ -57,61 +60,106 @@ export type VerificationRow = {
 export function classifyVerificationCommand(
   command: string,
 ): RequiredCheckId[] {
+  // Aggregate shapes whose reported success does not establish each
+  // component ran and passed establish nothing: `a || b` (either may
+  // have failed), `a; b` (exit status is b's alone), and pipes
+  // (`a | tee` reports tee's exit). Only `&&` chains establish every
+  // segment, by short-circuit semantics.
+  if (/\|\||;|\|/.test(command)) return []
   const found = new Set<RequiredCheckId>()
-  for (const segment of command.split(/&&|\|\||;/)) {
-    const s = ` ${segment.trim().toLowerCase()} `
-    if (!s.trim()) continue
-    const script = s.match(
-      /\b(?:bun|npm|pnpm|yarn|deno)\s+(?:run\s+)?([a-z0-9:_-]+)/,
-    )?.[1]
-    const isUi =
-      /\b(playwright|cypress|selenium|webdriver|puppeteer)\b/.test(s) ||
-      /\be2e\b/.test(s) ||
-      /\btest:ui\b/.test(s) ||
-      /\bui[-_ ]?tests?\b/.test(s) ||
-      script === 'e2e' ||
-      script === 'test:e2e' ||
-      script === 'test:ui' ||
-      script === 'ui'
-    if (isUi) {
-      found.add('ui')
-      continue
-    }
-    const isTypecheck =
-      /\btsc\b/.test(s) ||
-      /\btype[-_]?check\b/.test(s) ||
-      /\b(mypy|pyright)\b/.test(s) ||
-      /\bcargo\s+check\b/.test(s) ||
-      script === 'typecheck' ||
-      script === 'type-check'
-    if (isTypecheck) {
-      found.add('typecheck')
-      continue
-    }
-    const isBuild =
-      /\b(vite|next|nuxt|webpack|rollup|esbuild|parcel)\s+build\b/.test(s) ||
-      /\b(cargo|go|dotnet)\s+build\b/.test(s) ||
-      /\b(mvn|gradle|gradlew)\b[^&;]*\b(package|build|assemble)\b/.test(s) ||
-      /\bdocker\s+build\b/.test(s) ||
-      script === 'build' ||
-      (script?.startsWith('build:') ?? false) ||
-      /^\s*(?:bun|deno)\s+build\b/.test(segment.trim().toLowerCase())
-    if (isBuild) {
-      found.add('build')
-      continue
-    }
-    const isUnit =
-      /\bbun\s+test\b/.test(s) ||
-      /\bnode\s+--test\b/.test(s) ||
-      /\b(vitest|jest|mocha|ava|pytest|phpunit|rspec)\b/.test(s) ||
-      /\b(go|cargo)\s+test\b/.test(s) ||
-      /\btest:unit\b/.test(s) ||
-      /\bunit[-_ ]?tests?\b/.test(s) ||
-      script === 'test:unit' ||
-      script === 'unit'
-    if (isUnit) found.add('unit')
+  for (const segment of command.split(/&&/)) {
+    const id = classifySegment(segment)
+    if (id) found.add(id)
   }
   return REQUIRED_CHECKS.map((c) => c.id).filter((id) => found.has(id))
+}
+
+/**
+ * One command segment, classified by its actual executable/subcommand
+ * shape — never by tool names appearing in paths or arguments
+ * (`node --test tests/playwright-config.test.mjs` is unit, not UI).
+ * Non-executing shapes (`tsc --version`, `--help`, `echo bun test`)
+ * establish nothing.
+ */
+function classifySegment(segment: string): RequiredCheckId | null {
+  const tokens = segment
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.replace(/^['"]|['"]$/g, ''))
+    .filter(Boolean)
+  // Skip leading env assignments (FOO=bar cmd ...).
+  while (tokens.length && /^[a-z_][a-z0-9_]*=/.test(tokens[0])) tokens.shift()
+  if (!tokens.length) return null
+  if (
+    tokens.some((t) =>
+      ['--help', '-h', '--version', '-v', '--list', '--dry-run', '--showconfig', '--init'].includes(t),
+    )
+  )
+    return null
+  const base = (t: string) => t.split('/').pop() ?? t
+  let exe = base(tokens[0])
+  let args = tokens.slice(1)
+  if (['echo', 'printf', 'true', 'false', 'which', 'whereis', 'type', 'command'].includes(exe))
+    return null
+  // Runner prefixes: npx/bunx/pnpm dlx/yarn dlx <exe> ...
+  if (['npx', 'bunx'].includes(exe) && args.length) {
+    exe = base(args[0])
+    args = args.slice(1)
+  } else if (
+    ['pnpm', 'yarn'].includes(exe) &&
+    args[0] === 'dlx' &&
+    args.length > 1
+  ) {
+    exe = base(args[1])
+    args = args.slice(2)
+  }
+  if (args[0] === 'help' || args[0] === 'version') return null
+
+  // Package-manager script invocation: (bun|npm|pnpm|yarn|deno) [run] <script>
+  if (['bun', 'npm', 'pnpm', 'yarn', 'deno'].includes(exe)) {
+    const script = args[0] === 'run' ? args[1] : args[0]
+    if (!script) return null
+    if (exe === 'bun' && script === 'test') return 'unit'
+    if ((exe === 'bun' || exe === 'deno') && script === 'build') return 'build'
+    if (script === 'build' || script.startsWith('build:')) return 'build'
+    if (script === 'typecheck' || script === 'type-check') return 'typecheck'
+    if (
+      script === 'e2e' ||
+      script === 'ui' ||
+      script.startsWith('test:e2e') ||
+      script.startsWith('test:ui')
+    )
+      return 'ui'
+    if (script === 'unit' || script.startsWith('test:unit')) return 'unit'
+    // Generic `npm test` / `bun run check`: scope unknown, establishes
+    // nothing.
+    return null
+  }
+
+  if (['playwright', 'cypress'].includes(exe)) return 'ui'
+  if (['tsc', 'mypy', 'pyright'].includes(exe)) return 'typecheck'
+  if (exe === 'cargo' && args[0] === 'check') return 'typecheck'
+  if (
+    ['vite', 'next', 'nuxt', 'webpack', 'rollup', 'esbuild', 'parcel'].includes(exe) &&
+    args[0] === 'build'
+  )
+    return 'build'
+  if (['cargo', 'go', 'dotnet', 'docker'].includes(exe) && args[0] === 'build')
+    return 'build'
+  if (
+    ['mvn', 'gradle', 'gradlew'].includes(exe) &&
+    args.some((a) => ['package', 'build', 'assemble'].includes(a))
+  )
+    return 'build'
+  if (exe === 'node' && args.includes('--test')) return 'unit'
+  if (['vitest', 'jest', 'mocha', 'ava', 'pytest', 'phpunit', 'rspec'].includes(exe))
+    return 'unit'
+  if (['go', 'cargo'].includes(exe) && args[0] === 'test') return 'unit'
+  // A repo script whose own name is the check: ./scripts/e2e.sh
+  if (/^(e2e|ui[-_]?tests?)(\.[a-z]+)?$/.test(exe)) return 'ui'
+  if (/^(unit[-_]?tests?)(\.[a-z]+)?$/.test(exe)) return 'unit'
+  return null
 }
 
 export type RequiredCheckState =

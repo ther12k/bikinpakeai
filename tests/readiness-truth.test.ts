@@ -12,6 +12,8 @@ import {
 } from '../src/required-checks'
 import {
   buildTestsDone,
+  effectiveTaskSources,
+  establishedTaskDone,
   implementationCompletion,
   realTestsPassed,
   sourcesAfterImport,
@@ -20,6 +22,7 @@ import {
 } from '../src/result-import'
 import { deployReadiness } from '../src/stage-readiness'
 import { isValidStoredEntry } from '../src/project-snapshot'
+import { stripManualAttestations } from '../src/project-store'
 import {
   locallyVerified,
   type VerificationRecord,
@@ -100,6 +103,42 @@ describe('P1.1 required-check classification is conservative', () => {
       classifyVerificationCommand('bun test tests/build-ui.test.ts'),
     ).toEqual(['unit'])
     expect(classifyVerificationCommand('node --test test/ui.test.mjs')).toEqual(['unit'])
+    expect(
+      classifyVerificationCommand('node --test tests/playwright-config.test.mjs'),
+    ).toEqual(['unit'])
+    expect(classifyVerificationCommand('npx playwright --version')).toEqual([])
+    expect(
+      classifyVerificationCommand(
+        'bun test || bun run build || bunx tsc --noEmit || bun run e2e',
+      ),
+    ).toEqual([])
+  })
+
+  test('metadata-only and aggregate shapes establish nothing (Dot P1)', () => {
+    // Tool-name mentions are not check executions.
+    expect(classifyVerificationCommand('tsc --version')).toEqual([])
+    expect(classifyVerificationCommand('bunx tsc --help')).toEqual([])
+    expect(classifyVerificationCommand('playwright --version')).toEqual([])
+    expect(classifyVerificationCommand('bun run build -- --help')).toEqual([])
+    expect(classifyVerificationCommand('vite --version')).toEqual([])
+    expect(classifyVerificationCommand('echo bun test')).toEqual([])
+    expect(classifyVerificationCommand('which bun')).toEqual([])
+    // Aggregate success does not establish each component passed.
+    expect(classifyVerificationCommand('bun test || true')).toEqual([])
+    expect(classifyVerificationCommand('bun run build; bun test')).toEqual([])
+    expect(classifyVerificationCommand('bun test | tee test.log')).toEqual([])
+    expect(
+      classifyVerificationCommand('bun run build && tsc --version'),
+    ).toEqual(['build'])
+    // A version row cannot fill the typecheck slot in the matrix.
+    const matrix = requiredCheckMatrix([
+      { command: 'bun run build', status: 'passed' },
+      { command: 'tsc --version', status: 'passed' },
+      { command: 'bun test', status: 'passed' },
+      { command: 'bun run e2e', status: 'passed' },
+    ])
+    expect(matrix.satisfied).toBe(false)
+    expect(matrix.unestablished).toEqual(['typecheck'])
   })
 
   test('compound commands classify per segment', () => {
@@ -384,6 +423,16 @@ describe('snapshot provenance validation fails closed', () => {
     expect(isValidStoredEntry('task-sources', ['agent', 'verified'])).toBe(false)
     expect(isValidStoredEntry('task-sources', 'agent')).toBe(false)
     expect(
+      isValidStoredEntry('task-sources', {
+        ctxId: CTX, resultKey: null, sources: ['agent', null],
+      }),
+    ).toBe(true)
+    expect(
+      isValidStoredEntry('task-sources', {
+        ctxId: CTX, resultKey: null, sources: ['verified'],
+      }),
+    ).toBe(false)
+    expect(
       isValidStoredEntry('manual-check-attestations', {
         ctxId: CTX, resultKey: null, checks: { ui: true },
       }),
@@ -398,5 +447,99 @@ describe('snapshot provenance validation fails closed', () => {
         ctxId: CTX, resultKey: null, checks: { ui: 'yes' },
       }),
     ).toBe(false)
+  })
+})
+
+
+describe('Astra/Dot PR #54 review regressions', () => {
+  test('previous run/spec provenance does not satisfy a partial new result', () => {
+    // Result A (ctx-a) reported all ten done; branch switch -> ctx-b,
+    // result B reports only impl-01. Inherited agent provenance must
+    // not establish the nine unreported items.
+    const recordA = {
+      ctxId: 'ctx-aaaaaaaa',
+      resultKey: 'ctx-aaaaaaaa:t1:run-a',
+      sources: Array(10).fill('agent') as CompletionSource[],
+    }
+    const effectiveB = effectiveTaskSources(
+      recordA, 'ctx-bbbbbbbb', 'ctx-bbbbbbbb:t2:run-b',
+    )
+    expect(effectiveB.every((v) => v === null)).toBe(true)
+    const afterB = sourcesAfterImport(effectiveB, { 'impl-01': 'done' }, 10)
+    const completion = implementationCompletion(
+      Array(10).fill(true), afterB, 10,
+    )
+    expect(completion.agentReported).toBe(1)
+    expect(completion.complete).toBe(false)
+    expect(
+      ready({ result: imported(), implementationComplete: completion.complete })
+        .deploy.ready,
+    ).toBe(false)
+    // Same for inherited manual attestations from another spec/result.
+    const manualA = {
+      ctxId: 'ctx-aaaaaaaa',
+      resultKey: 'ctx-aaaaaaaa:t1:run-a',
+      sources: Array(10).fill('manual') as CompletionSource[],
+    }
+    expect(
+      effectiveTaskSources(manualA, 'ctx-bbbbbbbb', 'ctx-bbbbbbbb:t2:run-b')
+        .every((v) => v === null),
+    ).toBe(true)
+    // Manual attestation in manual mode for the SAME spec still counts
+    // after importing that spec's result; agent counts only for its
+    // exact result.
+    const manualSameSpec = {
+      ctxId: CTX, resultKey: null,
+      sources: Array(10).fill('manual') as CompletionSource[],
+    }
+    expect(
+      effectiveTaskSources(manualSameSpec, CTX, 'any-result')
+        .every((v) => v === 'manual'),
+    ).toBe(true)
+    const agentExact = {
+      ctxId: CTX, resultKey: 'result-1',
+      sources: Array(10).fill('agent') as CompletionSource[],
+    }
+    expect(
+      effectiveTaskSources(agentExact, CTX, 'result-2')
+        .every((v) => v === null),
+    ).toBe(true)
+    // Legacy unbound array establishes nothing.
+    expect(
+      effectiveTaskSources(Array(10).fill('agent'), CTX, 'result-1')
+        .every((v) => v === null),
+    ).toBe(true)
+  })
+
+  test('short stored checklist does not shrink the denominator', () => {
+    const completion = implementationCompletion([true], ['agent'], 10)
+    expect(completion.complete).toBe(false)
+    expect(completion.established).toBe(1)
+  })
+
+  test('shareable snapshot strips manual attestation, keeps agent labels', () => {
+    const stripped = stripManualAttestations({
+      'manual-check-attestations': {
+        ctxId: CTX, resultKey: null, checks: { ui: true },
+      },
+      'task-sources': {
+        ctxId: CTX, resultKey: null,
+        sources: ['manual', 'agent', 'simulated', null],
+      },
+      tasks: [true, true, true, false],
+    })
+    expect(stripped['manual-check-attestations']).toBeUndefined()
+    expect(
+      (stripped['task-sources'] as { sources: unknown[] }).sources,
+    ).toEqual([null, 'agent', 'simulated', null])
+  })
+
+  test('simulated/unrecorded items export as not done', () => {
+    expect(
+      establishedTaskDone(
+        [true, true, true, true, false],
+        ['simulated', null, 'manual', 'agent', 'manual'],
+      ),
+    ).toEqual([false, false, true, true, false])
   })
 })
