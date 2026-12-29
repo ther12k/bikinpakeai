@@ -8,6 +8,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   bindStrictOnImport,
   evidenceGateRequired,
+  nextStrictRecord,
   resultId,
   stableExecutionId,
   strictRecordFor,
@@ -28,6 +29,7 @@ import {
   type VerificationRecord,
 } from '../src/verification'
 import { isValidStoredEntry } from '../src/project-snapshot'
+import { stripManualAttestations } from '../src/project-store'
 
 const HEAD = 'a'.repeat(40)
 const DIGEST = `sha256:${'1'.repeat(64)}`
@@ -123,7 +125,7 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(strict, 'Demo', edited)).toBe(true)
   })
 
-  test('a genuinely different run is not bound; explicit manual relaxes', () => {
+  test('different claim without export anchor stays strict; operator-exported new run permitted (Dot P1)', () => {
     const strict = strictRecordFor('Demo', v3())
     const runB = v3({
       run: {
@@ -134,7 +136,35 @@ describe('P1.3 stable strict binding across re-import', () => {
         headCommit: HEAD,
       },
     })
-    expect(strictRequired(strict, 'Demo', runB)).toBe(false)
+    // No locally recorded export: a different claimed identity is not
+    // independently an operator run — strict must not relax.
+    expect(strictRequired(strict, 'Demo', runB)).toBe(true)
+    expect(strictRequired(strict, 'Demo', runB, null)).toBe(true)
+    // Export record for a different run than the claim: still strict.
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    expect(strictRequired(strict, 'Demo', runB, exportA)).toBe(true)
+    // Ordinary new operator-exported run B, answered exactly: permitted.
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(false)
+    // Anchored runId but edited digests: not the exported run, strict.
+    const editedB = v3({
+      run: {
+        runId: 'run-bbbbbbbb',
+        specDigest: DIGEST2,
+        handoffDigest: DIGEST2,
+        baseCommit: HEAD,
+        headCommit: HEAD,
+      },
+    })
+    expect(strictRequired(strict, 'Demo', editedB, exportB)).toBe(true)
+    // Legacy v1 claim replacing a strict v3 execution: unanchored, strict.
+    expect(
+      strictRequired(strict, 'Demo', v3({ schemaVersion: 1 }), exportB),
+    ).toBe(true)
     expect(strictRequired(null, 'Demo', v3())).toBe(false)
     expect(strictRequired(strict, 'Other', v3())).toBe(false)
   })
@@ -145,8 +175,8 @@ describe('P1.3 stable strict binding across re-import', () => {
     const legacy = { project: 'Demo', resultId: resultId(v3()) }
     const reimported = v3({ importedAt: '2026-12-29T03:00:00.000Z' })
     expect(strictRequired(legacy, 'Demo', reimported)).toBe(true)
-    // Legacy v1 binding is unchanged: a different v1 import is a
-    // different claim and is not bound by the old record.
+    // A different v1 import is an unanchored claim replacement: it
+    // cannot relax strict either (Dot P1); explicit manual is the exit.
     const v1 = v3({ schemaVersion: 1 }) as ImportedResult
     const legacyV1 = { project: 'Demo', resultId: resultId(v1) }
     expect(strictRequired(legacyV1, 'Demo', v1)).toBe(true)
@@ -155,7 +185,57 @@ describe('P1.3 stable strict binding across re-import', () => {
         legacyV1, 'Demo',
         v3({ schemaVersion: 1, importedAt: '2026-12-29T04:00:00.000Z' }),
       ),
-    ).toBe(false)
+    ).toBe(true)
+  })
+
+  test('legacy import while connected cannot overwrite strict v3 binding (Astra P1)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    let strict = strictRecordFor('Demo', v3())
+    const legacy = v3({ schemaVersion: 1 })
+    // Connected observation + import path both preserve the binding.
+    strict = nextStrictRecord({
+      strict, project: 'Demo', result: legacy, activeRun: exportA,
+    })
+    strict = bindStrictOnImport({
+      strict, connected: true, project: 'Demo', result: legacy,
+      activeRun: exportA,
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(v3()))
+    // Disconnect, re-import identical v3 A: still strict, even though
+    // A answers the export — it is the bound execution, not a new run.
+    const reimported = v3({ importedAt: '2026-12-29T05:00:00.000Z' })
+    expect(strictRequired(strict, 'Demo', reimported, exportA)).toBe(true)
+    // Operator-exported new run B while connected replaces the binding.
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    const rebound = nextStrictRecord({
+      strict, project: 'Demo', result: runB, activeRun: exportB,
+    })
+    expect(rebound?.executionId).toBe(stableExecutionId(runB))
+  })
+
+  test('edited handoffDigest with no export record stays strict (Astra P1)', () => {
+    const strict = strictRecordFor('Demo', v3())
+    const edited = v3({
+      importedAt: '2026-12-29T06:00:00.000Z',
+      run: {
+        runId: 'run-aaaaaaaa', specDigest: DIGEST,
+        handoffDigest: `sha256:${'9'.repeat(64)}`,
+        baseCommit: 'b'.repeat(40), headCommit: HEAD,
+      },
+    })
+    expect(stableExecutionId(edited)).not.toBe(stableExecutionId(v3()))
+    expect(strictRequired(strict, 'Demo', edited)).toBe(true)
+    expect(strictRequired(strict, 'Demo', edited, null)).toBe(true)
   })
 
   test('strict entered before any result binds the arriving v3 result', () => {
@@ -313,6 +393,13 @@ describe('environment-scoped preflight', () => {
     ).toEqual([false, false, false, false, false])
   })
 
+  test('no seeded attestations: empty record reads unset in both environments (Dot P2)', () => {
+    for (const env of ['Production', 'Staging'])
+      expect(preflightChecksForEnv({}, env)).toEqual([
+        false, false, false, false, false,
+      ])
+  })
+
   test('snapshot validation accepts scoped record and legacy array only', () => {
     expect(
       isValidStoredEntry('preflight', { Staging: [true, true, true, true, true] }),
@@ -320,6 +407,19 @@ describe('environment-scoped preflight', () => {
     expect(isValidStoredEntry('preflight', [false, false, true, true, true])).toBe(true)
     expect(isValidStoredEntry('preflight', { Staging: 'yes' })).toBe(false)
     expect(isValidStoredEntry('preflight', { '': [true] })).toBe(false)
+  })
+})
+
+describe('shareable snapshot preflight strip (Astra P2)', () => {
+  test('shareable strip resets preflight attestations, keeps other state', () => {
+    const stripped = stripManualAttestations({
+      preflight: { Production: [true, true, true, true, true] },
+      'manual-check-attestations': { ctxId: 'ctx-x', checks: {} },
+      environment: 'Production',
+    })
+    expect(stripped.preflight).toEqual({})
+    expect(stripped['manual-check-attestations']).toBeUndefined()
+    expect(stripped.environment).toBe('Production')
   })
 })
 

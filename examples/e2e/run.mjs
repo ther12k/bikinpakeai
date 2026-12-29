@@ -452,6 +452,43 @@ try {
   }
   record('Deploy (no publish)', Object.values(deployChecks).every(Boolean), JSON.stringify(deployChecks))
   await shot('07-deploy')
+  // Positive run-A baseline (Astra PR #55 regression gap): establish
+  // Development + Testing for run A (manual impl attestation + manual
+  // required-check attestation, both labeled manual), approve both
+  // stages so approvals persist, and verify both checkmarks show —
+  // before export B must clear them.
+  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
+  await page.waitForTimeout(800)
+  const implBoxes = page.locator('.phase-tasks input[type="checkbox"]')
+  for (let i = 0; i < await implBoxes.count(); i++) {
+    if (!(await implBoxes.nth(i).isChecked())) await implBoxes.nth(i).check()
+  }
+  await page.waitForTimeout(600)
+  await page.getByRole('button', { name: /continue to testing/i }).click()
+  await page.waitForTimeout(800)
+  for (const label of ['Manually attest Build', 'Manually attest Typecheck', 'Manually attest UI tests']) {
+    const box = page.getByLabel(label)
+    if (await box.count() && !(await box.isChecked())) await box.check()
+  }
+  await page.waitForTimeout(600)
+  await page.getByRole('button', { name: /approve tests & continue/i }).click()
+  await page.waitForTimeout(800)
+  const baselineComplete = await page.evaluate(() =>
+    [...document.querySelectorAll('.stage-step')].map((el) => el.classList.contains('complete')))
+  const baselineApproved = await page.evaluate(() => {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && key.includes('approved-v2')) return JSON.parse(localStorage.getItem(key))
+    }
+    return null
+  })
+  const baseline = {
+    developmentComplete: baselineComplete[3] === true,
+    testingComplete: baselineComplete[4] === true,
+    approvedPersisted: Array.isArray(baselineApproved) && baselineApproved.includes(3) && baselineApproved.includes(4),
+  }
+  record('Run A checkmarks established', Object.values(baseline).every(Boolean), JSON.stringify({ ...baseline, baselineComplete, baselineApproved }))
+  await shot('07a-run-a-established')
   await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
   await page.waitForTimeout(800)
   await page.getByLabel('Your execution model').fill('e2e-fixture-model')
@@ -470,10 +507,18 @@ try {
   await page.waitForTimeout(800)
   const stepComplete = await page.evaluate(() =>
     [...document.querySelectorAll('.stage-step')].map((el) => el.classList.contains('complete')))
+  const approvedAfterB = await page.evaluate(() => {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i)
+      if (key && key.includes('approved-v2')) return JSON.parse(localStorage.getItem(key))
+    }
+    return null
+  })
   const staleChecks = {
     developmentNotComplete: stepComplete[3] === false,
     testingNotComplete: stepComplete[4] === false,
     deployNotReady: await page.getByText('Not ready to deploy').isVisible(),
+    persistedApprovalsRemoved: Array.isArray(approvedAfterB) && !approvedAfterB.includes(3) && !approvedAfterB.includes(4),
   }
   record('Run B clears stale checkmarks', Object.values(staleChecks).every(Boolean), JSON.stringify({ ...staleChecks, stepComplete }))
   await shot('07b-run-b-stale-checkmarks')
@@ -506,7 +551,7 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','New confirmation fresh run B','Run B clears stale checkmarks','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
 const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]

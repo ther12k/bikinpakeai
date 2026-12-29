@@ -873,17 +873,79 @@ export const strictRequired = (
   strict: StrictEvidence,
   project: string,
   result: ImportedResult | null,
+  /** Locally recorded export for the current spec, when one exists.
+   * A transition away from the bound execution is permitted only when
+   * the new result answers this operator-authorized export exactly
+   * (ctx + runId + digests): a merely different imported claim — no
+   * export record, or a result that does not answer it — cannot relax
+   * strict mode (Dot PR #55 P1). Omit = no export anchor. */
+  activeRun?: ExportedRunRecord | null,
 ): boolean => {
   if (!strict || strict.project !== project) return false
   // Entered before any result: binds whatever result arrives.
   if (strict.resultId === null && !strict.executionId) return true
   if (!result) return false
-  if (strict.executionId)
-    return stableExecutionId(result) === strict.executionId
-  if (strict.executionId === undefined && result.schemaVersion === 3)
-    // Legacy record (pre-executionId): fail closed, see above.
+  if (strict.executionId && stableExecutionId(result) === strict.executionId)
     return true
-  return strict.resultId === resultId(result)
+  if (strict.resultId !== null && strict.resultId === resultId(result))
+    return true
+  if (strict.executionId === undefined && result.schemaVersion === 3)
+    // Legacy record (pre-executionId): fail closed, see above. Even an
+    // export-anchored result cannot be proven a different execution
+    // than the one this record bound.
+    return true
+  // Different execution/claim: permitted only as an operator-exported
+  // new run. Anything else stays strict until explicit manual mode.
+  return !answersExportedRun(result, activeRun)
+}
+
+/** The result answers the locally recorded export exactly (ctx +
+ * runId + spec/handoff digests) — an operator-authorized execution,
+ * not merely a claimed identity. */
+export const answersExportedRun = (
+  result: ImportedResult | null,
+  activeRun?: ExportedRunRecord | null,
+): boolean =>
+  Boolean(
+    result &&
+      result.schemaVersion === 3 &&
+      activeRun &&
+      result.ctxId === activeRun.ctxId &&
+      result.run.runId === activeRun.runId &&
+      result.run.specDigest === activeRun.specDigest &&
+      result.run.handoffDigest === activeRun.handoffDigest,
+  )
+
+/**
+ * Next strict record when the bridge observes / a result is imported
+ * while connected. The bound execution may only be replaced by the
+ * same execution or an operator-exported new run: importing a legacy
+ * v1, expired, or otherwise unanchored different claim while connected
+ * must NOT overwrite (and thereby relax) the strict v3 binding —
+ * disconnecting and re-importing the original v3 result would then
+ * qualify in manual mode without explicit consent (Astra PR #55 P1).
+ * Entering bridge mode with no prior binding binds the current result.
+ */
+export function nextStrictRecord(input: {
+  strict: StrictEvidence
+  project: string
+  result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
+}): StrictEvidence {
+  const { strict, project, result, activeRun } = input
+  if (!strict || strict.project !== project)
+    return strictRecordFor(project, result)
+  if (strict.resultId === null && !strict.executionId)
+    return strictRecordFor(project, result)
+  if (!result) return strict
+  const sameExecution =
+    (strict.executionId &&
+      stableExecutionId(result) === strict.executionId) ||
+    (strict.resultId !== null && strict.resultId === resultId(result))
+  if (sameExecution) return strictRecordFor(project, result)
+  if (answersExportedRun(result, activeRun))
+    return strictRecordFor(project, result)
+  return strict
 }
 
 /** While the bridge is connected the gate is strict for whatever run is
@@ -895,9 +957,10 @@ export const evidenceGateRequired = (input: {
   strict: StrictEvidence
   project: string
   result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
 }) =>
   input.connected ||
-  strictRequired(input.strict, input.project, input.result)
+  strictRequired(input.strict, input.project, input.result, input.activeRun)
 
 /** Importing a result while the bridge is active binds strict mode to
  * that run immediately — disconnecting before the next observation
@@ -907,7 +970,8 @@ export const bindStrictOnImport = (input: {
   connected: boolean
   project: string
   result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
 }): StrictEvidence =>
   input.connected && input.result
-    ? strictRecordFor(input.project, input.result)
+    ? nextStrictRecord(input)
     : input.strict

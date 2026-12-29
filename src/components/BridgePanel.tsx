@@ -9,7 +9,7 @@ import {
   expectedBindingFromRecord,
   reconcilePin,
   resultId,
-  strictRecordFor,
+  nextStrictRecord,
   sameRepoObservation,
   type DiffSummary,
   type EvidencePin,
@@ -314,7 +314,14 @@ export function useBridgeConnection(
       // re-earn a pin, and a different repository/base cannot match.
       // Entering bridge mode is explicit strict mode for this
       // project/run, whether or not a match is earned yet.
-      setStrict(strictRecordFor(project, importedResult))
+      setStrict((strict) =>
+        nextStrictRecord({
+          strict,
+          project,
+          result: importedResult,
+          activeRun: callbacks.current?.activeRun ?? null,
+        }),
+      )
       // Pin earning waits for the observed run diff (PR #17 S1b):
       // repo state alone no longer raises Repo matched, so a result
       // whose reported changed files mismatch the observed diff can
@@ -422,6 +429,7 @@ export function useBridgeConnection(
         connected: Boolean(repo),
         project,
         result: importedResult,
+        activeRun: callbacks.current?.activeRun ?? null,
       }),
     )
   }, [repo, project, importedResult])
@@ -1069,7 +1077,7 @@ export function useBridgeConnection(
     pin,
     label,
     expectedBinding: expectedBindingFor(),
-    repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult }),
+    repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult, activeRun: options?.activeRun ?? null }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
     pendingResult,

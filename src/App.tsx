@@ -596,7 +596,9 @@ function Workspace({
   // environment (fail closed).
   const [storedPreflight, setStoredPreflight] = useStored<unknown>(
     projectKey('preflight', project),
-    isSample ? { Production: Array<boolean>(5).fill(true) } : {},
+    // No seeded attestations in any template/environment: manual
+    // checks start unset until the operator attests (Dot PR #55 P2).
+    {},
   )
   const preflightByEnv: PreflightByEnv = normalizePreflightByEnv(storedPreflight)
   const checks = preflightChecksForEnv(preflightByEnv, environment)
@@ -1119,14 +1121,15 @@ function Workspace({
     setSimulatedImplCount(0)
     setHandoffCtx('')
     setHandoffRun(null)
+    // Preflight attestations were for the old plan, in every env —
+    // cleared whether or not a task board exists yet.
+    setStoredPreflight({})
     if (hasBoard) {
       setStaleStages([2, 3, 4, 5])
       setBuilding(false)
       setTesting(false)
       setPublishing(false)
       setFixed(false)
-      // Preflight attestations were for the old plan, in every env.
-      setStoredPreflight({})
     }
   }
   const reviewSource = (id: string) => {
