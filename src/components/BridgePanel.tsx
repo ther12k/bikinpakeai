@@ -332,33 +332,7 @@ export function useBridgeConnection(
     return undefined
   }, [])
 
-  const observe = useCallback(
-    (state: RepoState) => {
-      setRepo(state)
-      // A fresh observation that matches earns (or restores) the pin;
-      // a non-matching observation leaves the old pin stale, which
-      // evidenceLabel reports as a downgrade. Matching is checked
-      // against the active exported run: a superseded result cannot
-      // re-earn a pin, and a different repository/base cannot match.
-      // Entering bridge mode is explicit strict mode for this
-      // project/run, whether or not a match is earned yet.
-      setStrict((strict) =>
-        nextStrictRecord({
-          strict,
-          project,
-          result: importedResult,
-          activeRun: callbacks.current?.activeRun ?? null,
-          outstandingRun: callbacks.current?.exportedRun ?? null,
-        }),
-      )
-      // Pin earning waits for the observed run diff (PR #17 S1b):
-      // repo state alone no longer raises Repo matched, so a result
-      // whose reported changed files mismatch the observed diff can
-      // never be pinned. The pin effect below runs when the diff
-      // for the imported result arrives.
-    },
-    [importedResult, project],
-  )
+  const observe = setRepo
 
   const refresh = useCallback(async (): Promise<RepoState | null> => {
     const active = session.current
@@ -509,6 +483,13 @@ export function useBridgeConnection(
         if (!res.ok) throw new Error(body.error ?? `pairing failed (${res.status})`)
         if (gen !== generation.current) return
         session.current = { baseUrl: base, token: body.token, gen }
+        setStrict((strict) => nextStrictRecord({
+          strict,
+          project,
+          result: importedRef.current,
+          activeRun: callbacks.current?.activeRun ?? null,
+          outstandingRun: callbacks.current?.exportedRun ?? null,
+        }))
         observe(body.repo as RepoState)
       } catch (e) {
         if (gen === generation.current)
@@ -517,7 +498,7 @@ export function useBridgeConnection(
         if (gen === generation.current) setBusy(false)
       }
     },
-    [observe, invalidateVercel],
+    [observe, invalidateVercel, project, setStrict],
   )
 
   const disconnect = useCallback(async () => {

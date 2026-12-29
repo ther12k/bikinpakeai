@@ -310,7 +310,8 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => Promise<boolean>
+type BeginHandoffExport = (project: string, run: ExportedRunRecord) =>
+  (connected: boolean, deliver?: () => void) => Promise<boolean>
 type BeginHandoffWrite = (project: string, run: ExportedRunRecord, repositoryId: string) =>
   ((outcome: BridgeHandoffWriteOutcome) => BridgeHandoffWriteOutcome) | null
 
@@ -335,11 +336,11 @@ function AppShell({
   const [inFlightWrites] = useState(() => new Set<string>())
   const prepareHandoffExport = (owner: string, run: ExportedRunRecord) => {
     const sequence = exportOrder.begin()
-    return (connected: boolean) => {
+    return (connected: boolean, deliver?: () => void) => {
       const position = exportOrder.complete(owner, run, sequence)
       const historyKey = projectKey('handoff-run', owner)
       if (position === 'superseded')
-        return updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) => history)
+        return !deliver && updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) => history)
       const promote = position === 'latest'
       const result = readStoredValue<ImportedResult | null>(projectKey('imported-result', owner), null)
       const strictSaved = !connected ||
@@ -352,12 +353,14 @@ function AppShell({
       const historySaved = updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) =>
         recordExportedRun(history, run, promote),
       )
-      return strictSaved && historySaved
+      if (!strictSaved || !historySaved) return false
+      deliver?.()
+      return true
     }
   }
   const beginHandoffExport: BeginHandoffExport = (owner, run) => {
     const recordSuccess = prepareHandoffExport(owner, run)
-    return (connected) => withEvidenceLock(owner, () => recordSuccess(connected))
+    return (connected, deliver) => withEvidenceLock(owner, () => recordSuccess(connected, deliver))
   }
   const beginHandoffWrite: BeginHandoffWrite = (owner, run, repositoryId) => {
     const key = writeHoldsKey(owner)

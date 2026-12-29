@@ -705,12 +705,29 @@ try {
     releaseHeld: await page.getByText(/No — preflight gate/).isVisible(),
   }
   await page.locator('.stage-step').nth(3).click()
+  await secondTab.locator('.stage-step').nth(3).click()
   const manualMode = page.getByRole('button', { name: /return to manual mode/i })
   const canExplicitlyReturn = await manualMode.isVisible()
   if (canExplicitlyReturn) await manualMode.click()
+  const pollMarker = 'Second tab observation after manual reset'
+  const markSecondPoll = async (route) => {
+    const response = await route.fetch()
+    const body = await response.json()
+    const headers = response.headers()
+    delete headers['content-length']
+    await route.fulfill({ status: response.status(), headers, json: { ...body, repo: { ...body.repo, repoName: pollMarker } } })
+  }
+  await secondTab.route('**/api/repo/state', markSecondPoll)
+  await secondTab.getByRole('button', { name: /refresh repo state/i }).click()
+  await secondTab.getByText(pollMarker, { exact: false }).waitFor()
+  await secondTab.unroute('**/api/repo/state', markSecondPoll)
   await page.locator('.stage-step').nth(5).click()
   record('Connected run stays strict across spec round-trip', Object.values(strictRestored).every(Boolean)
-    && canExplicitlyReturn && await page.getByText(/Yes — preflight gate/).isVisible(), JSON.stringify(strictRestored))
+    && canExplicitlyReturn, JSON.stringify({ ...strictRestored, canExplicitlyReturn }))
+  record('Second tab refresh respects explicit manual reset',
+    await page.getByText(/Yes — preflight gate/).isVisible()
+      && await secondTab.getByRole('button', { name: /disconnect bridge/i }).isVisible(),
+    'The connected tab refreshed after the explicit manual return without relatching the disconnected tab')
   await page.locator('.stage-step').nth(3).click()
   fs.copyFileSync(resultBPath, path.join(bound, 'bikinpakeai-result.v3.json'))
   bridge.kill()
@@ -852,7 +869,24 @@ try {
   record('Pending spec switch stays strict without refresh', Object.values(pendingGate).every(Boolean),
     JSON.stringify({ ...pendingGate, heldPolls }))
   await pendingPage.locator('.stage-step').nth(3).click()
+  await pendingPage.evaluate(() => {
+    const originalClick = HTMLAnchorElement.prototype.click
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download === 'bikinpakeai-handoff.v3.json') {
+        window.bindingAtDownload = Object.keys(localStorage)
+          .filter((key) => key.endsWith(':handoff-run'))
+          .map((key) => JSON.parse(localStorage.getItem(key)))
+        HTMLAnchorElement.prototype.click = originalClick
+      }
+      return originalClick.call(this)
+    }
+  })
   const offlineZ = await downloadHandoff(pendingPage, 'handoff-offline-z.v3.json')
+  const bindingAtDownload = await pendingPage.evaluate(({ runId, handoffDigest }) =>
+    window.bindingAtDownload?.some((binding) => binding?.runId === runId && binding.handoffDigest === handoffDigest), offlineZ.run)
+  record('Download exposes only a recorded handoff', bindingAtDownload === true,
+    'The exact fresh binding was persisted when the browser download was dispatched')
+  if (!bindingAtDownload) throw new Error('Fresh handoff download raced ahead of its persisted binding')
   await importCompleted(offlineZ, 'result-offline-z.v3.json', 'New offline Z fixture')
   record('New offline run may qualify without repo match', offlineZ.run.repositoryId === null
     && offlineZ.run.specDigest === pendingX.run.specDigest && offlineZ.run.runId !== pendingX.run.runId
@@ -936,6 +970,8 @@ const EXPECTED_EXPORT_RACES = [
   'Unacknowledged write blocks in-flight release recording',
   'Second tab rechecks pending writes at release completion',
   'Second tab rechecks acknowledged export at release confirmation',
+  'Second tab refresh respects explicit manual reset',
+  'Download exposes only a recorded handoff',
   'Delayed write supersedes ready evidence after leaving Development',
   'Delayed write supersedes ready evidence after stack round-trip',
   'Delayed write cannot replace a newer successful export',

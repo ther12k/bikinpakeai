@@ -38,6 +38,7 @@ import {
 import {
   initialScreens,
   nowTime,
+  readStoredValue,
   useStored,
   type DesignSettings,
   type ProjectTemplate,
@@ -183,7 +184,7 @@ export function DevelopmentWorkspace({
   bridge: BridgeConnection
   handoffCtx: string
   handoffRun: ExportedRunHistory | null
-  beginExport: (run: ExportedRunRecord) => (connected: boolean) => void
+  beginExport: (run: ExportedRunRecord) => (connected: boolean, deliver?: () => void) => Promise<boolean>
   writeExportedHandoff: (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
@@ -284,8 +285,8 @@ export function DevelopmentWorkspace({
   // project/spec/run AFTER the await against current values instead
   // of the closure snapshot (Dot PR #16 P2). Unmount (project/stage
   // switch) invalidates pending completions entirely.
-  const latestImport = useRef({ project, specInput, handoffRun, boardTasks, tasks })
-  latestImport.current = { project, specInput, handoffRun, boardTasks, tasks }
+  const latestImport = useRef({ project, specInput, boardTasks, tasks })
+  latestImport.current = { project, specInput, boardTasks, tasks }
   const mounted = useRef(true)
   // Export ordering: each export action begins a new generation for
   // this workspace owner; a delayed copy finishing after a newer
@@ -392,7 +393,7 @@ export function DevelopmentWorkspace({
       notify('Clipboard unavailable — download handoff.md instead')
     }
   }
-  const exportHandoff = (format: 'markdown' | 'json') => {
+  const exportHandoff = async (format: 'markdown' | 'json') => {
     if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
@@ -404,16 +405,17 @@ export function DevelopmentWorkspace({
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
       { type: isJson ? 'application/json' : 'text/markdown' },
     )
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
-    link.click()
-    // Deferred revoke: Safari/Firefox may cancel the download otherwise.
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    recordSuccess(bridge.isConnected())
-    notify(
-      `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
-    )
+    const filename = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
+    const saved = await recordSuccess(bridge.isConnected(), () => {
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = filename
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    })
+    if (mounted.current) notify(saved
+      ? `Exported ${filename} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`
+      : 'Handoff not downloaded: its run binding could not be saved or was superseded. Export again.')
   }
   // Explicit handoff write (PR #18): preview first (destination +
   // existing digests), write only on the confirm click. The bridge
@@ -490,11 +492,12 @@ export function DevelopmentWorkspace({
     state: typeof latestImport.current,
   ): ResultImportContext => {
     const spec = specIdentityOf(state.specInput)
+    const history = readStoredValue<ExportedRunHistory | null>(projectKey('handoff-run', state.project), null)
     return {
       projectName: state.project,
       ctxId: spec.ctxId,
       specDigest: spec.specDigest,
-      exportedRun: selectExportedRun(state.handoffRun, spec.ctxId, spec.specDigest).run,
+      exportedRun: selectExportedRun(history, spec.ctxId, spec.specDigest).run,
     }
   }
   const importResult = async (file: File) => {
