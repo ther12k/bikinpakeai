@@ -303,8 +303,8 @@
   color: #f2f0fa;
   font-size: 12px;
   line-height: 1.7;
-  overflow-x: auto;
-  white-space: pre;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .first-value-copied { margin-top: 10px; color: #3d6b4f; font-size: 12.5px; }
 .first-value-privacy { margin-top: 10px; color: #646273; font-size: 12px; line-height: 1.5; }

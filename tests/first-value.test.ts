@@ -98,3 +98,26 @@ describe('local-only measurement', () => {
     expect(() => recordFirstValueEvent(storage, 'viewed')).not.toThrow()
   })
 })
+
+describe('first-value presentation regressions (Neon PR52)', () => {
+  test('CLI block wraps instead of clipping long commands', async () => {
+    const css = await Bun.file(new URL('../src/styles/project-create.css', import.meta.url)).text()
+    const block = css.match(/\.first-value-cli \{([^}]*)\}/)?.[1] ?? ''
+    expect(block).toContain('white-space: pre-wrap')
+    expect(block).toContain('overflow-wrap: anywhere')
+    expect(block).not.toContain('overflow-x: auto')
+  })
+
+  test('og image is a local raster PNG, absolute URL documented for deploy', async () => {
+    const html = await Bun.file(new URL('../index.html', import.meta.url)).text()
+    expect(html).toContain('property="og:image" content="/og.png"')
+    expect(html).toContain('name="twitter:image" content="/og.png"')
+    expect(html).not.toContain('/og.svg')
+    expect(html).toContain('absolute')
+    const png = new Uint8Array(await Bun.file(new URL('../public/og.png', import.meta.url)).arrayBuffer())
+    expect([...png.slice(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10])
+    const width = new DataView(png.buffer).getUint32(16)
+    const height = new DataView(png.buffer).getUint32(20)
+    expect([width, height]).toEqual([1200, 630])
+  })
+})

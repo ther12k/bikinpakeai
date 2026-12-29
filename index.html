@@ -15,14 +15,20 @@
       property="og:description"
       content="Workspace untuk membawa ide sampai bukti implementasi, dengan coding agent pilihanmu sendiri."
     />
-    <meta property="og:image" content="/og.svg" />
+    <!-- Local only: og:image/twitter:image must be rewritten to an absolute
+         https URL on the real domain at deploy time; scrapers do not reliably
+         resolve relative paths. No domain/deploy yet, so no absolute claim. -->
+    <meta property="og:image" content="/og.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="bikinpakeai — ide sampai bukti implementasi" />
     <meta
       name="twitter:description"
       content="Workspace untuk membawa ide sampai bukti implementasi, dengan coding agent pilihanmu sendiri."
     />
-    <meta name="twitter:image" content="/og.svg" />
+    <meta name="twitter:image" content="/og.png" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>bikinpakeai — ide sampai bukti implementasi</title>
   </head>
