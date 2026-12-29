@@ -504,6 +504,19 @@ describe('Astra/Dot PR #54 review regressions', () => {
       effectiveTaskSources(agentExact, CTX, 'result-2')
         .every((v) => v === null),
     ).toBe(true)
+    // Matching key alone is insufficient: agent provenance intersects
+    // the current result's explicitly-done impl tasks (snapshot
+    // provenance contradicting its embedded result credits nothing
+    // beyond what the result reports).
+    const intersected = effectiveTaskSources(
+      agentExact, CTX, 'result-1', new Set(['impl-01']),
+    )
+    expect(intersected[0]).toBe('agent')
+    expect(intersected.slice(1).every((v) => v === null)).toBe(true)
+    expect(
+      effectiveTaskSources(agentExact, CTX, 'result-1')
+        .every((v) => v === null),
+    ).toBe(true)
     // Legacy unbound array establishes nothing.
     expect(
       effectiveTaskSources(Array(10).fill('agent'), CTX, 'result-1')
@@ -541,5 +554,49 @@ describe('Astra/Dot PR #54 review regressions', () => {
         ['simulated', null, 'manual', 'agent', 'manual'],
       ),
     ).toEqual([false, false, true, true, false])
+  })
+})
+
+
+describe('setup/discovery/zero-test classification (Dot+Astra delta)', () => {
+  test('setup and discovery commands establish nothing', () => {
+    for (const cmd of [
+      'npx playwright install chromium',
+      'playwright install',
+      'cypress verify',
+      'cypress open',
+      'tsc --listFilesOnly',
+      'pytest --collect-only',
+      'cargo install ripgrep',
+      'vitest --watch',
+      'vitest',
+    ])
+      expect(classifyVerificationCommand(cmd)).toEqual([])
+    expect(classifyVerificationCommand('npx playwright test')).toEqual(['ui'])
+    expect(classifyVerificationCommand('cypress run')).toEqual(['ui'])
+    expect(classifyVerificationCommand('vitest run')).toEqual(['unit'])
+    // The Astra compound counterexample establishes only build.
+    expect(
+      classifyVerificationCommand(
+        'bun run build && tsc --listFilesOnly && pytest --collect-only && npx playwright install chromium',
+      ),
+    ).toEqual(['build'])
+    // Quoted text is not shell structure.
+    expect(
+      classifyVerificationCommand(
+        'echo "planned && bun run build && tsc --noEmit && bun test && bun run e2e"',
+      ),
+    ).toEqual([])
+  })
+
+  test('zero-test output downgrades a passed row to not established', () => {
+    const matrix = requiredCheckMatrix([
+      { command: 'bun run build', status: 'passed' },
+      { command: 'bunx tsc --noEmit', status: 'passed' },
+      { command: 'bun test', status: 'passed', output: '0 pass, 0 fail' },
+      { command: 'bun run e2e', status: 'passed', output: 'no tests found' },
+    ])
+    expect(matrix.satisfied).toBe(false)
+    expect(matrix.unestablished).toEqual(['unit', 'ui'])
   })
 })

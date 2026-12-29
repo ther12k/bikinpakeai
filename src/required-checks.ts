@@ -41,6 +41,7 @@ export const REQUIRED_CHECKS: RequiredCheckDefinition[] = [
 export type VerificationRow = {
   command: string
   status: 'passed' | 'failed' | 'skipped'
+  output?: string
 }
 
 /**
@@ -66,6 +67,10 @@ export function classifyVerificationCommand(
   // (`a | tee` reports tee's exit). Only `&&` chains establish every
   // segment, by short-circuit semantics.
   if (/\|\||;|\|/.test(command)) return []
+  // Quoted text is not shell structure we can verify: `echo "planned
+  // && bun test"` must not split into fake segments. A command whose
+  // meaning depends on quoting establishes nothing here.
+  if (/['"]/.test(command)) return []
   const found = new Set<RequiredCheckId>()
   for (const segment of command.split(/&&/)) {
     const id = classifySegment(segment)
@@ -93,7 +98,12 @@ function classifySegment(segment: string): RequiredCheckId | null {
   if (!tokens.length) return null
   if (
     tokens.some((t) =>
-      ['--help', '-h', '--version', '-v', '--list', '--dry-run', '--showconfig', '--init'].includes(t),
+      [
+        '--help', '-h', '--version', '-v', '--list', '--dry-run', '--dry',
+        '--showconfig', '--printconfig', '--init', '--info', '--doctor',
+        '--listfilesonly', '--listfiles', '--listtests', '--collect-only',
+        '--collectonly', '--no-tests', '--passwithnotests',
+      ].includes(t),
     )
   )
     return null
@@ -115,6 +125,18 @@ function classifySegment(segment: string): RequiredCheckId | null {
     args = args.slice(2)
   }
   if (args[0] === 'help' || args[0] === 'version') return null
+  // Setup/discovery subcommands execute no verification, whatever
+  // runner they name: `playwright install`, `cypress verify`,
+  // `cargo install`, `pytest --collect-only` (flag above).
+  if (
+    [
+      'install', 'verify', 'setup', 'init', 'doctor', 'info', 'list',
+      'collect', 'download', 'cache', 'codegen', 'show-report',
+      'merge-reports', 'uninstall', 'open', 'add', 'remove', 'update',
+      'upgrade', 'fetch', 'clean', 'fmt', 'format', 'lint',
+    ].includes(args[0] ?? '')
+  )
+    return null
 
   // Package-manager script invocation: (bun|npm|pnpm|yarn|deno) [run] <script>
   if (['bun', 'npm', 'pnpm', 'yarn', 'deno'].includes(exe)) {
@@ -137,7 +159,10 @@ function classifySegment(segment: string): RequiredCheckId | null {
     return null
   }
 
-  if (['playwright', 'cypress'].includes(exe)) return 'ui'
+  // UI runners establish UI only via their test-execution subcommand:
+  // `playwright test`, `cypress run`. Install/verify/open do not.
+  if (exe === 'playwright') return args[0] === 'test' ? 'ui' : null
+  if (exe === 'cypress') return args[0] === 'run' ? 'ui' : null
   if (['tsc', 'mypy', 'pyright'].includes(exe)) return 'typecheck'
   if (exe === 'cargo' && args[0] === 'check') return 'typecheck'
   if (
@@ -153,7 +178,10 @@ function classifySegment(segment: string): RequiredCheckId | null {
   )
     return 'build'
   if (exe === 'node' && args.includes('--test')) return 'unit'
-  if (['vitest', 'jest', 'mocha', 'ava', 'pytest', 'phpunit', 'rspec'].includes(exe))
+  if (exe === 'vitest')
+    // Bare vitest is watch mode; execution needs `run` or file args.
+    return args.length && !args.includes('--watch') ? 'unit' : null
+  if (['jest', 'mocha', 'ava', 'pytest', 'phpunit', 'rspec'].includes(exe))
     return 'unit'
   if (['go', 'cargo'].includes(exe) && args[0] === 'test') return 'unit'
   // A repo script whose own name is the check: ./scripts/e2e.sh
@@ -213,6 +241,17 @@ export function requiredCheckMatrix(
   verification: VerificationRow[],
   manualAttestations: Partial<Record<RequiredCheckId, boolean>> = {},
 ): RequiredCheckMatrix {
+  // A passed row whose own output says zero tests ran establishes
+  // nothing (setup/discovery/empty-suite false positive).
+  const zeroTest = (row: VerificationRow) =>
+    row.status === 'passed' &&
+    typeof row.output === 'string' &&
+    /\b0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed)|0 tests? ran/i.test(
+      row.output,
+    )
+  verification = verification.map((row) =>
+    zeroTest(row) ? { ...row, status: 'skipped' as const } : row,
+  )
   const rowsByCheck = new Map<RequiredCheckId, VerificationRow[]>(
     REQUIRED_CHECKS.map((c) => [c.id, []]),
   )

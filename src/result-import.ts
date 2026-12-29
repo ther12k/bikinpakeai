@@ -269,18 +269,26 @@ export function effectiveTaskSources(
   record: TaskSourceRecord | CompletionSource[] | null | undefined,
   ctxId: string,
   resultKey: string | null,
+  /** Impl task ids the CURRENT result explicitly reports done. Agent
+   *  provenance is intersected with this at use time: a matching
+   *  result key alone never credits items the result does not report
+   *  (snapshot provenance contradicting its embedded result). Omit =
+   *  no agent item counts (fail closed). */
+  agentDoneTaskIds?: ReadonlySet<string>,
 ): CompletionSource[] {
   // Legacy unbound array (pre-binding state): provenance was not
   // recorded against any spec/result, so agent/manual claims in it
   // establish nothing; simulated labels are kept for display.
   if (!record || Array.isArray(record))
     return (record ?? []).map((s) => (s === 'simulated' ? s : null))
-  return record.sources.map((source) => {
+  return record.sources.map((source, i) => {
     if (source === 'simulated' || source === 'unknown' || source === null)
       return source
     if (record.ctxId !== ctxId) return null
     if (source === 'agent')
-      return record.resultKey !== null && record.resultKey === resultKey
+      return record.resultKey !== null &&
+        record.resultKey === resultKey &&
+        (agentDoneTaskIds?.has(implTaskId(i)) ?? false)
         ? source
         : null
     // Manual: made in manual mode (no result) for this spec, or

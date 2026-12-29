@@ -326,7 +326,7 @@ export function DevelopmentWorkspace({
         boardTasks,
         implementationTasks: implementationTasks.map((name, i) => ({
           name,
-          done: Boolean(tasks[i]),
+          done: establishedTaskDone(tasks, taskSources)[i] ?? false,
         })),
         screens,
         settings,

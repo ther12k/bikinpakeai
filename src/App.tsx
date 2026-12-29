@@ -639,12 +639,13 @@ function Workspace({
     stack,
     plan,
     boardTasks,
+    // Status is excluded from spec identity; identity input carries
+    // done:false so no raw checkbox can leak into an exported claim.
+    // The exported handoff derives done from established provenance
+    // in DevelopmentWorkspace.
     implementationTasks: (isSample ? taskNames : blankTaskNames).map(
-      (name, i) => ({ name, done: Boolean(tasks[i]) }),
+      (name) => ({ name, done: false }),
     ),
-    // done above is status only (excluded from spec identity); the
-    // exported handoff derives done from established provenance in
-    // DevelopmentWorkspace.
     screens,
     settings,
   })
@@ -665,6 +666,11 @@ function Workspace({
     taskSourceRecord,
     currentCtxId,
     resultAttestationKey(currentImportedResult),
+    new Set(
+      (currentImportedResult?.tasks ?? [])
+        .filter((t) => t.status === 'done')
+        .map((t) => t.id),
+    ),
   )
   const implCompletion = implementationCompletion(
     tasks,
@@ -718,6 +724,11 @@ function Workspace({
           taskSourceRecord,
           applied.result.ctxId,
           resultAttestationKey(applied.result),
+          new Set(
+            applied.result.tasks
+              .filter((t) => t.status === 'done')
+              .map((t) => t.id),
+          ),
         ),
         applied.taskStatuses,
         applied.implementation.length,
