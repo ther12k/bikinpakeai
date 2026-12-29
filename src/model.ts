@@ -131,6 +131,7 @@ const sharedStoredRaw = new Map<string, string | null>()
 const unsavedSharedKeys = new Set<string>()
 const sharedEvidenceBases = new Set([
   'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases', 'preflight', 'approved-v2',
+  'tasks', 'task-sources', 'manual-check-attestations',
 ])
 const sharedEvidenceBase = (key: string) => {
   const base = parseProjectKey(key)?.base

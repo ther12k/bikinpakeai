@@ -400,3 +400,23 @@ export const manualAttestationsFor = (
   record && record.ctxId === ctxId && record.resultKey === resultKey
     ? record.checks
     : {}
+
+/** Cross-tab merge for one manual attestation toggle (Astra PR56 P1):
+ *  apply only `id` onto the PERSISTED record, never a rendered copy —
+ *  a stale tab checking UI must not resurrect a unit attestation
+ *  another tab withdrew. A persisted record bound to a different
+ *  spec/result contributes nothing (its checks are invalid here). */
+export const mergeManualCheckAttestation = (
+  persisted: ManualCheckAttestationRecord | null | undefined,
+  ctxId: string,
+  resultKey: string | null,
+  id: RequiredCheckId,
+  attested: boolean,
+): ManualCheckAttestationRecord => ({
+  ctxId,
+  resultKey,
+  checks: {
+    ...manualAttestationsFor(persisted, ctxId, resultKey),
+    [id]: attested,
+  },
+})

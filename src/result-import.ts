@@ -301,6 +301,29 @@ export type TaskSourceRecord = {
   sources: CompletionSource[]
 }
 
+/** Cross-tab merge for one implementation-item toggle (Astra PR56
+ *  P1): apply only `index` onto the PERSISTED record — a stale tab
+ *  checking item 2 must not resurrect item 1's manual attestation
+ *  another tab withdrew. A persisted record bound to a different
+ *  spec/result contributes no agent/manual provenance. */
+export function mergeTaskSourceToggle(
+  persisted: TaskSourceRecord | CompletionSource[] | null | undefined,
+  ctxId: string,
+  resultKey: string | null,
+  index: number,
+  checked: boolean,
+  length: number,
+  agentDoneTaskIds?: ReadonlySet<string>,
+): TaskSourceRecord {
+  const base = effectiveTaskSources(persisted, ctxId, resultKey, agentDoneTaskIds)
+  return {
+    ctxId,
+    resultKey,
+    sources: Array.from({ length }, (_, i) =>
+      i === index ? (checked ? 'manual' : null) : (base[i] ?? null)),
+  }
+}
+
 export function effectiveTaskSources(
   record: TaskSourceRecord | CompletionSource[] | null | undefined,
   ctxId: string,

@@ -94,8 +94,8 @@ import {
 import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
 import { writeClipboardText } from './clipboard'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
-import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
+import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
+import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
 import {
@@ -862,26 +862,36 @@ function Workspace({
     setSimulatedImplCount(0)
     setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
   }
+  // Cross-tab attestation toggles are locked persisted
+  // read-modify-writes (Astra PR56 P1, like preflight): only the
+  // toggled item changes on the persisted record, so a stale tab
+  // checking item 2 / UI can never resurrect item 1 / unit that
+  // another tab withdrew.
   const toggleTask = (index: number) => {
     const next = !tasks[index]
-    setTasks(tasks.map((v, i) => (i === index ? next : v)))
-    // A user toggle is a manual attestation (or its withdrawal) —
-    // labeled manual, never agent-reported, never simulated, bound
-    // to the current spec/result.
-    setTaskSourceRecord({
-      ctxId: currentCtxId,
-      resultKey: resultAttestationKey(currentImportedResult),
-      sources: tasks.map((_, i) =>
-        i === index ? (next ? 'manual' : null) : (taskSources[i] ?? null),
-      ),
-    })
+    const resultKey = resultAttestationKey(currentImportedResult)
+    const agentDone = new Set(
+      (currentImportedResult?.tasks ?? []).filter((t) => t.status === 'done').map((t) => t.id),
+    )
+    const update = () =>
+      persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
+        implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))) &&
+      persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
+        mergeTaskSourceToggle(old, currentCtxId, resultKey, index, next, implementationTaskNames.length, agentDone))
+    void (async () => {
+      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      if (!saved) notify('Task attestation could not be saved.')
+    })()
   }
   const attestRequiredCheck = (id: RequiredCheckId, attested: boolean) => {
-    setManualCheckRecord({
-      ctxId: currentCtxId,
-      resultKey: resultAttestationKey(currentImportedResult),
-      checks: { ...manualCheckAttestations, [id]: attested },
-    })
+    const resultKey = resultAttestationKey(currentImportedResult)
+    const update = () => persistSharedEvidence<ManualCheckAttestationRecord | null>(
+      projectKey('manual-check-attestations', project), null, (old) =>
+        mergeManualCheckAttestation(old, currentCtxId, resultKey, id, attested))
+    void (async () => {
+      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      if (!saved) notify('Check attestation could not be saved.')
+    })()
   }
   const bridge = useBridgeConnection(project, importedResult, {
     // Bridge-detected results validate exactly like manual import,
