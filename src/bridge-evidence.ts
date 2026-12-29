@@ -979,8 +979,11 @@ export function nextStrictRecord(input: {
     Boolean(result) &&
     !answersExportedRun(result, outstanding)
   if (!strict || strict.project !== project)
-    return expiredHistory
-      ? pendingStrictRecordFor(project, outstanding!)
+    // Known outstanding export with no answering result (incl. absent
+    // result on first connection): pending anchored, never the
+    // unrestricted wildcard (Dot PR #55 round 6 P2).
+    return outstanding && !answersExportedRun(result, outstanding)
+      ? pendingStrictRecordFor(project, outstanding)
       : strictRecordFor(project, result)
   if (strict.resultId === null && !strict.executionId) {
     if (expiredHistory) return pendingStrictRecordFor(project, outstanding!)

@@ -420,6 +420,35 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(strict, 'Demo', runC, exportB)).toBe(true)
   })
 
+  test('first connection, outstanding export, no result: pending anchored not wildcard (Dot round6 P2)', () => {
+    const exportB = {
+      ctxId: 'ctx-12345678', runId: 'run-bbbbbbbb',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: HEAD, repositoryId: null,
+    }
+    const strict = nextStrictRecord({
+      strict: null, project: 'Demo', result: null,
+      activeRun: exportB, outstandingRun: exportB,
+    })
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(runB))
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    // Later genuinely new offline export C: anchored transition works.
+    const runC = v3({
+      run: {
+        runId: 'run-cccccccc', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportC = { ...exportB, runId: 'run-cccccccc' }
+    expect(strictRequired(strict, 'Demo', runC, exportC)).toBe(false)
+  })
+
   test('snapshot validation accepts executionId, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),
