@@ -469,14 +469,21 @@ try {
   await page.waitForTimeout(800)
   const implBoxes = page.locator('.phase-tasks input[type="checkbox"]')
   for (let i = 0; i < await implBoxes.count(); i++) {
-    if (!(await implBoxes.nth(i).isChecked())) await implBoxes.nth(i).check()
+    // Attestation toggles are locked async RMW: click + wait state.
+    if (!(await implBoxes.nth(i).isChecked())) {
+      await implBoxes.nth(i).click()
+      await implBoxes.nth(i).and(page.locator(':checked')).waitFor()
+    }
   }
   await page.waitForTimeout(600)
   await page.getByRole('button', { name: /continue to testing/i }).click()
   await page.waitForTimeout(800)
   for (const label of ['Manually attest Build', 'Manually attest Typecheck', 'Manually attest UI tests']) {
     const box = page.getByLabel(label)
-    if (await box.count() && !(await box.isChecked())) await box.check()
+    if (await box.count() && !(await box.isChecked())) {
+      await box.click()
+      await box.and(page.locator(':checked')).waitFor()
+    }
   }
   await page.waitForTimeout(600)
   await page.getByRole('button', { name: /approve tests & continue/i }).click()
@@ -738,10 +745,7 @@ try {
   await importResultInput.setInputFiles(resultBPath)
   await page.getByText(/Imported agent-reported result from Strict provenance fixture B/).waitFor()
   await page.locator('.stage-step').nth(5).click()
-  for (const label of manualLabels) {
-    const box = page.getByLabel(label)
-    if (!(await box.isChecked())) await box.check()
-  }
+  for (const label of manualLabels) await setPreflightCheck(page, label, true)
   const strictRestored = {
     otherSpecConnected: otherHandoff.ctxId !== handoffB.ctxId && otherHandoff.run.repositoryId !== null,
     implementationEstablished: await page.getByLabel(/Implementation established/).isChecked(),
