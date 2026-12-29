@@ -347,6 +347,42 @@ describe('P1.3 stable strict binding across re-import', () => {
     ).toBe(resultId(legacy))
   })
 
+  test('reconnect with superseded binding anchors to outstanding export (Astra round4 P1)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    // Connect+accept A (binding A), disconnect, export B offline,
+    // reconnect with A attached + B outstanding, disconnect, import B.
+    let strict = strictRecordFor('Demo', v3())
+    strict = nextStrictRecord({
+      strict, project: 'Demo', result: v3(),
+      activeRun: exportB, outstandingRun: exportB,
+    })
+    expect(strict?.resultId).toBeNull()
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    // Positive control: genuinely new export after final disconnect,
+    // no reconnect in between — anchored transition permitted.
+    const boundA = strictRecordFor('Demo', v3())
+    expect(strictRequired(boundA, 'Demo', runB, exportB)).toBe(false)
+    // Bound A with A still outstanding + legacy history: binding A is
+    // preserved (not reset), so the later offline B export control
+    // above remains available.
+    const preserved = nextStrictRecord({
+      strict: boundA, project: 'Demo', result: v3({ schemaVersion: 1 }),
+      activeRun: exportA, outstandingRun: exportA,
+    })
+    expect(preserved?.executionId).toBe(stableExecutionId(v3()))
+  })
+
   test('snapshot validation accepts executionId, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),

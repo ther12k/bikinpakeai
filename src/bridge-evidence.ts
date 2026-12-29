@@ -825,14 +825,13 @@ export function evidenceLabel(input: {
  * the result file cannot mint a new execution identity and relax a
  * strict gate bound to this run. Null for legacy v1, which carries no
  * run binding to stabilize. */
-export function stableExecutionId(result: ImportedResult | null): string | null {
-  if (!result || result.schemaVersion !== 3) return null
-  const text = JSON.stringify([
-    result.ctxId,
-    result.run.runId,
-    result.run.specDigest,
-    result.run.handoffDigest,
-  ])
+const hashExecutionIdentity = (
+  ctxId: string,
+  runId: string,
+  specDigest: string,
+  handoffDigest: string,
+): string => {
+  const text = JSON.stringify([ctxId, runId, specDigest, handoffDigest])
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
     hash ^= text.charCodeAt(i)
@@ -840,6 +839,21 @@ export function stableExecutionId(result: ImportedResult | null): string | null 
   }
   return `exec-${(hash >>> 0).toString(16).padStart(8, '0')}`
 }
+
+export function stableExecutionId(result: ImportedResult | null): string | null {
+  if (!result || result.schemaVersion !== 3) return null
+  return hashExecutionIdentity(
+    result.ctxId,
+    result.run.runId,
+    result.run.specDigest,
+    result.run.handoffDigest,
+  )
+}
+
+/** Execution identity of a locally recorded export, before any result
+ * answers it. */
+export const exportedExecutionId = (run: ExportedRunRecord): string =>
+  hashExecutionIdentity(run.ctxId, run.runId, run.specDigest, run.handoffDigest)
 
 /** Strict evidence mode is explicit state, separate from the pin: it is
  * entered when the bridge connects for a project/run and only the
@@ -958,13 +972,27 @@ export function nextStrictRecord(input: {
     if (expiredHistory) return strict
     return strictRecordFor(project, result)
   }
+  // Reconnection with a superseded concrete binding (Astra PR #55
+  // round 4 P1): run B was exported offline while A stayed attached;
+  // re-entering bridge mode with B outstanding must anchor strict to
+  // B (pending wildcard), not retain A — otherwise B later reads as
+  // a different authorized execution although it was already
+  // outstanding at reconnect. A genuinely new export made after the
+  // final disconnect still permits its anchored transition, because
+  // no observation rewrites the binding in between.
+  if (
+    outstanding &&
+    strict.executionId !== exportedExecutionId(outstanding) &&
+    !answersExportedRun(result, outstanding)
+  )
+    return strictRecordFor(project, null)
   if (!result) return strict
   const sameExecution =
     (strict.executionId &&
       stableExecutionId(result) === strict.executionId) ||
     (strict.resultId !== null && strict.resultId === resultId(result))
   if (sameExecution) return strictRecordFor(project, result)
-  if (answersExportedRun(result, activeRun))
+  if (answersExportedRun(result, outstanding))
     return strictRecordFor(project, result)
   return strict
 }
