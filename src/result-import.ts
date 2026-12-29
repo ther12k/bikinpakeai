@@ -12,6 +12,12 @@ import {
   type Validation,
 } from './handoff-contract'
 import {
+  requiredCheckMatrix,
+  type ManualCheckAttestationRecord,
+  type RequiredCheckId,
+  type RequiredCheckMatrix,
+} from './required-checks'
+import {
   sameNullableCommit,
   shortRunId,
   type ExportedRunRecord,
@@ -19,6 +25,7 @@ import {
 } from './run-contract'
 
 export type { RunProvenance }
+export type { ManualCheckAttestationRecord, RequiredCheckId, RequiredCheckMatrix }
 
 export type ImportedResult = Result & { importedAt: string }
 
@@ -235,17 +242,90 @@ export function resultExpiryMessage(
 }
 
 /**
- * Testing passes only for a COMPLETED, current result whose
- * verification all passed (PR #7, Astra Check B). A partial/failed
- * result with passing checks is contradictory evidence — the agent
- * itself says the work is not done — so it must never make the
- * project release-ready. A superseded/legacy result held by an active
- * newer run does not pass either (Dot PR #16 P1).
+ * Where an implementation item's completion claim comes from (Astra
+ * re-review P1.2). Simulated and unknown-provenance checks are display
+ * state only: they never establish completion. Only an agent-reported
+ * `done` from the current result, or the user's own explicit manual
+ * attestation, counts — and the two stay labeled separately.
+ */
+export type CompletionSource = 'agent' | 'manual' | 'simulated' | 'unknown' | null
+
+export function implementationCompletion(
+  tasks: boolean[],
+  sources: CompletionSource[],
+): {
+  complete: boolean
+  established: number
+  agentReported: number
+  manuallyAttested: number
+  /** Checked but not established (simulated / provenance not recorded). */
+  unestablished: number[]
+} {
+  let agentReported = 0
+  let manuallyAttested = 0
+  const unestablished: number[] = []
+  tasks.forEach((checked, i) => {
+    if (!checked) return
+    if (sources[i] === 'agent') agentReported++
+    else if (sources[i] === 'manual') manuallyAttested++
+    else unestablished.push(i)
+  })
+  const established = agentReported + manuallyAttested
+  return {
+    complete: tasks.length > 0 && established === tasks.length,
+    established,
+    agentReported,
+    manuallyAttested,
+    unestablished,
+  }
+}
+
+/**
+ * Completion sources after accepting an imported result: items the
+ * agent reported `done` become agent-reported; items it reported
+ * not-done lose any prior claim (the agent's word on its own run
+ * beats an older checkbox); unreported items keep their existing
+ * source — simulation never fills them in.
+ */
+export function sourcesAfterImport(
+  sources: CompletionSource[],
+  taskStatuses: Record<string, ResultTaskStatus>,
+  count: number,
+): CompletionSource[] {
+  return Array.from({ length: count }, (_, i) => {
+    const status = taskStatuses[implTaskId(i)]
+    if (status === 'done') return 'agent'
+    if (status) return null
+    return sources[i] ?? null
+  })
+}
+
+/** Identity a manual check attestation binds to: the exact imported
+ *  result (re-import mints a new importedAt, so attestation does not
+ *  carry onto a re-imported copy), or null in manual mode. */
+export const resultAttestationKey = (
+  imported: ImportedResult | null,
+): string | null =>
+  imported
+    ? `${imported.ctxId}:${imported.importedAt}:${
+        imported.schemaVersion === 3 ? imported.run.runId : 'legacy-v1'
+      }`
+    : null
+
+/**
+ * Testing passes only when every required check (build, typecheck,
+ * unit, UI) is independently established — agent-reported passed or
+ * explicitly manually attested — for a COMPLETED, current result
+ * (Astra re-review P1.1). One passing command establishes only its
+ * own check. A partial/failed result, unfinished tasks, a failed or
+ * contradictory verification row, or an expired/superseded result
+ * never passes, whatever else was reported.
  */
 export const realTestsPassed = (
   imported: ImportedResult | null,
   currentCtxId: string,
   activeRun?: ActiveRun,
+  manualAttestations: Partial<Record<RequiredCheckId, boolean>> = {},
 ) =>
   Boolean(imported) &&
   imported!.status === 'completed' &&
@@ -254,34 +334,37 @@ export const realTestsPassed = (
   // contradictory and never passes Testing.
   (imported!.tasks ?? []).every((t) => t.status === 'done' || t.status === 'skipped') &&
   !isResultExpired(imported, currentCtxId, activeRun) &&
-  (imported!.verification?.length ?? 0) > 0 &&
-  imported!.verification.every((v) => v.status === 'passed')
+  requiredCheckMatrix(imported!.verification ?? [], manualAttestations)
+    .satisfied
 
 /**
- * Build/Testing completion, separating "no active run" from "active
- * run with no result for it yet" (Dot PR #16 P2). resultExpiry(null)
- * is null — nothing imported, nothing expired — so deriving from
- * expiry alone let a manual checklist + simulated tests satisfy
- * readiness after the FIRST v3 export, before any result answered
- * that run. While a v3 run is active for the current spec, Build and
- * Testing wait for currentResult (the matching imported result);
- * manual/simulation state is only evidence when no run is active.
- * An expired imported result (spec-changed/superseded/legacy) also
- * holds both stages, as before.
+ * Build/Testing completion from separated evidence sources (Astra
+ * re-review P1.1 + P1.2). Simulation is not an input: simulated
+ * implementation progress and simulated test rows can never satisfy
+ * Build, Testing, or readiness. Build needs every implementation
+ * item agent-reported done or manually attested; Testing needs the
+ * full required-check matrix. While a v3 run is active with no
+ * current result answering it, both wait for that result — manual
+ * state alone cannot pass an exported run.
  */
 export function buildTestsDone(input: {
   imported: ImportedResult | null
   currentCtxId: string
   activeRun?: ActiveRun
-  /** Manual implementation checklist all checked. */
-  tasksDone: boolean
-  /** Simulated verification all passed (pre-export manual mode). */
-  simulatedTestsPassed: boolean
+  /** Every implementation item agent-reported or manually attested
+   *  (see implementationCompletion); simulated checks excluded. */
+  implementationComplete: boolean
+  /** Manual required-check attestations bound to the current
+   *  spec/result (see manualAttestationsFor). */
+  manualCheckAttestations?: Partial<Record<RequiredCheckId, boolean>>
 }): {
   buildDone: boolean
   testsDone: boolean
   /** Active v3 run exported, but no current result answers it yet. */
   awaitingActiveRunResult: boolean
+  /** Required-check matrix for the current evidence (expired results
+   *  contribute no rows: history never establishes a check). */
+  requiredChecks: RequiredCheckMatrix
 } {
   const active =
     input.activeRun && input.activeRun.ctxId === input.currentCtxId
@@ -299,27 +382,38 @@ export function buildTestsDone(input: {
     input.activeRun,
   )
   // A current result with unfinished (blocked/in-progress) tasks
-  // holds Build too, even if the manual checklist is all checked:
+  // holds Build too, even if every implementation item is attested:
   // the board task the agent left blocked is not done.
   const currentTasksFinished =
     !current ||
     (current.tasks ?? []).every((t) => t.status === 'done' || t.status === 'skipped')
+  const requiredChecks = requiredCheckMatrix(
+    current?.verification ?? [],
+    // Manual attestation cannot establish checks for an expired or
+    // superseded result, nor pass an active run still awaiting its
+    // result.
+    expired || awaitingActiveRunResult
+      ? {}
+      : (input.manualCheckAttestations ?? {}),
+  )
+  const testsDone =
+    !awaitingActiveRunResult &&
+    !expired &&
+    currentTasksFinished &&
+    (!current || current.status === 'completed') &&
+    requiredChecks.satisfied
   return {
     awaitingActiveRunResult,
+    requiredChecks,
+    // Build is about established implementation items; a failed or
+    // partial verification status holds Testing/readiness below, not
+    // the implementation claim itself.
     buildDone:
       !awaitingActiveRunResult &&
       !expired &&
       currentTasksFinished &&
-      input.tasksDone,
-    testsDone: awaitingActiveRunResult
-      ? false
-      : input.imported
-        ? realTestsPassed(
-            input.imported,
-            input.currentCtxId,
-            input.activeRun,
-          )
-        : input.simulatedTestsPassed,
+      input.implementationComplete,
+    testsDone,
   }
 }
 

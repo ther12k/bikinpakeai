@@ -98,7 +98,12 @@ const resultFor = (handoff: HandoffV3, over: Record<string, unknown> = {}) => ({
     { path: 'src/b.ts', change: 'added' },
   ],
   commit: { sha: HEAD, branch: 'main' },
-  verification: [{ command: 'bun test', status: 'passed' }],
+  verification: [
+    { command: 'bun run build', status: 'passed' },
+    { command: 'bunx tsc --noEmit', status: 'passed' },
+    { command: 'bun test', status: 'passed' },
+    { command: 'bun run e2e', status: 'passed' },
+  ],
   artifacts: [],
   notes: [],
   ...over,
@@ -492,8 +497,7 @@ describe('S3b isolated failed-run Deploy hold', () => {
       imported: result,
       currentCtxId: handoffA.ctxId,
       activeRun,
-      tasksDone: true,
-      simulatedTestsPassed: true,
+      implementationComplete: true,
     })
     const label = evidenceLabel({ result, repo: repo(), pin, activeRun })
     return {
@@ -621,8 +625,7 @@ describe('additional agent family + manual workflow', () => {
       imported: applied.value.result,
       currentCtxId: handoffA.ctxId,
       activeRun: recordA,
-      tasksDone: true,
-      simulatedTestsPassed: false,
+      implementationComplete: true,
     })
     expect(
       evidenceLabel({ result: applied.value.result, repo: null, pin: null }).label,

@@ -33,5 +33,8 @@ test('dogfood handoff/result pair validates and applies', () => {
   expect(applied.ok).toBe(true)
   if (!applied.ok) return
   expect(applied.value.result.status).toBe('completed')
-  expect(realTestsPassed(applied.value.result, handoff.value.ctxId)).toBe(true)
+  // Historical dogfood result reported build + unit (+ `bun run check`,
+  // scope unknown) but no UI test command: under the required-check
+  // matrix it no longer establishes Testing (P1.1).
+  expect(realTestsPassed(applied.value.result, handoff.value.ctxId)).toBe(false)
 })

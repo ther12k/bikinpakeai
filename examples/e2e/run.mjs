@@ -329,13 +329,20 @@ try {
   } else record('Selected command locally verified', false, 'no run verification button')
 
   // Testing stage (index 4): stage-scoped, visible assertions — the exact
-  // verification row passed, locally verified at the accepted head, and the
-  // stage footer claims all test cases passed.
+  // verification row passed and locally verified at the accepted head.
+  // Readiness truth (P1.1): the fixture reported ONE node unit-test
+  // command, so only Unit is established; Build/Typecheck/UI must read
+  // missing — not established, and no "all test cases passed" claim.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[4].click())
   await page.getByRole('heading', { name: 'Testing' }).waitFor({ timeout: 10000 })
   const testingChecks = {
     heading: await page.getByRole('heading', { name: 'Testing' }).isVisible(),
-    allPassed: await page.getByText('All test cases passed').isVisible(),
+    noAllPassedClaim: (await page.getByText('All test cases passed').count()) === 0,
+    matrixMissing: await page.getByText(/Required checks not established: Build, Typecheck, UI tests/).first().isVisible(),
+    unitEstablished: await page.locator('.required-check-row', { hasText: 'Unit tests' })
+      .filter({ has: page.locator('.small-tag.green', { hasText: /agent-reported passed/ }) }).first().isVisible(),
+    uiMissing: await page.locator('.required-check-row', { hasText: 'UI tests' })
+      .filter({ has: page.locator('.small-tag.amber', { hasText: /missing — not established/ }) }).first().isVisible(),
     // Same rendered row must carry command AND passed (Dot PR #30 R1 P2).
     rowPassed: await page.locator('.test-list button', { hasText: 'node --test test/greet.test.mjs' })
       .filter({ has: page.locator('.small-tag.green', { hasText: /^passed$/ }) }).first().isVisible(),
@@ -346,9 +353,11 @@ try {
   await shot('06-testing')
 
   // Deploy stage (index 5), preflight only, no publish. Expected state is
-  // exact: production-build unchecked keeps the gate closed, so the footer
-  // must say Not ready, deployment must be Not observed, and no enabled
-  // publish/deploy action may exist.
+  // exact: implementation and required checks are both unestablished
+  // (single unit command, no impl items reported), so both derived
+  // preflight boxes stay unchecked, the footer must say Not ready,
+  // deployment must be Not observed, and no enabled publish/deploy
+  // action may exist.
   await page.evaluate(() => document.querySelectorAll('.stage-step')[5].click())
   await page.getByRole('heading', { name: 'Deploy', exact: true }).waitFor({ timeout: 10000 })
   for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
@@ -367,8 +376,10 @@ try {
     readyToReleaseNo: await page.getByText(/No — preflight gate/).isVisible(),
     deploymentNotObserved: await page.getByText('Not observed', { exact: true }).isVisible(),
     correlationUnknown: await page.getByText(/Accepted .* vs deployed unknown/).isVisible(),
-    prodBuildUnchecked: !(await page.getByLabel('Production build is ready').isChecked()),
-    uiTestsChecked: await page.getByLabel('UI test cases passed').isChecked(),
+    implUnchecked: !(await page.getByLabel(/Implementation established/).isChecked()),
+    requiredChecksUnchecked: !(await page.getByLabel(/Required checks established/).isChecked()),
+    noUiPassedClaim: (await page.getByText('UI test cases passed').count()) === 0,
+    missingNamed: await page.getByText(/Required checks not established: Build, Typecheck, UI tests/).first().isVisible(),
     envChecked: await page.getByLabel('Environment configured').isChecked(),
     noEnabledPublish: enabledPublish === 0,
   }

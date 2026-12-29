@@ -37,13 +37,22 @@
   },
   "verification": [
     {
-      "command": "bun run check",
+      "command": "bun run build",
+      "status": "passed"
+    },
+    {
+      "command": "bunx tsc --noEmit",
       "status": "passed"
     },
     {
       "command": "bun test tests/",
       "status": "passed",
-      "output": "all tests pass"
+      "output": "all unit tests pass"
+    },
+    {
+      "command": "bun run e2e",
+      "status": "passed",
+      "output": "UI flows pass"
     }
   ],
   "artifacts": [

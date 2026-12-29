@@ -89,8 +89,8 @@ or replayed result cannot satisfy the current run. Currency is also
 checked at use time: exporting a newer run of the same spec
 supersedes the accepted result and its pin immediately (displaced, not
 evidence and not archived — latest-slot limit below), a legacy v1 result cannot satisfy an active v3 run, and
-with an active run but no result yet, manual checks + simulation
-cannot pass Development/Testing/readiness.
+with an active run but no result yet, manual checks cannot pass Development/Testing/readiness
+(simulation never passes them, with or without an active run).
 Repo matching for v3 requires `headCommit` to match observed HEAD,
 explicit present-or-null base/head, and rejects
 `baseCommit == headCommit` with claimed changes on a clean tree as
@@ -179,10 +179,24 @@ it ships, do not claim run history.
 
 ## Verification evidence
 
-- Required checks are defined by the workspace/project (e.g. typecheck,
-  unit tests, build), independently of whatever list the agent
-  reported. Agent-reported rows are shown with their label; missing
-  required checks are shown as missing, not omitted.
+- Required checks are defined by the workspace, independently of
+  whatever list the agent reported: **build, typecheck, unit tests,
+  and UI tests** (`src/required-checks.ts`). Each must be established
+  independently — one passing command establishes only its own check
+  (a unit-test command never establishes the build or the UI tests),
+  and unknown-scope commands (`npm test`, `bun run check`) establish
+  nothing. Missing/skipped checks are shown as **missing — not
+  established**, never omitted or upgraded by a neighbouring pass.
+  A failed row beats a passed row for the same check and cannot be
+  attested over; a failed unclassified row blocks readiness.
+- Completion sources stay separate: **agent-reported** (imported
+  result), **manually attested** (the user's own explicit claim,
+  bound to the exact spec + result it was made against), and
+  **simulated** (display only). Simulation never checks
+  implementation items, never establishes a required check, and a
+  simulation-only project gets no affirmative release preflight.
+  Checked items with no recorded provenance (legacy state) establish
+  nothing until re-attested.
 - Each verification row records: name, command (as reported), status,
   output excerpt, evidence label, and the revision it applies to.
 - **Locally verified** (shown in the UI as "Selected command locally

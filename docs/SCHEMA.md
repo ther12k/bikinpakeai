@@ -92,7 +92,9 @@ entry clears it. Markers are never exported.
 | `chat-<mode>` | Design/Planning | agent-panel `Message[]` per mode |
 | `notes` | all | `{ id, text, time }[]` review notes |
 | `tasks` | Development | `boolean[]` implementation checklist |
-| `tests` | Testing | `(boolean \| null)[]` test-case results |
+| `task-sources` | Development | per-item completion provenance: `'agent' \| 'manual' \| 'simulated' \| 'unknown' \| null`[]; only agent/manual establish completion (optional; absent = provenance not recorded) |
+| `manual-check-attestations` | Testing | `{ ctxId, resultKey, checks } \| null` explicit manual required-check attestation bound to spec+result (optional) |
+| `tests` | Testing | `(boolean \| null)[]` simulated test-case results (display only, never readiness evidence) |
 | `test-fix` | Testing | whether the suggested fix was applied |
 | `environment` | Deploy | selected environment name |
 | `preflight` | Deploy | `boolean[5]`; indexes 0/1 are derived, never trusted |

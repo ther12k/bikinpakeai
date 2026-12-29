@@ -18,6 +18,7 @@ import {
   type ProjectSnapshotV2,
 } from './project-store'
 import { projectKey } from './storage-keys'
+import { requiredCheckMatrix } from './required-checks'
 
 export const STAGE_NAMES = [
   'Planning',
@@ -280,7 +281,8 @@ export function summarizeHandoff(
       ? 'none reported (Agent reported)'
       : result.verification
           .map((v) => `${v.command}: ${v.status}`)
-          .join('; ') + ' (Agent reported)'
+          .join('; ') +
+          ` (Agent reported; ${requiredCheckMatrix(result.verification).summary})`
     : 'no result file'
   return {
     project: handoff.project.name,
@@ -297,7 +299,9 @@ export function summarizeHandoff(
       },
       {
         name: 'Testing',
-        state: result ? 'verification reported by agent' : 'not established (no result)',
+        state: result
+          ? requiredCheckMatrix(result.verification).summary
+          : 'not established (no result)',
       },
       { name: 'Deploy', state: 'not established by CLI read' },
     ],
@@ -378,7 +382,8 @@ export function summarizeResultOnly(result: Result): CliSummary {
           ? 'none reported (Agent reported)'
           : result.verification
               .map((v) => `${v.command}: ${v.status}`)
-              .join('; ') + ' (Agent reported)',
+              .join('; ') +
+          ` (Agent reported; ${requiredCheckMatrix(result.verification).summary})`,
       locallyVerified: 'not established by CLI read',
       deploy: 'not established by CLI read',
     },

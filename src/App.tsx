@@ -77,7 +77,8 @@ import {
 } from './bridge-evidence'
 import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, isResultExpired, resultExpiryMessage, type AppliedResult, type ImportedResult } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, implementationCompletion, isResultExpired, resultAttestationKey, resultExpiryMessage, sourcesAfterImport, type AppliedResult, type CompletionSource, type ImportedResult, type ManualCheckAttestationRecord } from './result-import'
+import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
 import {
   composeProjectSnapshot,
@@ -525,6 +526,17 @@ function Workspace({
     projectKey('tasks', project),
     taskNames.map((_, i) => isSample && i < 5),
   )
+  // Completion provenance per implementation item (P1.2): agent-reported
+  // and manually attested items establish completion; simulated or
+  // unrecorded-provenance checks (incl. legacy state written before
+  // sources existed) never do.
+  const [taskSources, setTaskSources] = useStored<CompletionSource[]>(
+    projectKey('task-sources', project),
+    taskNames.map((_, i) => (isSample && i < 5 ? 'simulated' : null)),
+  )
+  // Simulated implementation progress: display only, never written
+  // into tasks/taskSources, never readiness evidence.
+  const [simulatedImplCount, setSimulatedImplCount] = useState(0)
   const [building, setBuilding] = useState(false)
   // M1 Task 4: real run result imported in Development (null = none yet,
   // every Dev/Testing surface stays labeled Simulated).
@@ -564,6 +576,13 @@ function Workspace({
     isSample ? initialReleases : [],
   )
   const [checks, setChecks] = useStored(projectKey('preflight', project), Array<boolean>(5).fill(isSample))
+  // Explicit manual attestation of required checks the agent did not
+  // establish, bound to the exact spec + imported result (P1.1).
+  const [manualCheckRecord, setManualCheckRecord] =
+    useStored<ManualCheckAttestationRecord | null>(
+      projectKey('manual-check-attestations', project),
+      null,
+    )
   const [publishing, setPublishing] = useState(false)
   // Identity captured at the Publish click; completion records exactly
   // this or aborts on drift (Dot PR14 P2).
@@ -631,13 +650,20 @@ function Workspace({
   // readiness: manual checklist + simulation only count when no run
   // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
   // alone let the first export pass on simulation).
+  const implCompletion = implementationCompletion(tasks, taskSources)
+  const manualCheckAttestations = manualAttestationsFor(
+    manualCheckRecord,
+    currentCtxId,
+    resultAttestationKey(currentImportedResult),
+  )
   const stageEvidence = buildTestsDone({
     imported: importedResult,
     currentCtxId,
     activeRun: storedRun,
-    tasksDone: tasks.every(Boolean),
-    simulatedTestsPassed: results.every((r) => r === true),
+    implementationComplete: implCompletion.complete,
+    manualCheckAttestations,
   })
+  const requiredChecks = stageEvidence.requiredChecks
   const awaitingRunResult = stageEvidence.awaitingActiveRunResult
   const awaitingMessage = storedRun
     ? `Run ${storedRun.runId.slice(0, 12)} is exported but no result answers it yet — import its result in Development. Manual checks and simulation cannot pass this run.`
@@ -662,7 +688,27 @@ function Workspace({
   const acceptResult = (applied: AppliedResult) => {
     setImportedResult(applied.result)
     setTasks(applied.implementation)
+    setTaskSources((old) =>
+      sourcesAfterImport(old, applied.taskStatuses, applied.implementation.length),
+    )
+    setSimulatedImplCount(0)
     setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+  }
+  const toggleTask = (index: number) => {
+    const next = !tasks[index]
+    setTasks(tasks.map((v, i) => (i === index ? next : v)))
+    // A user toggle is a manual attestation (or its withdrawal) —
+    // labeled manual, never agent-reported, never simulated.
+    setTaskSources((old) =>
+      tasks.map((_, i) => (i === index ? (next ? 'manual' : null) : (old[i] ?? null))),
+    )
+  }
+  const attestRequiredCheck = (id: RequiredCheckId, attested: boolean) => {
+    setManualCheckRecord({
+      ctxId: currentCtxId,
+      resultKey: resultAttestationKey(currentImportedResult),
+      checks: { ...manualCheckAttestations, [id]: attested },
+    })
   }
   const bridge = useBridgeConnection(project, importedResult, {
     // Bridge-detected results validate exactly like manual import,
@@ -754,6 +800,8 @@ function Workspace({
         [projectKey('branch-snapshots', project)]: snapshots,
         [projectKey('notes', project)]: notes,
         [projectKey('tasks', project)]: tasks,
+        [projectKey('task-sources', project)]: taskSources,
+        [projectKey('manual-check-attestations', project)]: manualCheckRecord,
         [projectKey('tests', project)]: results,
         [projectKey('test-fix', project)]: fixed,
         [projectKey('environment', project)]: environment,
@@ -875,27 +923,30 @@ function Workspace({
   }, [saveSignature])
   useEffect(() => {
     if (!building) return
-    const next = tasks.findIndex((t) => !t)
-    if (next < 0) {
+    // Simulation advances its own display counter only. It must never
+    // check implementation items, clear stale stages, or otherwise
+    // promote itself into readiness evidence (P1.2) — including when
+    // an imported result left items unreported.
+    if (simulatedImplCount >= tasks.length) {
       setBuilding(false)
-      setStaleStages((old) => old.filter((step) => step !== 3))
       return
     }
     const t = setTimeout(
-      () => setTasks((old) => old.map((v, i) => (i === next ? true : v))),
+      () => setSimulatedImplCount((n) => Math.min(tasks.length, n + 1)),
       420,
     )
     return () => clearTimeout(t)
-  }, [building, tasks, setTasks, setStaleStages])
+  }, [building, simulatedImplCount, tasks.length])
   useEffect(() => {
     if (!testing) return
     const t = setTimeout(() => {
       setResults(Array.from({ length: 8 }, (_, i) => i !== 4 || fixed))
       setTesting(false)
-      setStaleStages((old) => old.filter((step) => step !== 4))
+      // Simulated rows are display only: they never clear stale
+      // Testing or establish a required check (P1.1/P1.2).
     }, 1100)
     return () => clearTimeout(t)
-  }, [testing, fixed, setResults, setStaleStages])
+  }, [testing, fixed, setResults])
   useEffect(() => {
     if (!publishing) return
     const request = publishRequest.current
@@ -997,6 +1048,9 @@ function Workspace({
     // A result/handoff for the old plan must not pass the new one —
     // including via a simulated verification run clearing stale stage 4.
     setImportedResult(null)
+    setTaskSources((old) => old.map(() => null))
+    setManualCheckRecord(null)
+    setSimulatedImplCount(0)
     setHandoffCtx('')
     setHandoffRun(null)
     if (hasBoard) {
@@ -1021,7 +1075,15 @@ function Workspace({
   }
   const runImplementation = () => {
     if (building || !checkPriorApproval(3)) return
-    if (staleStages.includes(3)) setTasks((old) => old.map(() => false))
+    if (importedResult) {
+      // An imported result is agent evidence; simulation must never
+      // fill in the items it left unreported (P1.2).
+      notify(
+        'Simulation cannot complete an imported result. Import a newer result, or manually attest the remaining items in Development.',
+      )
+      return
+    }
+    setSimulatedImplCount(0)
     setBuilding(true)
   }
   const runVerification = (repair = false) => {
@@ -1122,6 +1184,22 @@ function Workspace({
         notify(expiryMessage ?? awaitingMessage ?? 'Imported result is expired — export a fresh handoff and import its result.')
         return
       }
+      if (stageEvidence.buildDone && staleStages.includes(3)) {
+        // Evidence is complete; only the stale-review marker holds the
+        // stage. Approving here is the user's review of that evidence.
+        setStaleStages((old) => old.filter((step) => step !== 3))
+        setApproved((a) => [...new Set([...a, 3])])
+        setStage(4)
+        notify('Development approved. Testing is ready.')
+        return
+      }
+      if (importedResult) {
+        // Partial agent report: simulation must not fill the gap (P1.2).
+        notify(
+          'The imported result does not establish every implementation item. Import a newer result, or manually attest the remaining items in Development.',
+        )
+        return
+      }
       runImplementation()
       return
     }
@@ -1132,10 +1210,18 @@ function Workspace({
         setStage(3)
         return
       }
+      if (stageEvidence.testsDone && staleStages.includes(4)) {
+        setStaleStages((old) => old.filter((step) => step !== 4))
+        setApproved((a) => [...new Set([...a, 4])])
+        setStage(5)
+        notify('Testing approved. Deploy preflight is ready.')
+        return
+      }
       if (importedResult) {
-        // Real failure: a simulated repair must not clear it (Dot P2).
-        notify('Fix it in your agent, then import the newest result in Development.')
-        setStage(3)
+        // Missing/failed required checks: a simulated repair must not
+        // clear them; attest manually in Testing or import a result
+        // that establishes every required check.
+        notify(`${requiredChecks.summary}. Import a newer result in Development, or manually attest missing checks in Testing.`)
         return
       }
       runVerification(!staleStages.includes(4))
@@ -1176,7 +1262,7 @@ function Workspace({
     buildDone
       ? 'Implementation ready for review'
       : 'Implementation in progress',
-    testsDone ? 'All test cases passed' : 'Test review in progress',
+    testsDone ? requiredChecks.summary : 'Required checks not established',
     releaseCurrent
       ? 'Release recorded locally'
       : deploy.ready
@@ -1200,15 +1286,15 @@ function Workspace({
       ? `Review your ${screens.length === 1 ? 'screen' : `${screens.length} screens`} before starting development.`
       : 'Add a screen to design your product, or continue without a preview.',
     buildDone
-      ? 'All tasks are complete. Continue to the testing workspace.'
+      ? `Every implementation item is established (${implCompletion.agentReported} agent-reported, ${implCompletion.manuallyAttested} manually attested). Continue to the testing workspace.`
       : resultExpired || awaitingRunResult
         ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
-        : `${tasks.filter(Boolean).length} of ${tasks.length} tasks complete. Run the agent to finish the implementation.`,
+        : `${implCompletion.established} of ${tasks.length} implementation items established (${implCompletion.agentReported} agent-reported, ${implCompletion.manuallyAttested} manually attested). Simulated progress does not count.`,
     testsDone
-      ? 'The application is ready for a release.'
+      ? `${requiredChecks.summary}. Continue to the deploy preflight.`
       : resultExpired || awaitingRunResult
         ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
-        : 'Review the test results and resolve any outstanding issues.',
+        : `${requiredChecks.summary}. One passing command establishes only its own check.`, 
     releaseCurrent
       ? `Your ${currentRelease?.env.toLowerCase()} release ${currentRelease?.version} is recorded locally — no hosted deployment observed.`
       : deploy.upstreamDone
@@ -1228,15 +1314,23 @@ function Workspace({
             : 'Approve tasks & start design',
     screens.length ? 'Approve design & continue' : 'Continue without screens',
     building
-      ? 'Implementing...'
+      ? 'Simulating...'
       : buildDone
         ? 'Continue to testing'
-        : staleStages.includes(3) ? 'Rerun implementation' : 'Continue implementation',
+        : stageEvidence.buildDone && staleStages.includes(3)
+          ? 'Approve development & continue'
+          : importedResult
+            ? 'Import updated result'
+            : 'Run simulation (not evidence)',
     testing
-      ? 'Running checks...'
+      ? 'Running simulated checks...'
       : testsDone
         ? 'Approve tests & continue'
-        : staleStages.includes(4) ? 'Rerun checks' : 'Resolve & run checks',
+        : stageEvidence.testsDone && staleStages.includes(4)
+          ? 'Approve tests & continue'
+          : importedResult
+            ? 'Resolve required checks'
+            : 'Run simulated checks (not evidence)',
     publishing
       ? 'Publishing release...'
       : releaseCurrent
@@ -1571,7 +1665,9 @@ function Workspace({
               project={project}
               template={template}
               tasks={tasks}
-              setTasks={setTasks}
+              taskSources={taskSources}
+              onToggleTask={toggleTask}
+              simulatedCount={simulatedImplCount}
               running={building}
               run={runImplementation}
               branch={branch}
@@ -1610,6 +1706,8 @@ function Workspace({
               resultExpired={resultExpired}
               expiryMessage={expiryMessage}
               awaitingMessage={awaitingRunResult ? awaitingMessage : null}
+              requiredChecks={requiredChecks}
+              onAttestCheck={attestRequiredCheck}
               bridge={bridge}
               notify={notify}
             />
@@ -1627,6 +1725,8 @@ function Workspace({
               publishing={publishing}
               published={releaseCurrent}
               checks={deploy.effectiveChecks}
+              requiredChecks={requiredChecks}
+              implementationEstablished={buildDone}
               evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
               readyToRelease={deploy.ready}
               acceptedRevisionSha={currentImportedResult?.commit?.sha ?? null}
@@ -1658,7 +1758,7 @@ function Workspace({
           </div>
           <button
             className="primary-btn approval-button"
-            disabled={busy || (activeStage === 5 && priorStage < 0 && !checks.every(Boolean))}
+            disabled={busy || (activeStage === 5 && priorStage < 0 && !releaseCurrent && !deploy.effectiveChecks.every(Boolean))}
             onClick={advance}
           >
             {activeStage === 5 && priorStage < 0 && !releaseCurrent && <Rocket size={14} />}
