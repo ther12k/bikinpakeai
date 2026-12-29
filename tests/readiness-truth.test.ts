@@ -664,4 +664,31 @@ describe('Astra/Dot ff788b2 final-review regressions', () => {
     })
     expect([...done].sort()).toEqual([0, 1, 2])
   })
+
+  test('Astra delta4: script passthrough, zero-test escapes, multiline establish nothing', () => {
+    expect(classifyVerificationCommand('bun run typecheck --noCheck')).toEqual([])
+    expect(classifyVerificationCommand('npm run build -- --mode development')).toEqual([])
+    expect(classifyVerificationCommand('bun run test:e2e:install-deps')).toEqual([])
+    expect(classifyVerificationCommand('bun test --pass-with-no-tests missing')).toEqual([])
+    expect(classifyVerificationCommand('bun test tests/readiness-truth.test.ts')).toEqual(['unit'])
+    expect(
+      classifyVerificationCommand('tsc --noEmit missing.ts\necho finished'),
+    ).toEqual([])
+    const base = [
+      { command: 'bun run build', status: 'passed' as const },
+      { command: 'bunx tsc --noEmit', status: 'passed' as const },
+      { command: 'bun run e2e', status: 'passed' as const },
+    ]
+    for (const output of [
+      '\x1b[36mℹ tests 0\x1b[39m\n\x1b[32mℹ pass 0\x1b[39m',
+      '<?xml version="1.0"?><testsuites tests="0" failures="0"></testsuites>',
+    ]) {
+      const m = requiredCheckMatrix([
+        ...base,
+        { command: 'node --test', status: 'passed', output },
+      ])
+      expect(m.satisfied).toBe(false)
+      expect(m.unestablished).toEqual(['unit'])
+    }
+  })
 })

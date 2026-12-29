@@ -66,7 +66,7 @@ export function classifyVerificationCommand(
   // have failed), `a; b` (exit status is b's alone), and pipes
   // (`a | tee` reports tee's exit). Only `&&` chains establish every
   // segment, by short-circuit semantics.
-  if (/\|\||;|\|/.test(command)) return []
+  if (/\|\||;|\||[\n\r]/.test(command)) return []
   // Quoted text is not shell structure we can verify: `echo "planned
   // && bun test"` must not split into fake segments. A command whose
   // meaning depends on quoting establishes nothing here.
@@ -107,6 +107,7 @@ function classifySegment(segment: string): RequiredCheckId | null {
         '--listfilesonly', '--listfiles', '--listtests', '--collect-only',
         '--watch', '-w', '--setup-only', '--fixtures', '--fixtures-per-test',
         '--collectonly', '--no-tests', '--passwithnotests',
+        '--pass-with-no-tests', '--allow-empty', '--allowempty',
       ].includes(t),
     )
   )
@@ -149,11 +150,21 @@ function classifySegment(segment: string): RequiredCheckId | null {
   if (['bun', 'npm', 'pnpm', 'yarn', 'deno'].includes(exe)) {
     const script = args[0] === 'run' ? args[1] : args[0]
     if (!script) return null
+    // Extra args can disable the script's check (`bun run typecheck
+    // --noCheck`); script contents are unseen, so any passthrough
+    // establishes nothing. Manual attestation covers filtered runs.
+    const extra = args.slice(args[0] === 'run' ? 2 : 1)
+    // `bun test <path>` path args still run tests; flags do not pass.
+    if (
+      extra.length &&
+      !(exe === 'bun' && script === 'test' && extra.every((a) => !a.startsWith('-')))
+    )
+      return null
     // A setup/discovery suffix makes it not the check, whatever the
     // prefix claims: test:e2e:install, build:setup, test:unit:list.
     if (
       script
-        .split(':')
+        .split(/[:\-_]/)
         .some((part) =>
           ['install', 'setup', 'verify', 'list', 'collect', 'download', 'init', 'doctor', 'open', 'codegen'].includes(part),
         )
@@ -277,12 +288,16 @@ export function requiredCheckMatrix(
 ): RequiredCheckMatrix {
   // A passed row whose own output says zero tests ran establishes
   // nothing (setup/discovery/empty-suite false positive).
-  const zeroTest = (row: VerificationRow) =>
-    row.status === 'passed' &&
-    typeof row.output === 'string' &&
-    /(?<!\d)0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed|to run)|(?<!\d)0 tests? ran|(?:^|\n)\s*[#ℹ✔✖•-]?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b/i.test(
-      row.output,
+  const zeroTest = (row: VerificationRow) => {
+    if (row.status !== 'passed' || typeof row.output !== 'string')
+      return false
+    // Strip ANSI colour codes: FORCE_COLOR summaries prefix counts
+    // with escape sequences that would hide a zero.
+    const out = row.output.replace(/\x1b\[[0-9;]*m/g, '')
+    return /(?<!\d)0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed|to run)|(?<!\d)0 tests? ran|(?:^|\n)\s*[#ℹ✔✖•-]?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b|tests="0"|tests='0'/i.test(
+      out,
     )
+  }
   verification = verification.map((row) =>
     zeroTest(row) ? { ...row, status: 'skipped' as const } : row,
   )
