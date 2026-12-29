@@ -71,9 +71,12 @@ Rules:
   or a Repo-matched pin until B's result is accepted. A legacy v1
   result likewise cannot satisfy an active v3 run. The same hold
   applies when NO result was ever imported: after the first v3
-  export, a manual checklist + simulated tests cannot pass
+  export, a manual checklist cannot pass
   Development/Testing/readiness until the active run's result is
-  accepted (manual/simulation evidence counts only with no active run).
+  accepted (manual attestation counts only with no active run;
+  simulation never counts). Testing additionally requires every
+  required check — build, typecheck, unit, UI — independently
+  established; one reported command establishes only its own check.
 - Companion exports reuse the outstanding run: copy prompt,
   `handoff.md`, and `bikinpakeai-handoff.v3.json` of an unchanged
   spec + `baseCommit` + `repositoryId` carry the identical

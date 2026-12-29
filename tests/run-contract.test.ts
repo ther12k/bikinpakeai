@@ -97,7 +97,12 @@ const resultFor = (handoff: HandoffV3, over: Record<string, unknown> = {}) => ({
   tasks: [{ id: 'task-1', status: 'done' }, { id: 'impl-02', status: 'done' }],
   changedFiles: [{ path: 'src/a.ts', change: 'modified' }],
   commit: { sha: HEAD, branch: 'main' },
-  verification: [{ command: 'bun test', status: 'passed' }],
+  verification: [
+    { command: 'bun run build', status: 'passed' },
+    { command: 'bunx tsc --noEmit', status: 'passed' },
+    { command: 'bun test', status: 'passed' },
+    { command: 'bun run e2e', status: 'passed' },
+  ],
   artifacts: [],
   notes: [],
   ...over,
@@ -718,7 +723,12 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
       status: 'completed', summary: 'done', tasks: [],
       changedFiles: [{ path: 'src/a.ts', change: 'modified' }],
       commit: { sha: HEAD, branch: 'main' },
-      verification: [{ command: 'bun test', status: 'passed' }],
+      verification: [
+    { command: 'bun run build', status: 'passed' },
+    { command: 'bunx tsc --noEmit', status: 'passed' },
+    { command: 'bun test', status: 'passed' },
+    { command: 'bun run e2e', status: 'passed' },
+  ],
       artifacts: [], notes: [],
       importedAt: '2026-12-15T01:00:00.000Z',
     } as ImportedResult
@@ -1007,13 +1017,16 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     dirty: false, changedFiles: [], observedAt: '2026-12-15T01:00:00.000Z',
   }
 
-  test('manual ready + simulation, never imported -> first v3 export holds readiness until matching result', () => {
-    // Pre-export manual mode: checklist + simulation pass (old rules).
+  test('manual ready (attested, not simulated), never imported -> first v3 export holds readiness until matching result', () => {
+    // Pre-export manual mode: manual attestation passes; simulation never does.
     const manual = buildTestsDone({
       imported: null, currentCtxId: 'ctx-x', activeRun: null,
-      tasksDone: true, simulatedTestsPassed: true,
+      implementationComplete: true,
+      manualCheckAttestations: {
+        build: true, typecheck: true, unit: true, ui: true,
+      },
     })
-    expect(manual).toEqual({
+    expect(manual).toMatchObject({
       buildDone: true, testsDone: true, awaitingActiveRunResult: false,
     })
     // First v3 export of the spec: no result imported yet. Expiry of
@@ -1023,9 +1036,12 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     expect(isResultExpired(null, handoff.ctxId, record)).toBe(false)
     const held = buildTestsDone({
       imported: null, currentCtxId: handoff.ctxId, activeRun: record,
-      tasksDone: true, simulatedTestsPassed: true,
+      implementationComplete: true,
+      manualCheckAttestations: {
+        build: true, typecheck: true, unit: true, ui: true,
+      },
     })
-    expect(held).toEqual({
+    expect(held).toMatchObject({
       buildDone: false, testsDone: false, awaitingActiveRunResult: true,
     })
     expect(
@@ -1049,16 +1065,16 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     if (!applied.ok) return
     const restored = buildTestsDone({
       imported: applied.value.result, currentCtxId: handoff.ctxId,
-      activeRun: record, tasksDone: true, simulatedTestsPassed: false,
+      activeRun: record, implementationComplete: true,
     })
-    expect(restored).toEqual({
+    expect(restored).toMatchObject({
       buildDone: true, testsDone: true, awaitingActiveRunResult: false,
     })
     // A record for another spec is not an active run: manual rules.
     expect(
       buildTestsDone({
         imported: null, currentCtxId: 'ctx-other', activeRun: record,
-        tasksDone: true, simulatedTestsPassed: true,
+        implementationComplete: true,
       }).awaitingActiveRunResult,
     ).toBe(false)
   })

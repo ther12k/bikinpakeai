@@ -67,14 +67,21 @@ import {
   applyResultImportAfterRead,
   currentResult,
   implTaskId,
+  establishedTaskDone,
+  implementationCompletion,
   isResultExpired,
   resultExpiryMessage,
   runBadge,
   runBindingLabel,
   type AppliedResult,
+  type CompletionSource,
   type ImportedResult,
   type ResultImportContext,
 } from '../result-import'
+import type {
+  RequiredCheckId,
+  RequiredCheckMatrix,
+} from '../required-checks'
 import { ScreenPreview } from './ClinicPreview'
 import { StarterPreviewSession } from './StarterPreview'
 import { starterCopyFor } from '../design-starters'
@@ -146,7 +153,9 @@ export function DevelopmentWorkspace({
   project,
   template = 'clinic',
   tasks,
-  setTasks,
+  taskSources,
+  onToggleTask,
+  simulatedCount,
   running,
   run,
   branch,
@@ -179,7 +188,9 @@ export function DevelopmentWorkspace({
   onExportHandoff: (ctxId: string, run: ExportedRunRecord) => void
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
-  setTasks: (tasks: boolean[]) => void
+  taskSources: CompletionSource[]
+  onToggleTask: (index: number) => void
+  simulatedCount: number
   running: boolean
   run: () => void
   branch: string
@@ -212,14 +223,17 @@ export function DevelopmentWorkspace({
   const [execSession] = useState(() => `sess-${Math.random().toString(36).slice(2, 10)}`)
   const [reservedRunId, setReservedRunId] = useState(() => newRunId())
   const resultInput = useRef<HTMLInputElement>(null)
-  const count = tasks.filter(Boolean).length
+  const completion = implementationCompletion(tasks, taskSources)
+  const count = completion.established
   const implementationTasks = template === 'clinic' ? taskNames : blankTaskNames
   // Spec identity only (ctx + digest): rendering never builds a full
   // handoff or mints a runId that would be discarded (Dot PR #16 P3).
   const specInput = {
     project, template, agent, branch, stack, plan, boardTasks,
+    // Exported done = established provenance only: simulated or
+    // unrecorded items export as not done (Astra PR #54 P2).
     implementationTasks: implementationTasks.map((name, i) => ({
-      name, done: Boolean(tasks[i]),
+      name, done: establishedTaskDone(tasks, taskSources)[i] ?? false,
     })),
     screens, settings,
   }
@@ -232,7 +246,7 @@ export function DevelopmentWorkspace({
     sessionId: execSession,
     harness: agent,
     model: agent === 'Luna' ? 'Luna' : execModel.trim(),
-    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · status ${boardTasks.map((t)=>t.status).join(',')}/${tasks.map((t)=>t?'1':'0').join('')} · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
+    scope: `${boardTasks.length} board tasks + ${implementationTasks.length} implementation tasks · status ${boardTasks.map((t)=>t.status).join(',')}/${establishedTaskDone(tasks, taskSources).map((t)=>t?'1':'0').join('')} · ${currentSpec.ctxId} · spec ${currentSpec.specDigest} · branch ${branch} · repo ${bridge.repo ? `${bridge.repo.repoId}@${bridge.repo.head}` : 'disconnected'}`,
     steps: normalizeSteps(execSteps),
     costRisk: agent === 'Luna'
       ? 'Luna worker usage may cost money; no deploy is authorized.'
@@ -312,7 +326,7 @@ export function DevelopmentWorkspace({
         boardTasks,
         implementationTasks: implementationTasks.map((name, i) => ({
           name,
-          done: Boolean(tasks[i]),
+          done: establishedTaskDone(tasks, taskSources)[i] ?? false,
         })),
         screens,
         settings,
@@ -844,12 +858,23 @@ export function DevelopmentWorkspace({
               <div className="section-title-row">
                 <h3>Implementation plan</h3>
                 <span>
-                  {count} / {tasks.length} tasks
+                  {count} / {tasks.length} established
                 </span>
               </div>
               <div className="progress-track">
                 <i style={{ width: `${count * 10}%` }} />
               </div>
+              <p className="handoff-note" role="status">
+                {completion.agentReported} agent-reported ·{' '}
+                {completion.manuallyAttested} manually attested
+                {completion.unestablished.length
+                  ? ` · ${completion.unestablished.length} checked without recorded provenance (not established)`
+                  : ''}
+                {simulatedCount > 0
+                  ? ` · simulated progress ${simulatedCount}/${tasks.length} (display only, not evidence)`
+                  : ''}
+                . Simulation never completes implementation items.
+              </p>
               {[
                 ['Frontend', 0, 4],
                 ['Service layer', 4, 8],
@@ -857,7 +882,14 @@ export function DevelopmentWorkspace({
               ].map(([label, start, end], n) => {
                 const from = Number(start)
                 const to = Number(end)
-                const done = tasks.slice(from, to).every(Boolean)
+                const done = tasks
+                  .slice(from, to)
+                  .every(
+                    (checked, i) =>
+                      checked &&
+                      (taskSources[from + i] === 'agent' ||
+                        taskSources[from + i] === 'manual'),
+                  )
                 const active = !done && (from === 0 || tasks[from - 1])
                 return (
                   <div
@@ -896,20 +928,32 @@ export function DevelopmentWorkspace({
                           <input
                             type="checkbox"
                             checked={tasks[from + i]}
-                            onChange={() =>
-                              setTasks(
-                                tasks.map((v, index) =>
-                                  index === from + i ? !v : v,
-                                ),
-                              )
-                            }
+                            onChange={() => onToggleTask(from + i)}
                           />
                           {task}
                           {taskStatuses[implTaskId(from + i)] && (
                             <span className="small-tag purple">
-                              {taskStatuses[implTaskId(from + i)]}
+                              agent: {taskStatuses[implTaskId(from + i)]}
                             </span>
                           )}
+                          {tasks[from + i] &&
+                            taskSources[from + i] === 'manual' && (
+                              <span className="small-tag gray">
+                                manually attested
+                              </span>
+                            )}
+                          {tasks[from + i] &&
+                            taskSources[from + i] === 'simulated' && (
+                              <span className="small-tag amber">
+                                simulated — not established
+                              </span>
+                            )}
+                          {tasks[from + i] &&
+                            !taskSources[from + i] && (
+                              <span className="small-tag amber">
+                                provenance not recorded — re-attest
+                              </span>
+                            )}
                         </label>
                       ))}
                     </div>
@@ -949,7 +993,7 @@ export function DevelopmentWorkspace({
                       </div>
                     ))
                   : implementationTasks
-                      .filter((_, i) => tasks[i])
+                      .filter((_, i) => tasks[i] && taskSources[i] === 'simulated')
                       .map((t, i) => (
                         <div key={t}>
                           <span className="small-tag green">Added</span>
@@ -1035,11 +1079,11 @@ export function DevelopmentWorkspace({
             )}
             {!importedResult && implementationTasks
               .map((t, i) =>
-                tasks[i] ? (
+                i < simulatedCount ? (
                   <div key={t}>
                     <i />
                     <time>14:{String(20 + i).padStart(2, '0')}</time>
-                    <span>{t}</span>
+                    <span>Simulated: {t}</span>
                   </div>
                 ) : null,
               )
@@ -1048,7 +1092,7 @@ export function DevelopmentWorkspace({
             {running && (
               <div>
                 <LoaderCircle size={12} className="spin" />
-                <span>Applying next task...</span>
+                <span>Simulating next task (not evidence)...</span>
               </div>
             )}
           </div>
@@ -1079,7 +1123,7 @@ export function DevelopmentWorkspace({
         <div className="panel-bottom-action">
           <button
             className="secondary-btn full-width"
-            disabled={running || count === tasks.length}
+            disabled={running || count === tasks.length || Boolean(importedResult)}
             onClick={run}
           >
             {running ? (
@@ -1090,10 +1134,12 @@ export function DevelopmentWorkspace({
               <Play size={14} />
             )}
             {running
-              ? 'Agent is working...'
+              ? 'Simulating (not evidence)...'
               : count === tasks.length
-                ? 'Implementation complete'
-                : 'Run agent'}
+                ? 'Implementation established'
+                : importedResult
+                  ? 'Simulation cannot complete an imported result'
+                  : 'Run simulation (not evidence)'}
           </button>
         </div>
       </aside>
@@ -1187,8 +1233,12 @@ export function TestingWorkspace({
   resultExpired = false,
   expiryMessage = null,
   awaitingMessage = null,
+  requiredChecks,
+  onAttestCheck,
   bridge,
 }: Common & {
+  requiredChecks: RequiredCheckMatrix
+  onAttestCheck: (id: RequiredCheckId, attested: boolean) => void
   bridge?: BridgeConnection
   resultExpired?: boolean
   /** Why the accepted result is expired/superseded history, if it is. */
@@ -1403,6 +1453,76 @@ export function TestingWorkspace({
                   {` · ${bridge.verification.argv.join(' ')} · exit ${bridge.verification.exitCode ?? '—'} at ${bridge.verification.head.slice(0, 7)} (bridge-run, bound to this run)`}
                 </p>
               )}
+              <div className="required-checks" aria-label="Required checks">
+                <p className="handoff-note" role="status">
+                  <strong>{requiredChecks.summary}</strong> — each required
+                  check must be established independently; one passing
+                  command establishes only its own check. Simulated checks
+                  establish nothing.
+                </p>
+                {requiredChecks.checks.map((check) => (
+                  <div key={check.id} className="required-check-row">
+                    {check.state === 'agent-passed' ? (
+                      <CheckCircle2 size={15} className="green-text" />
+                    ) : check.state === 'failed' ? (
+                      <CircleAlert size={15} className="red-text" />
+                    ) : check.state === 'manually-attested' ? (
+                      <ClipboardCheck size={15} />
+                    ) : (
+                      <Circle size={15} className="muted" />
+                    )}
+                    <span>
+                      <strong>{check.label}</strong> — {check.detail}
+                    </span>
+                    <span
+                      className={`small-tag ${
+                        check.state === 'agent-passed'
+                          ? 'green'
+                          : check.state === 'failed'
+                            ? 'red'
+                            : check.state === 'manually-attested'
+                              ? 'gray'
+                              : 'amber'
+                      }`}
+                    >
+                      {check.state === 'agent-passed'
+                        ? 'agent-reported passed'
+                        : check.state === 'manually-attested'
+                          ? 'manually attested'
+                          : check.state === 'failed'
+                            ? 'failed'
+                            : check.state === 'skipped'
+                              ? 'skipped — not established'
+                              : 'missing — not established'}
+                    </span>
+                    {(check.state === 'missing' ||
+                      check.state === 'skipped' ||
+                      check.state === 'manually-attested') && (
+                      <label>
+                        <input
+                          type="checkbox"
+                          aria-label={`Manually attest ${check.label}`}
+                          checked={check.state === 'manually-attested'}
+                          disabled={resultExpired || Boolean(awaitingMessage)}
+                          onChange={(e) =>
+                            onAttestCheck(check.id, e.target.checked)
+                          }
+                        />{' '}
+                        I ran this myself (manual attestation)
+                      </label>
+                    )}
+                  </div>
+                ))}
+                {requiredChecks.unclassified.length > 0 && (
+                  <p className="handoff-note">
+                    Reported but establishes no required check (scope
+                    unknown):{' '}
+                    {requiredChecks.unclassified
+                      .map((r) => `${r.command}: ${r.status}`)
+                      .join('; ')}
+                  </p>
+                )}
+              </div>
               <div className="test-list">
                 {importedResult
                   ? realRows.map((v, i) => (
@@ -1484,10 +1604,10 @@ export function TestingWorkspace({
                 <ShieldCheck size={32} className="green-text" />
                 <h3>No open issues</h3>
                 <p>{importedResult
-                  ? 'All imported verification commands passed or were skipped.'
+                  ? requiredChecks.summary
                   : !isClinic && results.includes(null)
-                    ? 'Run the simulated checks to see results.'
-                    : 'All simulated test cases are passing.'}</p>
+                    ? 'Run the simulated checks to see simulated results. Required checks still need agent-reported or manually attested evidence.'
+                    : 'All simulated test cases are passing — simulation establishes no required check.'}</p>
               </div>
             )
           ) : (
@@ -1544,7 +1664,7 @@ export function TestingWorkspace({
                     ? 'High priority'
                     : result === null
                       ? 'Not run'
-                      : 'Verified'}
+                      : 'Simulated pass'}
                 </span>
               </div>
               <strong>
@@ -1557,7 +1677,7 @@ export function TestingWorkspace({
                     ? 'The treatment date is required even when a date is selected. Apply the field-mapping fix and run the checks again.'
                     : 'The simulated validation did not pass. Apply the suggested fix and run the checks again.'
                   : result === true
-                    ? 'The expected interface and state changes were verified in the prototype.'
+                    ? 'Simulated only: the prototype shows the expected interface and state changes. This establishes no required check.'
                     : 'This check is ready to run with the next test suite.'}
               </p>
               <div className="inline-actions">
@@ -1975,6 +2095,8 @@ export function DeployWorkspace({
   published,
   checks,
   setChecks,
+  requiredChecks,
+  implementationEstablished = false,
   evidence,
   readyToRelease = false,
   acceptedRevisionSha = null,
@@ -1998,6 +2120,8 @@ export function DeployWorkspace({
   published: boolean
   checks: boolean[]
   setChecks: (v: boolean[]) => void
+  requiredChecks?: RequiredCheckMatrix
+  implementationEstablished?: boolean
   /** Preflight gate result; deployment evidence never feeds it. */
   readyToRelease?: boolean
   acceptedRevisionSha?: string | null
@@ -2061,8 +2185,10 @@ export function DeployWorkspace({
         ]
       : [
           'Workspace connected',
-          'Preview build is ready',
-          'All environment checks passed',
+          implementationEstablished
+            ? 'Implementation established (agent-reported or manually attested)'
+            : 'Implementation not established yet',
+          requiredChecks?.summary ?? 'Required checks not established',
           'Awaiting release approval',
         ]
   const [screenId, setScreenId] = useState('')
@@ -2140,8 +2266,8 @@ export function DeployWorkspace({
           </div>
           <div className="workflow-padding scope-list">
             {[
-              'Production build is ready',
-              'UI test cases passed',
+              'Implementation established (agent-reported or manually attested)',
+              'Required checks established (build, typecheck, unit, UI)',
               'Environment configured',
               'Local storage initialized',
               'Release settings reviewed',
@@ -2163,6 +2289,16 @@ export function DeployWorkspace({
                 {s}
               </label>
             ))}
+            {requiredChecks && (
+              <p className="handoff-note" role="status">
+                {requiredChecks.summary}
+                {requiredChecks.unestablished.length
+                  ? ' — missing or unestablished checks stay unchecked above; one passing command establishes only its own check.'
+                  : '.'}{' '}
+                Simulated progress and simulated checks never satisfy
+                preflight.
+              </p>
+            )}
             {evidence?.repoMatchRequired && evidence.label !== 'Repo matched' && (
               <p className="handoff-note import-error" role="alert">
                 Release gate blocked: bridge evidence is {evidence.label},

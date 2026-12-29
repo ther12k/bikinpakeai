@@ -10,8 +10,13 @@ export function completedStages(input: {
   staleStages: number[]
 }): Set<number> {
   const done = new Set(input.approved)
+  // Development/Testing completion is derived from current evidence,
+  // like Deploy: a persisted approval from earlier evidence must not
+  // retain its checkmark after a newer incomplete result.
   if (input.buildDone) done.add(3)
+  else done.delete(3)
   if (input.testsDone) done.add(4)
+  else done.delete(4)
   // Stage 5 completion is derived solely from current release
   // identity; a persisted approved[5] from another env/run is history.
   if (input.releaseCurrent) done.add(5)
@@ -48,8 +53,12 @@ export function deployReadiness(input: {
   const tasksFinished = !(input.unfinishedResultTasks ?? 0)
   const upstreamDone =
     input.designApproved && input.buildDone && input.testsDone && tasksFinished
-  // "Production build is ready" and "UI test cases passed" are facts about
-  // stages 4/5, so derive them instead of trusting stored checkboxes
+  // "Implementation established" and "Required checks established
+  // (build, typecheck, unit, UI)" are facts about stages 3/4, so
+  // derive them instead of trusting stored checkboxes. buildDone /
+  // testsDone already exclude simulation and incomplete required-
+  // check matrices (see buildTestsDone); a simulation-only project
+  // therefore gets no affirmative preflight.
   // (the sample project used to seed all five as true). A malformed stored
   // checklist (wrong length from an old/imported state) is normalized to
   // exactly five entries; missing manual checks count as not done.

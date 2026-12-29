@@ -516,6 +516,29 @@
 .test-cases-panel .workflow-padding {
   padding-top: 9px;
 }
+.required-checks {
+  margin-bottom: 10px;
+}
+.required-check-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 7px 6px;
+  font-size: 11px;
+  border-bottom: 1px solid #eeeaf3;
+}
+.required-check-row > span:first-of-type {
+  flex: 1 1 180px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.required-check-row label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+}
 .test-list > button {
   width: 100%;
   display: flex;

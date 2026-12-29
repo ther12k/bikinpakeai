@@ -96,7 +96,12 @@ describe('contradictory result readiness matrix', () => {
     ctxId = ctx,
   ): ImportedResult =>
     ({ status, verification, ctxId, importedAt: '2026-12-14T00:00:00.000Z' }) as ImportedResult
-  const passed = [{ command: 'bun test', status: 'passed' as const }]
+  const passed = [
+    { command: 'bun run build', status: 'passed' as const },
+    { command: 'bunx tsc --noEmit', status: 'passed' as const },
+    { command: 'bun test', status: 'passed' as const },
+    { command: 'bun run e2e', status: 'passed' as const },
+  ]
   const ready = (result: ImportedResult) =>
     deployReadiness({
       designApproved: true,
@@ -105,7 +110,7 @@ describe('contradictory result readiness matrix', () => {
       checks: [true, true, true, true, true],
     }).ready
 
-  test('completed + all verification passed is release-ready', () => {
+  test('completed + every required check passed is release-ready', () => {
     expect(realTestsPassed(imported('completed', passed), ctx)).toBe(true)
     expect(ready(imported('completed', passed))).toBe(true)
   })
@@ -157,8 +162,7 @@ test('completed result with blocked board task never passes readiness (Astra 202
   const { buildDone, testsDone } = buildTestsDone({
     imported: contradictory,
     currentCtxId: ctx,
-    tasksDone: true,
-    simulatedTestsPassed: true,
+    implementationComplete: true,
   })
   expect(buildDone).toBe(false)
   expect(testsDone).toBe(false)

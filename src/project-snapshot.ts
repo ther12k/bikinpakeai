@@ -91,6 +91,11 @@ export const PROJECT_KEY_BASES = [
   // so the release gate survives reload/migration. Never a token.
   'evidence-strict',
   'evidence-pin',
+  // Completion provenance + manual required-check attestation
+  // (P1.1/P1.2): optional — old snapshots without them import with
+  // provenance unrecorded, which never establishes completion.
+  'task-sources',
+  'manual-check-attestations',
 ] as const
 
 // Workspace-global keys that still describe the project being exported
@@ -682,6 +687,50 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'preflight':
       if (!isBooleanArray(value)) fail(`${key} must be an array of booleans.`)
       break
+    case 'task-sources': {
+      const sourceOk = (v: unknown) =>
+        v === null ||
+        v === 'agent' ||
+        v === 'manual' ||
+        v === 'simulated' ||
+        v === 'unknown'
+      // Current shape is a spec/result-bound record; a legacy bare
+      // array is accepted as unbound provenance (establishes nothing).
+      const ok =
+        value === null ||
+        (Array.isArray(value) && value.every(sourceOk)) ||
+        (isRecord(value) &&
+          typeof value.ctxId === 'string' &&
+          (value.resultKey === null || typeof value.resultKey === 'string') &&
+          Array.isArray(value.sources) &&
+          value.sources.every(sourceOk))
+      if (!ok)
+        fail(
+          `${key} must be null, a completion-source array, or { ctxId, resultKey, sources }.`,
+        )
+      break
+    }
+    case 'manual-check-attestations': {
+      if (value === null) break
+      const checksOk =
+        isRecord(value) &&
+        isRecord(value.checks) &&
+        Object.entries(value.checks).every(
+          ([id, v]) =>
+            ['build', 'typecheck', 'unit', 'ui'].includes(id) &&
+            typeof v === 'boolean',
+        )
+      if (
+        !isRecord(value) ||
+        typeof value.ctxId !== 'string' ||
+        !(value.resultKey === null || typeof value.resultKey === 'string') ||
+        !checksOk
+      )
+        fail(
+          `${key} must be null or { ctxId, resultKey, checks } with boolean required-check attestations.`,
+        )
+      break
+    }
     case 'tests':
       if (!Array.isArray(value) || !value.every((r) => r === null || typeof r === 'boolean'))
         fail(`${key} must be an array of booleans or nulls.`)
@@ -870,6 +919,7 @@ export function defaultStoredEntry(base: string): unknown {
     case 'evidence-strict':
     case 'evidence-pin':
     case 'handoff-run':
+    case 'manual-check-attestations':
       return null
     case 'screen':
     case 'task-plan-version':

@@ -33,8 +33,10 @@ describe('result import (M1 Task 4)', () => {
       'impl-02': 'done',
     })
     expect(applied.value.testingRows).toEqual([
-      { command: 'bun run check', status: 'passed' },
-      { command: 'bun test tests/', status: 'passed', output: 'all tests pass' },
+      { command: 'bun run build', status: 'passed' },
+      { command: 'bunx tsc --noEmit', status: 'passed' },
+      { command: 'bun test tests/', status: 'passed', output: 'all unit tests pass' },
+      { command: 'bun run e2e', status: 'passed', output: 'UI flows pass' },
     ])
     expect(applied.value.result.commit?.sha).toHaveLength(40)
     expect(isIsoDateTime(applied.value.result.importedAt)).toBe(true)

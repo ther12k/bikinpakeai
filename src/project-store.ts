@@ -109,6 +109,37 @@ function stripSecrets(
   )
 }
 
+/**
+ * A shareable snapshot must not transfer the sender's manual
+ * attestations as the recipient's own (Astra PR #54 P2): required-
+ * check attestations are dropped and manual implementation
+ * provenance is cleared, so the recipient re-attests explicitly.
+ * Agent-reported/simulated labels are historical claims and stay.
+ * Private-backup restoration retains attestations.
+ */
+export function stripManualAttestations(
+  entries: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = { ...entries }
+  delete out['manual-check-attestations']
+  const record = out['task-sources']
+  const clearManual = (sources: unknown[]) =>
+    sources.map((v) => (v === 'manual' ? null : v))
+  if (Array.isArray(record)) out['task-sources'] = clearManual(record)
+  else if (
+    record &&
+    typeof record === 'object' &&
+    Array.isArray((record as { sources?: unknown }).sources)
+  )
+    out['task-sources'] = {
+      ...(record as Record<string, unknown>),
+      sources: clearManual(
+        (record as { sources: unknown[] }).sources,
+      ),
+    }
+  return out
+}
+
 const hasEnvValues = (record: {
   state: Record<string, unknown>
   globals?: Record<string, unknown>
@@ -377,7 +408,9 @@ export class ProjectStoreImpl implements ProjectStore {
         template: record.template,
       },
       state:
-        kind === 'shareable' ? stripSecrets(record.state) : { ...record.state },
+        kind === 'shareable'
+          ? stripManualAttestations(stripSecrets(record.state))
+          : { ...record.state },
       ...(kind === 'private-backup'
         ? { globals: { ...record.globals } }
         : {}),
@@ -556,6 +589,9 @@ export function parseSnapshotV2(text: string): ProjectSnapshotV2 {
         )
     if (data.globals !== undefined)
       throw new SnapshotError('Shareable snapshot must not contain globals.')
+    // Crafted shareable files get the same attestation strip as export.
+    Object.assign(state, stripManualAttestations(state))
+    delete state['manual-check-attestations']
   }
   let globals: Record<string, unknown> | undefined
   if (data.globals !== undefined) {
