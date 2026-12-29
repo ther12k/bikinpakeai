@@ -71,7 +71,7 @@ export type BridgeConnection = {
   returnToManual: () => void
   /** Bind strict mode to a just-exported run immediately when
    * connected (no waiting for the next poll). */
-  bindStrictToExport: (run: ExportedRunRecord) => void
+  bindStrictToExport: (run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
   /** Bridge-detected result awaiting review; never auto-applied. */
   pendingResult: PendingResult | null
   acceptPendingResult: () => void
@@ -1090,8 +1090,10 @@ export function useBridgeConnection(
     repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult, activeRun: options?.activeRun ?? null }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
-    bindStrictToExport: (run) => {
-      if (!session.current) return
+    bindStrictToExport: (run, connectedAtDispatch = false) => {
+      // Connected at dispatch counts even if the session ended during
+      // an async export completion (clipboard copy).
+      if (!session.current && !connectedAtDispatch) return
       setStrict((strict) =>
         bindStrictOnExport({
           strict,

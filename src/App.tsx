@@ -1757,7 +1757,7 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              onExportHandoff={(ctxId, run) => {
+              onExportHandoff={(ctxId, run, connectedAtDispatch) => {
                 // Exporting a NEW run supersedes the previous result:
                 // persisted Development/Testing approvals belong to
                 // the old run and must not display as complete while
@@ -1770,7 +1770,7 @@ function Workspace({
                 setHandoffRun(run)
                 // Connected export binds strict immediately, before
                 // any bridge poll (Astra PR #55 final P1).
-                bridge.bindStrictToExport(run)
+                bridge.bindStrictToExport(run, connectedAtDispatch)
               }}
               onImportResult={acceptResult}
             />

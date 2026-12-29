@@ -31,6 +31,7 @@ import {
 } from '../src/verification'
 import { isValidStoredEntry } from '../src/project-snapshot'
 import { stripManualAttestations } from '../src/project-store'
+import { copyAgentPrompt } from '../src/clipboard'
 
 const HEAD = 'a'.repeat(40)
 const DIGEST = `sha256:${'1'.repeat(64)}`
@@ -496,6 +497,72 @@ describe('P1.3 stable strict binding across re-import', () => {
       }),
     ).toBe(boundA)
     expect(strictRequired(boundA, 'Demo', runB, exportB)).toBe(false)
+  })
+
+  test('deferred clipboard copy: disconnect during await keeps connected-origin strict (Dot round7 P1)', async () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    // Connected at dispatch; clipboard write deferred; disconnect
+    // happens before completion; completion records the export with
+    // the captured connected-at-dispatch context.
+    let connected = true
+    let strict = strictRecordFor('Demo', v3())
+    let releaseClipboard!: () => void
+    const clipboardGate = new Promise<void>((resolve) => {
+      releaseClipboard = resolve
+    })
+    const connectedAtDispatch = connected
+    const copy = copyAgentPrompt({
+      text: '# Handoff B',
+      ctxId: exportB.ctxId,
+      run: exportB,
+      clipboard: { writeText: () => clipboardGate },
+      onExportHandoff: (_ctxId, run) => {
+        if (run)
+          strict = bindStrictOnExport({
+            strict,
+            // Session is gone at completion; dispatch context governs.
+            connected: connected || connectedAtDispatch,
+            project: 'Demo',
+            result: v3(),
+            run,
+          })
+      },
+    })
+    connected = false // disconnect during the await
+    releaseClipboard()
+    expect(await copy).toBe(true)
+    expect(strict?.executionId).toBe(stableExecutionId(runB))
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    // Genuine offline copy positive control: no dispatch connection,
+    // binding untouched, anchored transition permitted.
+    const boundA = strictRecordFor('Demo', v3())
+    let offlineStrict = boundA
+    await copyAgentPrompt({
+      text: '# Handoff B',
+      ctxId: exportB.ctxId,
+      run: exportB,
+      clipboard: { writeText: async () => {} },
+      onExportHandoff: (_ctxId, run) => {
+        if (run)
+          offlineStrict = bindStrictOnExport({
+            strict: offlineStrict, connected: false,
+            project: 'Demo', result: v3(), run,
+          })
+      },
+    })
+    expect(offlineStrict).toBe(boundA)
+    expect(strictRequired(offlineStrict, 'Demo', runB, exportB)).toBe(false)
   })
 
   test('snapshot validation accepts executionId, rejects malformed', () => {
