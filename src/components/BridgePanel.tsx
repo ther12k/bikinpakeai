@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FolderGit2, Link2, Unlink } from 'lucide-react'
 import {
   evidenceLabel,
   matchResultToRepo,
   bindStrictOnExport,
-  bindStrictOnImport,
+  bindStrictOnContextChange,
   evidenceGateRequired,
   expectedBindingFromPin,
   expectedBindingFromRecord,
@@ -337,7 +337,7 @@ export function useBridgeConnection(
           project,
           result: importedResult,
           activeRun: callbacks.current?.activeRun ?? null,
-          outstandingRun: callbacks.current?.activeRun ?? callbacks.current?.exportedRun ?? null,
+          outstandingRun: callbacks.current?.exportedRun ?? null,
         }),
       )
       // Pin earning waits for the observed run diff (PR #17 S1b):
@@ -399,7 +399,8 @@ export function useBridgeConnection(
   // unavailable recheck downgrades its stored claim. A newer
   // exported run re-runs this against the new binding, so the old
   // result cannot keep (or re-earn) its pin for the new run.
-  const activeRunId = options?.activeRun?.runId ?? null
+  const activeRun = options?.activeRun ?? null
+  const activeRunId = activeRun?.runId ?? null
   useEffect(() => {
     if (!repo || !importedResult?.commit) return
     const forBase =
@@ -438,20 +439,22 @@ export function useBridgeConnection(
     expectedBindingFor,
   ])
 
-  // Bind strict mode to a newly imported run immediately while the
-  // bridge is active, not at the next observation/fetch.
-  useEffect(() => {
+  // Bind on commit, before a disconnect can follow a spec switch, even
+  // when the newly active export has no result and no poll has run.
+  const connected = Boolean(repo)
+  useLayoutEffect(() => {
+    if (!connected || (!importedResult && !activeRun)) return
     setStrict((strict) =>
-      bindStrictOnImport({
+      bindStrictOnContextChange({
         strict,
-        connected: Boolean(repo),
+        connected,
         project,
         result: importedResult,
-        activeRun: callbacks.current?.activeRun ?? null,
-        outstandingRun: callbacks.current?.activeRun ?? callbacks.current?.exportedRun ?? null,
+        activeRun,
+        outstandingRun: callbacks.current?.exportedRun ?? null,
       }),
     )
-  }, [repo, project, importedResult])
+  }, [connected, project, importedResult, activeRun, setStrict])
 
   const connect = useCallback(
     async (baseUrl: string, code: string) => {
@@ -1099,7 +1102,7 @@ export function useBridgeConnection(
     pin,
     label,
     expectedBinding: expectedBindingFor(),
-    repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult, activeRun: options?.activeRun ?? null }),
+    repoMatchRequired: evidenceGateRequired({ connected, strict, project, result: importedResult, activeRun }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
     bindStrictToExport: (run, connectedAtDispatch = false) => {

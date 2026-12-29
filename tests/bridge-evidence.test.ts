@@ -4,7 +4,7 @@ import {
   evidenceLabel,
   matchResultToRepo,
   resultId,
-  bindStrictOnImport,
+  bindStrictOnContextChange,
   evidenceGateRequired,
   strictRequired,
   type RepoState,
@@ -202,7 +202,7 @@ describe('gate transitions (Dot PR#9 round 3)', () => {
 describe('import while bridge active (Dot PR#9 round 4)', () => {
   test('import -> disconnect before observation stays blocked', () => {
     const rerun = result({ importedAt: '2026-12-14T04:00:00.000Z' })
-    let strict = bindStrictOnImport({
+    let strict = bindStrictOnContextChange({
       strict: { project: 'Demo', resultId: resultId(result()) },
       connected: true,
       project: 'Demo',
@@ -215,6 +215,6 @@ describe('import while bridge active (Dot PR#9 round 4)', () => {
     expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(false)
   })
   test('import while disconnected does not bind strict', () => {
-    expect(bindStrictOnImport({ strict: null, connected: false, project: 'Demo', result: result() })).toBeNull()
+    expect(bindStrictOnContextChange({ strict: null, connected: false, project: 'Demo', result: result() })).toBeNull()
   })
 })

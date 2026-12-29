@@ -522,39 +522,48 @@ try {
   }
   record('Run B clears stale checkmarks', Object.values(staleChecks).every(Boolean), JSON.stringify({ ...staleChecks, stepComplete }))
   await shot('07b-run-b-stale-checkmarks')
+  const writeCompletedResult = (exported, filename, agent) => {
+    const resultPath = path.join(outputDir, filename)
+    const { runId, specDigest, handoffDigest, baseCommit } = exported.run
+    fs.writeFileSync(resultPath, JSON.stringify({
+      ...result,
+      ctxId: exported.ctxId,
+      project: { name: exported.project.name },
+      run: { runId, specDigest, handoffDigest, baseCommit, headCommit: head },
+      agent: { name: agent },
+      tasks: [...exported.tasks, ...exported.implementation].map(({ id }) => ({ id, status: 'done' })),
+      verification: ['bun run build', 'bunx tsc --noEmit', 'bun test tests/', 'bun run e2e']
+        .map((command) => ({ command, status: 'passed' })),
+    }))
+    return resultPath
+  }
+  const setFrontend = async (target, frontend) => {
+    await target.getByRole('button', { name: 'Manage stack' }).click()
+    await target.getByLabel('Frontend', { exact: true }).selectOption(frontend)
+    await target.getByRole('button', { name: 'Save stack' }).click()
+  }
+  const downloadHandoff = async (target, filename) => {
+    await target.getByLabel('Your execution model').fill('e2e-fixture-model')
+    await target.getByRole('button', { name: /confirm design/i }).click()
+    const [download] = await Promise.all([
+      target.waitForEvent('download'),
+      target.getByRole('button', { name: /download bikinpakeai-handoff/i }).click(),
+    ])
+    const file = path.join(outputDir, filename)
+    await download.saveAs(file)
+    return JSON.parse(fs.readFileSync(file, 'utf8'))
+  }
   await page.locator('.stage-step').nth(3).click()
-  const resultBPath = path.join(outputDir, 'result-b.v3.json')
-  const { runId, specDigest, handoffDigest, baseCommit } = handoffB.run
-  fs.writeFileSync(resultBPath, JSON.stringify({
-    ...result,
-    run: { runId, specDigest, handoffDigest, baseCommit, headCommit: head },
-    agent: { name: 'Strict provenance fixture B' },
-    tasks: [...handoffB.tasks, ...handoffB.implementation].map(({ id }) => ({ id, status: 'done' })),
-    verification: ['bun run build', 'bunx tsc --noEmit', 'bun test tests/', 'bun run e2e']
-      .map((command) => ({ command, status: 'passed' })),
-  }))
+  const resultBPath = writeCompletedResult(handoffB, 'result-b.v3.json', 'Strict provenance fixture B')
   const importResultInput = page.getByLabel('Import run result JSON file')
   await importResultInput.setInputFiles(resultBPath)
   const attachedB = page.getByRole('status').filter({ hasText: /Agent-reported result attached: Strict provenance fixture B/ })
   await attachedB.waitFor()
-  const setFrontend = async (frontend) => {
-    await page.getByRole('button', { name: 'Manage stack' }).click()
-    await page.getByLabel('Frontend', { exact: true }).selectOption(frontend)
-    await page.getByRole('button', { name: 'Save stack' }).click()
-  }
   const originalFrontend = handoffB.repository.stack.Frontend
-  await setFrontend(originalFrontend === 'Next.js' ? 'Vue' : 'Next.js')
-  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
-  await page.getByRole('button', { name: /confirm design/i }).click()
-  const [otherDownload] = await Promise.all([
-    page.waitForEvent('download'),
-    page.getByRole('button', { name: /download bikinpakeai-handoff/i }).click(),
-  ])
-  const otherHandoffPath = path.join(outputDir, 'handoff-other-stack.v3.json')
-  await otherDownload.saveAs(otherHandoffPath)
-  const otherHandoff = JSON.parse(fs.readFileSync(otherHandoffPath, 'utf8'))
+  await setFrontend(page, originalFrontend === 'Next.js' ? 'Vue' : 'Next.js')
+  const otherHandoff = await downloadHandoff(page, 'handoff-other-stack.v3.json')
   await page.getByRole('button', { name: /disconnect bridge/i }).click()
-  await setFrontend(originalFrontend)
+  await setFrontend(page, originalFrontend)
   await attachedB.waitFor()
   await page.reload({ waitUntil: 'domcontentloaded' })
   await attachedB.waitFor()
@@ -584,6 +593,65 @@ try {
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
   await exercisePartialStarterImport(page)
   record('Partial starter snapshot isolation', true, 'Orphan remains isolated while original and newly appended copies navigate normally')
+
+  bridge.kill()
+  await new Promise((resolve) => bridge.once('exit', resolve))
+  await startBridge()
+  const pendingPage = await browser.newPage()
+  pendingPage.on('pageerror', (error) => pageErrors.push(error.message))
+  let heldPolls = 0
+  await pendingPage.route('**/api/repo/state', () => { heldPolls++ })
+  await pendingPage.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await pendingPage.fill('#new-project-name', 'Pending Spec Switch E2E')
+  await pendingPage.evaluate(() => document.querySelector('input[value="blank"]').click())
+  await pendingPage.getByRole('button', { name: /create project/i }).click()
+  await pendingPage.getByRole('button', { name: /generate tasks & continue/i }).click()
+  await pendingPage.getByRole('button', { name: /approve tasks & start design/i }).click()
+  await pendingPage.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
+  const pendingX = await downloadHandoff(pendingPage, 'handoff-pending-x.v3.json')
+  const frontendX = pendingX.repository.stack.Frontend
+  await setFrontend(pendingPage, frontendX === 'Next.js' ? 'Vue' : 'Next.js')
+  const pendingY = await downloadHandoff(pendingPage, 'handoff-pending-y.v3.json')
+  const waitForPendingRun = (exported) => pendingPage.getByRole('alert')
+    .filter({ hasText: `Run ${exported.run.runId.slice(0, 12)} is exported but no result answers it yet` }).waitFor()
+  await waitForPendingRun(pendingY)
+  await pendingPage.getByLabel('Bridge URL').fill(`http://127.0.0.1:${port}`)
+  await pendingPage.getByLabel('Pairing code').fill(code)
+  await pendingPage.getByRole('button', { name: /connect bridge/i }).click()
+  const disconnectPending = pendingPage.getByRole('button', { name: /disconnect bridge/i })
+  await disconnectPending.waitFor()
+  await setFrontend(pendingPage, frontendX)
+  await waitForPendingRun(pendingX)
+  await disconnectPending.click()
+  const importCompleted = async (exported, filename, agent) => {
+    await pendingPage.getByLabel('Import run result JSON file').setInputFiles(writeCompletedResult(exported, filename, agent))
+    await pendingPage.getByText(`Imported agent-reported result from ${agent}`, { exact: false }).waitFor()
+    await pendingPage.locator('.stage-step').nth(5).click()
+    for (const label of manualLabels) {
+      const box = pendingPage.getByLabel(label)
+      if (!(await box.isChecked())) await box.check()
+    }
+  }
+  await importCompleted(pendingX, 'result-pending-x.v3.json', 'Pending spec X fixture')
+  const pendingGate = {
+    offlineExportsForDifferentSpecs: pendingX.run.repositoryId === null && pendingY.run.repositoryId === null
+      && pendingX.run.specDigest !== pendingY.run.specDigest,
+    implementationEstablished: await pendingPage.getByLabel(/Implementation established/).isChecked(),
+    checksEstablished: await pendingPage.getByLabel(/Required checks established/).isChecked(),
+    evidenceHeld: await pendingPage.getByText(/Release gate blocked: bridge evidence is Agent reported/).isVisible(),
+    releaseHeld: await pendingPage.getByText(/No — preflight gate/).isVisible(),
+  }
+  record('Pending spec switch stays strict without refresh', Object.values(pendingGate).every(Boolean),
+    JSON.stringify({ ...pendingGate, heldPolls }))
+  await pendingPage.locator('.stage-step').nth(3).click()
+  const offlineZ = await downloadHandoff(pendingPage, 'handoff-offline-z.v3.json')
+  await importCompleted(offlineZ, 'result-offline-z.v3.json', 'New offline Z fixture')
+  record('New offline run may qualify without repo match', offlineZ.run.repositoryId === null
+    && offlineZ.run.specDigest === pendingX.run.specDigest && offlineZ.run.runId !== pendingX.run.runId
+    && await pendingPage.getByText(/Evidence mode: manual — Agent reported is accepted/).isVisible()
+    && await pendingPage.getByText(/Yes — preflight gate/).isVisible(), 'Fresh offline export and exact result, no manual reset')
+  await pendingPage.close()
+
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
   record('No console errors', consoleErrors.length === 0, consoleErrors.join('; ') || 'none')
@@ -608,7 +676,7 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Connected run stays strict across spec round-trip','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Connected run stays strict across spec round-trip','Design starter interactions','Partial starter snapshot isolation','Pending spec switch stays strict without refresh','New offline run may qualify without repo match','Mobile overflow zero','No page errors','No console errors']
 const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]

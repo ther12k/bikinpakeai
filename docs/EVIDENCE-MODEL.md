@@ -223,7 +223,9 @@ it ships, do not claim run history.
   re-importing the identical result JSON offline does not relax the
   gate — import timestamps and agent-claimed fields are not part of
   the execution identity, so editing the result cannot relax it
-  either. Earlier strict bindings remain strict across spec changes
+  either. Switching specs while connected binds an outstanding export
+  for the new spec before the next poll, even without a result. Earlier
+  strict bindings remain strict across spec changes
   and backup restores until an explicit return to manual mode. A new
   offline run may qualify in manual mode if its result exactly answers
   the export the operator made for it. A different claim with no export

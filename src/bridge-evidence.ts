@@ -979,7 +979,7 @@ function nextStrictBinding(input: {
   outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence {
   const { strict, project, result, activeRun } = input
-  const outstanding = input.outstandingRun ?? activeRun ?? null
+  const outstanding = activeRun ?? input.outstandingRun ?? null
   const expiredHistory =
     Boolean(outstanding) &&
     Boolean(result) &&
@@ -1046,10 +1046,9 @@ export const evidenceGateRequired = (input: {
   input.connected ||
   strictRequired(input.strict, input.project, input.result, input.activeRun)
 
-/** Importing a result while the bridge is active binds strict mode to
- * that run immediately — disconnecting before the next observation
- * cannot revert the gate to manual. */
-export const bindStrictOnImport = (input: {
+/** An accepted result or newly active export binds while connected,
+ * even if no result has arrived for that export yet. */
+export const bindStrictOnContextChange = (input: {
   strict: StrictEvidence
   connected: boolean
   project: string
@@ -1057,7 +1056,7 @@ export const bindStrictOnImport = (input: {
   activeRun?: ExportedRunRecord | null
   outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence =>
-  input.connected && input.result
+  input.connected && (input.result || input.activeRun)
     ? nextStrictRecord(input)
     : input.strict
 
