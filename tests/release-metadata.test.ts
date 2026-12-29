@@ -390,3 +390,14 @@ describe('currentRecordedRelease currency (Astra P1)', () => {
     expect(currentRecordedRelease([releases[1]], { env: 'Staging', branch: 'main', ctxId: result.ctxId })).toBeNull()
   })
 })
+
+describe('same-spec renewal supersedes release currency (Dot PR51 P2)', () => {
+  test('new runId or revision makes prior record historical', () => {
+    const v3result = { ...result, schemaVersion: 3, run: { runId: 'run-aaa' } } as unknown as ImportedResult
+    const rec = createReleaseRecord({ version: 'v0.4.3', env: 'Production', project: 'Demo', branch: 'main', result: v3result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T03:00:00.000Z') })
+    expect(rec.metadata?.runId).toBe('run-aaa')
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: HEAD })).not.toBeNull()
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-bbb', commitSha: HEAD })).toBeNull()
+    expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: 'b'.repeat(40) })).toBeNull()
+  })
+})

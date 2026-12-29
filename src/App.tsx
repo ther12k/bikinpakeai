@@ -648,6 +648,8 @@ function Workspace({
     env: environment,
     branch,
     ctxId: currentCtxId,
+    runId: storedRun?.runId ?? (currentImportedResult?.schemaVersion === 3 ? currentImportedResult.run.runId : null),
+    commitSha: currentImportedResult?.commit?.sha ?? null,
   })
   const releaseCurrent = Boolean(currentRelease) && !staleStages.includes(5)
   const doneStages = completedStages({
