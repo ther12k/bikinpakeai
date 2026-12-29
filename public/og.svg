@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#f7f3ff"/>
+  <rect x="72" y="72" width="1056" height="486" rx="24" fill="#ffffff" stroke="#e3dcf5"/>
+  <text x="120" y="190" font-family="sans-serif" font-size="44" font-weight="700" fill="#262035">bikinpake<tspan fill="#7c4dff">ai</tspan></text>
+  <text x="120" y="290" font-family="sans-serif" font-size="52" font-weight="700" fill="#262035">Ide sampai bukti implementasi,</text>
+  <text x="120" y="360" font-family="sans-serif" font-size="52" font-weight="700" fill="#262035">dengan coding agent pilihanmu.</text>
+  <text x="120" y="450" font-family="sans-serif" font-size="30" fill="#646273">Planning · Tasks · Design · Development · Testing · Deploy</text>
+</svg>
