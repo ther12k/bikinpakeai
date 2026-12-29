@@ -29,6 +29,11 @@ Path/symlink escapes from the bound root are refused.
   (`execution_status` false) and requires re-confirmation.
 - Evidence labels stay separate: result = Agent reported; MCP read
   does not establish Locally verified / GitHub observed / deployment.
+- Handoff/result binding is the canonical app/CLI/MCP decision
+  (`classifyPair`): `current` only when the result answers the present
+  handoff (v3 run binding / v1 ctx+project); `stale` is historical and
+  never reported as the current status, `unpaired` lacks a counterpart,
+  `invalid` failed validation or was refused.
 
 ## BYO harness examples
 Tested: stdio JSON-RPC smoke in `tests/mcp.test.ts`. Other MCP clients are expected to work via the same command + env but are not individually verified:

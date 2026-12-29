@@ -1172,7 +1172,7 @@ export function BridgePanel({
             explicit confirmation. Add{' '}
             <code>--allow-verify-trusted-repo --verify-command '[&quot;bun&quot;,&quot;test&quot;,&quot;tests/&quot;]'</code>{' '}
             to allowlist exact verification commands (argv, no shell)
-            for Locally verified evidence. Trusted repository code
+            for selected-command local verification evidence (other required checks are not established). Trusted repository code
             only: commands run with your user privileges, not
             sandboxed. Add{' '}
             <code>--github-repo owner/name</code> with{' '}
@@ -1381,7 +1381,7 @@ export function BridgePanel({
                 Local verification (operator-allowlisted, no shell,
                 trusted code only — your privileges, not sandboxed):{' '}
                 {bridge.localVerification.verified
-                  ? <strong>Locally verified</strong>
+                  ? <strong>Selected command locally verified</strong>
                   : bridge.verification
                     ? `not verified — ${bridge.localVerification.reason ?? bridge.verification.outcome}`
                     : 'not run yet'}

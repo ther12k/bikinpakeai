@@ -5,6 +5,7 @@ import {
   invalidatePublishOwner,
   setupPublishOwner,
   createReleaseRecord,
+  currentRecordedRelease,
   decideRecordRelease,
   exportReleaseMetadata,
   isRecordedRelease,
@@ -372,5 +373,20 @@ describe('release metadata snapshot validation', () => {
     withUrl.metadata!.preview.url = 'http://127.0.0.1:5173/'
     expect(validateReleaseMetadata(withUrl.metadata)).toBe(false)
     expect(JSON.stringify(exportReleaseMetadata('Demo', [recorded()]))).not.toContain('127.0.0.1')
+  })
+})
+
+describe('currentRecordedRelease currency (Astra P1)', () => {
+  const staging = () => createReleaseRecord({ version: 'v0.4.2', env: 'Staging', project: 'Demo', branch: 'main', result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T02:00:00.000Z') })
+  test('staging record never implies production; matching identity is current', () => {
+    const releases = [staging()]
+    expect(currentRecordedRelease(releases, { env: 'Production', branch: 'main', ctxId: result.ctxId })).toBeNull()
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'main', ctxId: result.ctxId })?.version).toBe('v0.4.2')
+  })
+  test('branch or spec drift and legacy rows are history only', () => {
+    const releases = [staging(), { version: 'v0.4.1', env: 'Staging', date: '2026-12-14' }]
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'feature', ctxId: result.ctxId })).toBeNull()
+    expect(currentRecordedRelease(releases, { env: 'Staging', branch: 'main', ctxId: 'ctx-other' })).toBeNull()
+    expect(currentRecordedRelease([releases[1]], { env: 'Staging', branch: 'main', ctxId: result.ctxId })).toBeNull()
   })
 })

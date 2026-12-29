@@ -5,7 +5,7 @@
 import { closeSync, fstatSync, lstatSync, openSync, readFileSync, realpathSync, writeSync, constants } from 'node:fs'
 import { join, resolve, sep } from 'node:path'
 import { confirmExecution, isExecutionConfirmed, resolvePlanTasksModel, EXECUTION_STEPS, type ExecutionConfirmation, type ExecutionRequest } from '../src/routing'
-import { parseResultJson, validateHandoff, pickTransportFile, RESULT_FILENAMES, HANDOFF_FILENAMES } from '../src/handoff-contract'
+import { parseResultJson, validateHandoff, classifyPair, pickTransportFile, RESULT_FILENAMES, HANDOFF_FILENAMES } from '../src/handoff-contract'
 
 const ROOT = realpathSync(resolve(process.env.BIKINPAKEAI_MCP_ROOT || process.cwd()))
 const TOKEN = process.env.BIKINPAKEAI_MCP_TOKEN || ''
@@ -50,6 +50,23 @@ const TOOLS = [
   { name: 'result_read', description: 'Read+validate bikinpakeai-result.v3.json (legacy v1 only when v3 absent) in bound root; agent-reported, not verified', inputSchema: { type: 'object', properties: {} } },
   { name: 'evidence_read', description: 'Evidence summary: result validation + advisory record presence (not binding), labels kept separate', inputSchema: { type: 'object', properties: {} } },
 ]
+
+function pairBinding() {
+  const h = readHandoff(); const r = readResult()
+  const invalid: string[] = []
+  let handoff = null; let result = null
+  if (h.refused) invalid.push('handoff refused: not a regular file')
+  else if (h.exists) {
+    try { const v = validateHandoff(JSON.parse(h.text ?? '')); if (v.ok) handoff = v.value; else invalid.push(...v.errors.map((e) => `handoff: ${e}`)) }
+    catch { invalid.push('handoff: invalid JSON') }
+  }
+  if (r.refused) invalid.push('result refused: not a regular file')
+  else if (r.exists) {
+    const v = parseResultJson(r.text ?? '')
+    if (v.ok) result = v.value; else invalid.push(...v.errors.map((e) => `result: ${e}`))
+  }
+  return { h, r, handoff, result, binding: classifyPair({ handoff, result, invalidErrors: invalid }) }
+}
 type Args = Record<string, unknown>
 function reqStr(a: Args, k: string): string { const v = a[k]; if (typeof v !== 'string' || !v.trim()) throw new Error(`${k} must be a non-empty string`); return v }
 function parseExecutionRequest(a: Args): ExecutionRequest {
@@ -63,7 +80,7 @@ function callTool(name: string, args: Args): unknown {
     case 'project_status': {
       const h = readHandoff(); const r = readResult()
       const state = (t: TransportRead) => t.refused ? 'present-refused' : !t.exists ? 'absent' : t.text === '' ? 'present-empty-invalid' : 'present'
-      return { root: ROOT, handoff: state(h), handoffFile: h.name, result: state(r) === 'present' ? 'present (agent-reported)' : state(r), resultFile: r.name, advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
+      const pair = pairBinding(); return { root: ROOT, handoff: state(h), handoffFile: h.name, result: state(r) === 'present' ? `present (agent-reported, ${pair.binding.status})` : state(r), resultFile: r.name, binding: pair.binding.status, bindingErrors: pair.binding.errors, advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp', stages: ['Planning', 'Tasks', 'Design', 'Development', 'Testing', 'Deploy'] }
     }
     case 'plan_tasks_route': return { ...resolvePlanTasksModel(args.solAvailable !== false), generation: 'manual-default; no live Sol/GLM call by MCP server', stages: ['Planning', 'Tasks'] }
     case 'execution_confirm': {
@@ -80,8 +97,8 @@ function callTool(name: string, args: Args): unknown {
     }
     case 'execution_status': return { harnessReportedConfirmed: isExecutionConfirmed(confirmation, parseExecutionRequest(args)), operatorConsent: 'unknown-not-established-by-mcp' }
     case 'handoff_read': { const r = readHandoff(); if (!r.exists && !r.refused) return { present: false, file: r.name }; if (r.refused || r.text === null) return { present: true, valid: false, file: r.name, errors: ['refused: not a regular file'] }; let parsed: unknown; try { parsed = JSON.parse(r.text) } catch { return { present: true, valid: false, file: r.name, errors: ['invalid JSON'] } } const v = validateHandoff(parsed); return { present: true, valid: v.ok, file: r.name, errors: v.ok ? [] : v.errors, handoff: v.ok ? v.value : undefined } }
-    case 'result_read': { const r = readResult(); if (!r.exists && !r.refused) return { present: false, file: r.name }; if (r.refused || r.text === null) return { present: true, valid: false, file: r.name, label: 'Agent reported', errors: ['refused: not a regular file'] }; const v = parseResultJson(r.text); return { present: true, valid: v.ok, file: r.name, label: 'Agent reported', errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
-    case 'evidence_read': { const r = readResult(); const v = r.text ? parseResultJson(r.text) : null; return { resultFile: r.name, agentReported: v?.ok ? v.value.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
+    case 'result_read': { const r = readResult(); if (!r.exists && !r.refused) return { present: false, file: r.name }; if (r.refused || r.text === null) return { present: true, valid: false, file: r.name, label: 'Agent reported', errors: ['refused: not a regular file'] }; const v = parseResultJson(r.text); const pair = pairBinding(); return { present: true, valid: v.ok, file: r.name, label: 'Agent reported', binding: pair.binding.status, bindingErrors: pair.binding.errors, currentStatus: pair.binding.status === 'current' && v.ok ? v.value.status : null, historicalStatus: v.ok ? v.value.status : null, errors: v.ok ? [] : v.errors, result: v.ok ? v.value : undefined } }
+    case 'evidence_read': { const pair = pairBinding(); const current = pair.binding.status === 'current'; return { resultFile: pair.r.name, handoffFile: pair.h.name, binding: pair.binding.status, bindingErrors: pair.binding.errors, agentReported: current && pair.result ? pair.result.status : pair.binding.status, historicalAgentReported: pair.result ? pair.result.status : 'absent/invalid', locallyVerified: 'not established by MCP read', githubObserved: 'not established by MCP read', deployment: 'not established by MCP read', advisoryRecordPresent: confirmation !== null, operatorConsent: 'unknown-not-established-by-mcp' } }
     default: throw new Error(`unknown tool ${name}`)
   }
 }

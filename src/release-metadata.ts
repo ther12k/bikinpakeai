@@ -63,6 +63,26 @@ export const isRecordedRelease = (
 export const releaseLabel = (release: Release): string =>
   isRecordedRelease(release) ? release.metadata.evidenceLabel : 'Simulated'
 
+/** Currency is derived from the recorded identity, never a bare
+ * published flag: a Staging record stays historical when the selector
+ * moves to Production, and branch/spec (ctx) drift does the same.
+ * Legacy/simulated rows are history only. Latest matching record wins. */
+export function currentRecordedRelease(
+  releases: Release[],
+  identity: { env: string; branch: string; ctxId: string },
+): (Release & { metadata: ReleaseMetadata }) | null {
+  for (const release of releases) {
+    if (!isRecordedRelease(release)) continue
+    if (release.env !== identity.env) continue
+    if (release.metadata.branch !== identity.branch) continue
+    // Manual records (ctxId null) bind no spec run; they cannot prove
+    // the current spec was released.
+    if (release.metadata.ctxId !== identity.ctxId) continue
+    return release
+  }
+  return null
+}
+
 const recordId = (seed: string) => {
   let hash = 0x811c9dc5
   for (let i = 0; i < seed.length; i++) {

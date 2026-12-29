@@ -64,6 +64,7 @@ import {
   capturePublishRequest,
   createPublishOwner,
   createReleaseRecord,
+  currentRecordedRelease,
   setupPublishOwner,
   decideRecordRelease,
   nextReleaseVersion,
@@ -643,7 +644,12 @@ function Workspace({
     : null
   const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
   const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
-  const releaseCurrent = published && !staleStages.includes(5)
+  const currentRelease = currentRecordedRelease(releases, {
+    env: environment,
+    branch,
+    ctxId: currentCtxId,
+  })
+  const releaseCurrent = Boolean(currentRelease) && !staleStages.includes(5)
   const doneStages = completedStages({
     approved,
     buildDone,
@@ -1170,7 +1176,7 @@ function Workspace({
       : 'Implementation in progress',
     testsDone ? 'All test cases passed' : 'Test review in progress',
     releaseCurrent
-      ? 'Release published'
+      ? 'Release recorded locally'
       : deploy.ready
         ? 'Ready to deploy'
         : deploy.upstreamDone
@@ -1202,7 +1208,7 @@ function Workspace({
         ? (expiryMessage ?? awaitingMessage ?? 'Imported result is expired and held as history.')
         : 'Review the test results and resolve any outstanding issues.',
     releaseCurrent
-      ? `Your ${environment.toLowerCase()} release record is available.`
+      ? `Your ${currentRelease?.env.toLowerCase()} release ${currentRelease?.version} is recorded locally — no hosted deployment observed.`
       : deploy.upstreamDone
         ? 'Review your configuration and publish the current version.'
         : 'Finish the earlier stages first — preflight reflects their real state.',
@@ -1821,7 +1827,7 @@ function Workspace({
         <Modal
           wide
           title={`${project} release preview`}
-          subtitle={releases[0] ? `${releases[0].version} / ${environment}` : environment}
+          subtitle={currentRelease ? `${currentRelease.version} / ${currentRelease.env} · recorded locally` : environment}
           onClose={() => setDialog(null)}
         >
           <div className="expanded-canvas">
