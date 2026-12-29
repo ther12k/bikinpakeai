@@ -127,6 +127,15 @@ export const nowTime = () =>
  */
 const sessionStore = new Map<string, unknown>()
 const storedSubscribers = new Map<string, Set<() => void>>()
+const sharedStoredRaw = new Map<string, string | null>()
+const unsavedSharedKeys = new Set<string>()
+const sharedEvidenceBases = new Set([
+  'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases',
+])
+const sharedEvidenceBase = (key: string) => {
+  const base = parseProjectKey(key)?.base
+  return base && sharedEvidenceBases.has(base) ? base : null
+}
 
 export function registerStoredValue(key: string, value: unknown): void {
   sessionStore.set(key, value)
@@ -144,6 +153,8 @@ export function getStoredSessionState(): Record<string, unknown> {
  */
 export function clearStoredSessionState(): void {
   sessionStore.clear()
+  sharedStoredRaw.clear()
+  unsavedSharedKeys.clear()
 }
 
 /**
@@ -258,7 +269,38 @@ export function resolveStoredValue<T>(
   }
 }
 
+export function readSharedEvidence<T>(key: string, initial: T, storage?: Pick<Storage, 'getItem'>): { value: T } | null {
+  const base = sharedEvidenceBase(key)
+  if (!base || unsavedSharedKeys.has(key)) return null
+  try {
+    const store = storage ?? localStorage
+    let raw = store.getItem(`${STORAGE_PREFIX}${key}`)
+    if (raw === null) {
+      const tombstone = tombstoneKeyFor(key)
+      const legacy = legacyFallbackKey(key)
+      if (legacy && !(tombstone && isValidTombstoneRaw(store.getItem(`${STORAGE_PREFIX}${tombstone}`))))
+        raw = store.getItem(`${STORAGE_PREFIX}${legacy}`)
+    }
+    if (sharedStoredRaw.has(key) && sharedStoredRaw.get(key) === raw)
+      return { value: sessionStore.get(key) as T }
+    const value = raw === null ? initial : JSON.parse(raw)
+    if (!isValidStoredEntry(base, value)) return null
+    sharedStoredRaw.set(key, raw)
+    sessionStore.set(key, value)
+    return { value }
+  } catch {
+    return null
+  }
+}
+
 export function readStoredValue<T>(key: string, initial: T): T {
+  if (sharedEvidenceBase(key)) {
+    const shared = readSharedEvidence(key, initial)
+    if (shared) return shared.value
+    if (sessionStore.has(key)) return sessionStore.get(key) as T
+    sessionStore.set(key, initial)
+    return initial
+  }
   if (sessionStore.has(key)) return sessionStore.get(key) as T
   const resolved = resolveStoredValue(key, initial, localStorage)
   sessionStore.set(key, resolved)
@@ -279,7 +321,16 @@ export function useStored<T>(key: string, initial: T) {
     const subscribers = storedSubscribers.get(key) ?? new Set<() => void>()
     storedSubscribers.set(key, subscribers)
     subscribers.add(notify)
+    const shared = sharedEvidenceBase(key)
+    const observedKeys = [key, legacyFallbackKey(key), tombstoneKeyFor(key)]
+      .filter(Boolean).map((entry) => `${STORAGE_PREFIX}${entry}`)
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === null || observedKeys.includes(event.key)))
+        notify()
+    }
+    if (shared) window.addEventListener('storage', onStorage)
     return () => {
+      if (shared) window.removeEventListener('storage', onStorage)
       subscribers.delete(notify)
       if (!subscribers.size) storedSubscribers.delete(key)
     }
@@ -309,6 +360,11 @@ export function createStoredSetter<T>(
         : update
     latest.current = next
     sessionStore.set(key, next)
+    const shared = sharedEvidenceBase(key)
+    if (shared) {
+      sharedStoredRaw.delete(key)
+      unsavedSharedKeys.add(key)
+    }
     // Journal before edit (Dot P2): intent and cache state are one
     // operation. If the intent cannot be written, abort the cache
     // write — an unjournaled cache edit could be overwritten by boot
@@ -325,8 +381,10 @@ export function createStoredSetter<T>(
       // Commit before navigating: a preview screen may unmount in the same event.
       try {
         const store = storage()
-        store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
+        const raw = JSON.stringify(next)
+        store.setItem(`${STORAGE_PREFIX}${key}`, raw)
         persisted = true
+        if (shared) unsavedSharedKeys.delete(key)
         // The value exists again: clear any import tombstone (P2-02).
         // Only after a successful persist — if the write failed, the
         // marker must stay so a reload cannot resurrect the legacy copy.

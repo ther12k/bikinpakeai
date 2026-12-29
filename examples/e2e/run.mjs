@@ -40,8 +40,8 @@ const record = (stage, pass, note) => {
   console.log(pass ? 'PASS' : 'FAIL', stage, note)
 }
 
-async function freePort() {
-  if (process.env.E2E_PORT) return Number(process.env.E2E_PORT)
+async function freePort(configured = process.env.E2E_PORT) {
+  if (configured) return Number(configured)
   return new Promise((resolve, reject) => {
     const srv = net.createServer()
     srv.once('error', reject)
@@ -115,25 +115,32 @@ console.log('bound', bound, 'base', baseHead, 'port', port)
 
 let bridge
 let code = ''
+let secondBridge
 // Restartable: pairing codes are one-time, so reconnect after a
 // disconnect means a fresh bridge process (same repo/port) — exactly
 // what an operator does.
-async function startBridge() {
-  bridge = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', String(port),
+async function startBridgeProcess(bridgePort) {
+  const child = spawn('bun', ['bridge/bridge.ts', '--repo', bound, '--port', String(bridgePort),
     '--workspace', artifact,
     '--allow-handoff-write', '--allow-verify-trusted-repo',
     '--verify-command', '["node","--test","test/greet.test.mjs"]'], { cwd: repo })
-  code = await new Promise((resolve, reject) => {
+  const pairingCode = await new Promise((resolve, reject) => {
     let out = ''
     const timer = setTimeout(() => reject(new Error('no pairing code: ' + out)), 20000)
-    bridge.stdout.on('data', (d) => {
+    child.stdout.on('data', (d) => {
       out += d
       const m = out.match(/Pairing code: (\d{6})/)
       if (m) { clearTimeout(timer); resolve(m[1]) }
     })
-    bridge.stderr.on('data', (d) => process.stderr.write(d))
-    bridge.once('exit', (c) => { clearTimeout(timer); reject(new Error(`bridge exited ${c}: ${out}`)) })
+    child.stderr.on('data', (d) => process.stderr.write(d))
+    child.once('exit', (c) => { clearTimeout(timer); reject(new Error(`bridge exited ${c}: ${out}`)) })
   })
+  return { child, pairingCode }
+}
+async function startBridge() {
+  const started = await startBridgeProcess(port)
+  bridge = started.child
+  code = started.pairingCode
   return code
 }
 let browser
@@ -491,6 +498,28 @@ try {
   }
   record('Run A checkmarks established', Object.values(baseline).every(Boolean), JSON.stringify({ ...baseline, baselineComplete, baselineApproved }))
   await shot('07a-run-a-established')
+  const secondBridgePort = await freePort(null)
+  const secondConnection = await startBridgeProcess(secondBridgePort)
+  secondBridge = secondConnection.child
+  const secondTab = await ctx.newPage()
+  secondTab.on('pageerror', (error) => pageErrors.push(error.message))
+  await secondTab.addInitScript(() => window.addEventListener('storage', (event) => {
+    if (window.delayEvidenceEvents) event.stopImmediatePropagation()
+  }))
+  const delayEvidenceEvents = (delay) => secondTab.evaluate((delay) => {
+    window.delayEvidenceEvents = delay
+    if (!delay) window.dispatchEvent(new StorageEvent('storage', { storageArea: localStorage }))
+  }, delay)
+  await secondTab.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await secondTab.locator('.stage-step').nth(3).click()
+  await secondTab.getByLabel('Bridge URL').fill(`http://127.0.0.1:${secondBridgePort}`)
+  await secondTab.getByLabel('Pairing code').fill(secondConnection.pairingCode)
+  await secondTab.getByRole('button', { name: /connect bridge/i }).click()
+  await secondTab.getByText(/Evidence: Repo matched/).waitFor()
+  await secondTab.locator('.stage-step').nth(5).click()
+  await secondTab.getByText(/Yes — preflight gate/).waitFor()
+  const releaseCount = () => secondTab.evaluate(() => Object.keys(localStorage)
+    .filter((key) => key.endsWith(':releases')).flatMap((key) => JSON.parse(localStorage.getItem(key))).length)
   const delayedWrite = async (whileResponseHeld, mode = 'written') => {
     const writeUrl = '**/api/handoff/write'
     let signalWritten, releaseResponse
@@ -544,8 +573,10 @@ try {
   const rejected = await delayedWrite(async () => {
     await page.locator('.stage-step').nth(5).click()
     await expectReleaseHeld(page)
+    await expectReleaseHeld(secondTab)
   }, 'rejected')
   await page.getByText(/Yes — preflight gate/).waitFor()
+  await secondTab.getByText(/Yes — preflight gate/).waitFor()
   expectedWriteError = null
   record('Confirmed write rejection restores prior readiness', rejected.run.runId === handoff.run.runId,
     'The bridge rejected the write before changing files; readiness returned only after the rejection arrived')
@@ -554,20 +585,33 @@ try {
   const releaseCheckGate = new Promise((resolve) => { resumeReleaseCheck = resolve })
   const holdReleaseCheck = async (route) => { await releaseCheckGate; await route.continue() }
   await page.route('**/api/repo/state', holdReleaseCheck)
+  let signalSecondCheck
+  const secondCheckStarted = new Promise((resolve) => { signalSecondCheck = resolve })
+  const holdSecondCheck = (route) => { signalSecondCheck(); return holdReleaseCheck(route) }
+  await secondTab.route('**/api/repo/state', holdSecondCheck)
   await page.getByRole('button', { name: 'Publish to production' }).click()
   await page.getByRole('button', { name: 'Publish release', exact: true }).click()
+  await delayEvidenceEvents(true)
+  await secondTab.getByRole('button', { name: 'Publish to production' }).click()
+  await secondTab.getByRole('button', { name: 'Publish release', exact: true }).click()
+  await secondCheckStarted
   await page.locator('.stage-step').nth(3).click()
   const handoffB = await delayedWrite(async () => {
     await page.locator('.stage-step').nth(5).click()
     await expectReleaseHeld(page)
     resumeReleaseCheck()
     await page.getByText(/Release not recorded:/).waitFor()
+    await secondTab.getByText(/Release not recorded:/).waitFor()
     const releases = await page.evaluate(() => Object.keys(localStorage)
       .filter((key) => key.endsWith(':releases')).flatMap((key) => JSON.parse(localStorage.getItem(key))))
     record('Unacknowledged write blocks in-flight release recording', releases.length === 0,
       'A was Repo matched at click; B was on disk before A’s release check completed. No local release was saved.')
+    record('Second tab rechecks pending writes at release completion', await releaseCount() === 0,
+      'Tab 2 began publishing A; tab 1 wrote B, and tab 2 rejected A before B was acknowledged even with storage events delayed.')
   })
   await page.unroute('**/api/repo/state', holdReleaseCheck)
+  await secondTab.unroute('**/api/repo/state', holdSecondCheck)
+  await delayEvidenceEvents(false)
   await waitForRecordedRun(handoffB)
   await page.getByText(/No — preflight gate/).waitFor()
   record('Delayed write supersedes ready evidence after leaving Development',
@@ -678,11 +722,33 @@ try {
   await page.getByText(/Evidence: Repo matched/).waitFor()
   await page.locator('.stage-step').nth(5).click()
   await page.getByText(/Yes — preflight gate/).waitFor()
+  await secondTab.locator('.stage-step').nth(3).click()
+  await secondTab.getByLabel('Import run result JSON file').setInputFiles(resultBPath)
+  await secondTab.getByText(/Imported agent-reported result from Strict provenance fixture B/).waitFor()
+  await secondTab.getByRole('button', { name: /refresh repo state/i }).click()
+  await secondTab.getByText(/Evidence: Repo matched/).waitFor()
+  await secondTab.locator('.stage-step').nth(5).click()
+  await secondTab.getByText(/Yes — preflight gate/).waitFor()
+  await secondTab.route('**/api/repo/state', () => {})
+  await secondTab.getByRole('button', { name: 'Publish to production' }).click()
+  await delayEvidenceEvents(true)
   await page.locator('.stage-step').nth(3).click()
   const delayedStack = await delayedWrite(async () => {
     await setFrontend(page, originalFrontend === 'Next.js' ? 'Vue' : 'Next.js')
   })
   await waitForRecordedRun(delayedStack)
+  await secondTab.waitForFunction(() => Object.keys(localStorage)
+    .filter((key) => key.endsWith(':handoff-write-holds')).every((key) => JSON.parse(localStorage.getItem(key)).length === 0))
+  const staleConfirmation = secondTab.getByRole('button', { name: 'Publish release', exact: true })
+  if (!await staleConfirmation.isEnabled()) throw new Error('Expected tab 2 to still show its stale ready confirmation')
+  await staleConfirmation.click()
+  await secondTab.getByText(/Release not recorded: preflight is no longer ready/).waitFor()
+  record('Second tab rechecks acknowledged export at release confirmation', await releaseCount() === 0,
+    'Tab 2 held an open confirmation for B; tab 1 acknowledged a replacement and removed the hold before tab 2 confirmed.')
+  await delayEvidenceEvents(false)
+  await secondTab.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await secondTab.getByText(/No — preflight gate/).waitFor()
+  await secondTab.close()
   await setFrontend(page, originalFrontend)
   await page.getByText(/superseded history/).first().waitFor()
   await importResultInput.setInputFiles(resultBPath)
@@ -859,7 +925,8 @@ try {
     } catch { /* diagnostics best-effort; exit code still fails */ }
   }
   await browser?.close().catch(() => {})
-  bridge.kill()
+  bridge?.kill()
+  secondBridge?.kill()
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
@@ -867,6 +934,8 @@ const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confi
 const EXPECTED_EXPORT_RACES = [
   'Confirmed write rejection restores prior readiness',
   'Unacknowledged write blocks in-flight release recording',
+  'Second tab rechecks pending writes at release completion',
+  'Second tab rechecks acknowledged export at release confirmation',
   'Delayed write supersedes ready evidence after leaving Development',
   'Delayed write supersedes ready evidence after stack round-trip',
   'Delayed write cannot replace a newer successful export',

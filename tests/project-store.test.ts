@@ -877,6 +877,51 @@ test('pending-key-only fault: journal failure aborts cache write; order is inten
   }
 })
 
+test('shared evidence reads remote holds, history and strict changes without waiting for events', async () => {
+  const { readSharedEvidence } = await import('../src/model')
+  const storage = new MemoryStorage()
+  const project = approvedIntentInput.project
+  const runA = exportedRunRecordOf(buildHandoff(approvedIntentInput))
+  const runB = { ...runA, runId: 'run-00000000-0000-4000-8000-000000000031' }
+  const holdsKey = projectKey('handoff-write-holds', project)
+  const historyKey = projectKey('handoff-run', project)
+  const strictKey = projectKey('evidence-strict', project)
+  const hold = { attemptId: runB.runId, ctxId: runB.ctxId, specDigest: runB.specDigest, repositoryId: 'test-repo' }
+  storage.setItem(`studio-v1:${historyKey}`, JSON.stringify(runA))
+  expect(readSharedEvidence(holdsKey, [], storage)?.value).toEqual([])
+  expect(readSharedEvidence(historyKey, null, storage)?.value).toEqual(runA)
+  expect(readSharedEvidence(strictKey, null, storage)?.value).toBe(null)
+  storage.setItem(`studio-v1:${holdsKey}`, JSON.stringify([hold]))
+  expect(readSharedEvidence(holdsKey, [], storage)?.value).toEqual([hold])
+  const strict = { project, resultId: null }
+  storage.setItem(`studio-v1:${strictKey}`, JSON.stringify(strict))
+  storage.setItem(`studio-v1:${historyKey}`, JSON.stringify(runB))
+  storage.setItem(`studio-v1:${holdsKey}`, '[]')
+  expect(readSharedEvidence(holdsKey, [], storage)?.value).toEqual([])
+  expect(readSharedEvidence(historyKey, null, storage)?.value).toEqual(runB)
+  expect(readSharedEvidence(strictKey, null, storage)?.value).toEqual(strict)
+})
+
+test('shared evidence fails closed for corrupt storage or a failed local strict write', async () => {
+  const { createStoredSetter, readSharedEvidence, readStoredValue } = await import('../src/model')
+  const storage = new MemoryStorage()
+  const project = 'Evidence store fault'
+  const key = projectKey('evidence-strict', project)
+  const latest = { current: null as { project: string; resultId: null } | null }
+  const setStrict = createStoredSetter(key, latest, () => {}, () => storage)
+  storage.setItem(`studio-v1:${key}`, '{broken')
+  expect(readSharedEvidence(key, null, storage)).toBeNull()
+  storage.removeItem(`studio-v1:${key}`)
+  storage.quota = 0
+  const strict = { project, resultId: null }
+  expect(setStrict(strict)).toBe(false)
+  expect(readStoredValue(key, null)).toEqual(strict)
+  expect(readSharedEvidence(key, null, storage)).toBeNull()
+  storage.quota = Infinity
+  expect(setStrict(strict)).toBe(true)
+  expect(readSharedEvidence(key, null, storage)?.value).toEqual(strict)
+})
+
 test('legacy pending intent shape (no baseDigest/superseded) recovers, not conflicts', async () => {
   const storage = new MemoryStorage()
   seedV1(storage, 'demo')

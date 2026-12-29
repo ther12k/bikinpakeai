@@ -33,6 +33,7 @@ import {
   getStoredSessionState,
   makeId,
   nowTime,
+  readSharedEvidence,
   readStoredValue,
   setStoredWriteListener,
   stages,
@@ -82,6 +83,7 @@ import {
 import {
   answersExportedRun,
   bindStrictOnExport,
+  evidenceGateRequired,
   expectedBindingFromPin,
   expectedBindingFromRecord,
   resultId,
@@ -92,7 +94,7 @@ import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
-import { generateRunId, HandoffExportOrder, hasHandoffWriteHold, recordExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
+import { generateRunId, HandoffExportOrder, hasHandoffWriteHold, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -308,12 +310,14 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => boolean
+type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => Promise<boolean>
 type BeginHandoffWrite = (project: string, run: ExportedRunRecord, repositoryId: string) =>
   ((outcome: BridgeHandoffWriteOutcome) => BridgeHandoffWriteOutcome) | null
 
 const writeHoldsKey = (project: string) => projectKey('handoff-write-holds', project)
 const unconfirmedWriteMessage = 'Repository handoff write not confirmed. Release stays blocked until the outcome is confirmed or a fresh write succeeds for this spec and repository.'
+const withEvidenceLock = <T,>(project: string, operation: () => T): Promise<T> =>
+  navigator.locks?.request(projectKey('handoff-evidence-lock', project), operation) ?? Promise.resolve(operation())
 
 function AppShell({
   storeNotice,
@@ -329,9 +333,9 @@ function AppShell({
   const [creating, setCreating] = useState(isCreateProjectPage)
   const [exportOrder] = useState(() => new HandoffExportOrder())
   const [inFlightWrites] = useState(() => new Set<string>())
-  const beginHandoffExport: BeginHandoffExport = (owner, run) => {
+  const prepareHandoffExport = (owner: string, run: ExportedRunRecord) => {
     const sequence = exportOrder.begin()
-    return (connected) => {
+    return (connected: boolean) => {
       const position = exportOrder.complete(owner, run, sequence)
       const historyKey = projectKey('handoff-run', owner)
       if (position === 'superseded')
@@ -351,9 +355,15 @@ function AppShell({
       return strictSaved && historySaved
     }
   }
+  const beginHandoffExport: BeginHandoffExport = (owner, run) => {
+    const recordSuccess = prepareHandoffExport(owner, run)
+    return (connected) => withEvidenceLock(owner, () => recordSuccess(connected))
+  }
   const beginHandoffWrite: BeginHandoffWrite = (owner, run, repositoryId) => {
     const key = writeHoldsKey(owner)
-    const holds = readStoredValue<HandoffWriteHold[]>(key, [])
+    const persisted = readSharedEvidence<HandoffWriteHold[]>(key, [])
+    if (!persisted) return null
+    const holds = persisted.value
     const recoverable = new Set(holds.filter((hold) =>
       hold.ctxId === run.ctxId && hold.specDigest === run.specDigest && hold.repositoryId === repositoryId &&
       !inFlightWrites.has(hold.attemptId),
@@ -364,7 +374,7 @@ function AppShell({
       updateStoredValue(key, [], holds)
       return null
     }
-    const recordSuccess = beginHandoffExport(owner, run)
+    const recordSuccess = prepareHandoffExport(owner, run)
     inFlightWrites.add(attemptId)
     return (outcome) => {
       inFlightWrites.delete(attemptId)
@@ -700,7 +710,7 @@ function Workspace({
         publishRequest.current = null
     }
   }, [project])
-  const liveRef = useRef({ project, environment, branch, currentCtxId: '', currentSpecDigest: '', importedResult, resultExpired: false, activeRunId: null as string | null, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, activeRunId: null as string | null, deployReady: false, evidenceCurrent: (): boolean => false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -742,8 +752,10 @@ function Workspace({
   })
   const currentCtxId = currentSpec.ctxId
   const writeHeld = hasHandoffWriteHold(writeHolds, currentCtxId, currentSpec.specDigest)
-  const isWriteHeldNow = (ctxId: string, specDigest: string) =>
-    hasHandoffWriteHold(readStoredValue<HandoffWriteHold[]>(writeHoldsKey(project), []), ctxId, specDigest)
+  const isWriteHeldNow = () => {
+    const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(project), [])
+    return !holds || hasHandoffWriteHold(holds.value, currentCtxId, currentSpec.specDigest)
+  }
   // The active exported run for this spec. Exporting run B of the same
   // spec supersedes accepted result A at USE time: A stays as history
   // but Build/Testing/readiness/pin are held until B's result is
@@ -882,10 +894,16 @@ function Workspace({
     exportedRun: handoffRun,
   })
   const writeExportedHandoff = async (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => {
-    const finish = beginHandoffWrite(project, run, input.expectedRepoId)
-    if (!finish)
-      return { ok: false as const, outcome: 'not-written' as const, error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
-    return finish(await bridge.writeHandoff(input, run))
+    const writeWithHold = async (): Promise<BridgeHandoffWriteOutcome> => {
+      const finish = await withEvidenceLock(project, () => beginHandoffWrite(project, run, input.expectedRepoId))
+      if (!finish)
+        return { ok: false, outcome: 'not-written', error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
+      const outcome = await bridge.writeHandoff(input, run)
+      return withEvidenceLock(project, () => finish(outcome))
+    }
+    return navigator.locks?.request(projectKey('handoff-repo-write-lock', project), { ifAvailable: true },
+      (lock) => lock ? writeWithHold() : { ok: false as const, outcome: 'not-written' as const, error: 'A repository handoff write is already in progress for this project. Nothing was sent.' },
+    ) ?? writeWithHold()
   }
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -904,7 +922,22 @@ function Workspace({
       label: bridge.label.label,
     },
   })
-  liveRef.current = { project, environment, branch, currentCtxId, currentSpecDigest: currentSpec.specDigest, importedResult, resultExpired, activeRunId: storedRun?.runId ?? null, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
+  const evidenceCurrent = () => {
+    if (isWriteHeldNow()) return false
+    const history = readSharedEvidence<ExportedRunHistory | null>(projectKey('handoff-run', project), null)
+    const result = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
+    const strict = readSharedEvidence<StrictEvidence>(projectKey('evidence-strict', project), null)
+    if (!history || !result || !strict) return false
+    const { status, run } = selectExportedRun(history.value, currentCtxId, currentSpec.specDigest)
+    if (status === 'inconsistent' || run?.runId !== storedRun?.runId ||
+      run?.handoffDigest !== storedRun?.handoffDigest || run?.baseCommit !== storedRun?.baseCommit ||
+      run?.repositoryId !== storedRun?.repositoryId) return false
+    if (JSON.stringify(result.value) !== JSON.stringify(importedResult)) return false
+    const eligible = currentResult(result.value, currentCtxId, history.value, currentSpec.specDigest, resultScope)
+    if (result.value && !eligible) return false
+    return evidenceGateRequired({ connected: Boolean(bridge.repo), strict: strict.value, project, result: eligible, activeRun: run }) === bridge.repoMatchRequired
+  }
+  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, activeRunId: storedRun?.runId ?? null, deployReady: deploy.ready, evidenceCurrent, repoMatchRequired: bridge.repoMatchRequired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -1122,54 +1155,54 @@ function Workspace({
           ? snapshot?.repo ?? null
           : liveRef.current.bridge?.repo ?? null
         const freshDiff = snapshot?.diff ?? null
-        // Re-read identity + full gate AFTER the await, immediately
-        // before persisting; edits during refresh must abort.
-        const live = liveRef.current
-        const tokenCurrent = publishRequest.current === request
-        const decision = request && tokenCurrent
-          ? decideRecordRelease({
-              request,
-              current: {
-                project: live.project,
-                env: live.environment,
-                branch: live.branch,
-                ctxId: live.currentCtxId,
-                resultId:
-                  live.importedResult && !live.resultExpired
-                    ? resultId(live.importedResult)
-                    : null,
-                deployReady: live.deployReady && !isWriteHeldNow(live.currentCtxId, live.currentSpecDigest),
-                repoMatchRequired: live.repoMatchRequired,
-                activeRunId: live.activeRunId,
-              },
-              freshRepo,
-              freshDiff,
-            })
-          : { ok: false as const, reason: 'publish request was superseded' }
-        publishRequest.current = null
-        setPublishing(false)
-        if (!decision.ok || !request || publishOwner.current.cancelled) {
-          notify(`Release not recorded: ${decision.ok ? 'publish cancelled by project switch' : decision.reason}.`)
-          return
-        }
-        setReleases((old) => [
-          createReleaseRecord({
-            version: nextReleaseVersion(old),
-            env: request.env,
-            project: request.project,
-            branch: request.branch,
-            result: request.result,
-            evidenceLabel: decision.evidenceLabel,
-            repoMatchRequired: request.repoMatchRequired,
-            previewProbe: request.previewProbe,
-            repoHead: freshRepo?.head ?? null,
-          }),
-          ...old,
-        ])
-        setPublished(true)
-        setStaleStages((old) => old.filter((step) => step !== 5))
-        setApproved((a) => [...new Set([...a, 5])])
-        notify('Release recorded locally with its evidence metadata')
+        await withEvidenceLock(project, () => {
+          const live = liveRef.current
+          const tokenCurrent = publishRequest.current === request
+          const decision = request && tokenCurrent
+            ? decideRecordRelease({
+                request,
+                current: {
+                  project: live.project,
+                  env: live.environment,
+                  branch: live.branch,
+                  ctxId: live.currentCtxId,
+                  resultId:
+                    live.importedResult && !live.resultExpired
+                      ? resultId(live.importedResult)
+                      : null,
+                  deployReady: live.deployReady && live.evidenceCurrent(),
+                  repoMatchRequired: live.repoMatchRequired,
+                  activeRunId: live.activeRunId,
+                },
+                freshRepo,
+                freshDiff,
+              })
+            : { ok: false as const, reason: 'publish request was superseded' }
+          publishRequest.current = null
+          setPublishing(false)
+          if (!decision.ok || !request || publishOwner.current.cancelled) {
+            notify(`Release not recorded: ${decision.ok ? 'publish cancelled by project switch' : decision.reason}.`)
+            return
+          }
+          setReleases((old) => [
+            createReleaseRecord({
+              version: nextReleaseVersion(old),
+              env: request.env,
+              project: request.project,
+              branch: request.branch,
+              result: request.result,
+              evidenceLabel: decision.evidenceLabel,
+              repoMatchRequired: request.repoMatchRequired,
+              previewProbe: request.previewProbe,
+              repoHead: freshRepo?.head ?? null,
+            }),
+            ...old,
+          ])
+          setPublished(true)
+          setStaleStages((old) => old.filter((step) => step !== 5))
+          setApproved((a) => [...new Set([...a, 5])])
+          notify('Release recorded locally with its evidence metadata')
+        })
       })()
     }, 1600)
     return () => clearTimeout(t)
@@ -1312,7 +1345,7 @@ function Workspace({
     return `I've saved this ${activeStage === 0 ? 'planning' : 'design'} feedback to your project notes. You can find it under your profile menu, in Review notes.`
   }
   const advance = () => {
-    if (activeStage >= 3 && isWriteHeldNow(currentCtxId, currentSpec.specDigest)) {
+    if (activeStage >= 3 && isWriteHeldNow()) {
       notify(unconfirmedWriteMessage)
       return
     }
@@ -2048,7 +2081,7 @@ function Workspace({
                 className="primary-btn"
                 disabled={!deploy.ready}
                 onClick={() => {
-                  if (!deploy.ready || isWriteHeldNow(currentCtxId, currentSpec.specDigest)) {
+                  if (!deploy.ready || !evidenceCurrent()) {
                     notify('Release not recorded: preflight is no longer ready.')
                     return
                   }
