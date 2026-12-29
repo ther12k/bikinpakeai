@@ -112,8 +112,9 @@ function stripSecrets(
 /**
  * A shareable snapshot must not transfer the sender's manual
  * attestations as the recipient's own (Astra PR #54 P2): required-
- * check attestations are dropped and manual implementation
- * provenance is cleared, so the recipient re-attests explicitly.
+ * check attestations are dropped, manual implementation
+ * provenance is cleared, and preflight attestations reset, so the
+ * recipient re-attests explicitly.
  * Agent-reported/simulated labels are historical claims and stay.
  * Private-backup restoration retains attestations.
  */
@@ -122,6 +123,10 @@ export function stripManualAttestations(
 ): Record<string, unknown> {
   const out = { ...entries }
   delete out['manual-check-attestations']
+  // Environment-scoped preflight attestations are manual attestations
+  // too: a shareable snapshot must not transfer them (Astra PR #55
+  // P2). Reset to no attestations; private backups preserve them.
+  if ('preflight' in out) out['preflight'] = {}
   const record = out['task-sources']
   const clearManual = (sources: unknown[]) =>
     sources.map((v) => (v === 'manual' ? null : v))

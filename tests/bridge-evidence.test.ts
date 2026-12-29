@@ -177,11 +177,13 @@ describe('strict evidence mode (Dot PR#9 round 2)', () => {
     expect(strictRequired(strict, 'Demo', result())).toBe(true)
     expect(strictRequired(strict, 'Other', result())).toBe(false)
   })
-  test('explicit manual mode (strict cleared) relaxes; other run not bound', () => {
+  test('explicit manual mode (strict cleared) relaxes; unanchored other claim stays strict', () => {
     expect(strictRequired(null, 'Demo', result())).toBe(false)
     const strict = { project: 'Demo', resultId: resultId(result()) }
     const rerun = result({ importedAt: '2026-12-14T02:00:00.000Z' })
-    expect(strictRequired(strict, 'Demo', rerun)).toBe(false)
+    // No export anchor for the replacement claim (Dot PR #55 P1):
+    // strict does not relax on identity inequality alone.
+    expect(strictRequired(strict, 'Demo', rerun)).toBe(true)
   })
 })
 
@@ -190,8 +192,9 @@ describe('gate transitions (Dot PR#9 round 3)', () => {
     const strict = { project: 'Demo', resultId: resultId(result()) }
     const rerun = result({ importedAt: '2026-12-14T03:00:00.000Z' })
     expect(evidenceGateRequired({ connected: true, strict, project: 'Demo', result: rerun })).toBe(true)
-    // After disconnect the old strict record does not bind the new run.
-    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(false)
+    // After disconnect an unanchored replacement claim stays strict;
+    // only an operator-exported new run or explicit manual relaxes.
+    expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: rerun })).toBe(true)
     expect(evidenceGateRequired({ connected: false, strict, project: 'Demo', result: result() })).toBe(true)
   })
 })

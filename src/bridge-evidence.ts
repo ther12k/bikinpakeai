@@ -818,21 +818,203 @@ export function evidenceLabel(input: {
   return { label: 'Agent reported', stale, binding: null, bindingNote: null }
 }
 
+/** Stable identity of one v3 execution: spec ctx + run + digests.
+ * Deliberately excludes importedAt (a re-import of the identical JSON
+ * is the same execution, Astra P1.3) and every agent-claimed field
+ * (status, commit, headCommit, changed files, verification): editing
+ * the result file cannot mint a new execution identity and relax a
+ * strict gate bound to this run. Null for legacy v1, which carries no
+ * run binding to stabilize. */
+const hashExecutionIdentity = (
+  ctxId: string,
+  runId: string,
+  specDigest: string,
+  handoffDigest: string,
+): string => {
+  const text = JSON.stringify([ctxId, runId, specDigest, handoffDigest])
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return `exec-${(hash >>> 0).toString(16).padStart(8, '0')}`
+}
+
+export function stableExecutionId(result: ImportedResult | null): string | null {
+  if (!result || result.schemaVersion !== 3) return null
+  return hashExecutionIdentity(
+    result.ctxId,
+    result.run.runId,
+    result.run.specDigest,
+    result.run.handoffDigest,
+  )
+}
+
+/** Execution identity of a locally recorded export, before any result
+ * answers it. */
+export const exportedExecutionId = (run: ExportedRunRecord): string =>
+  hashExecutionIdentity(run.ctxId, run.runId, run.specDigest, run.handoffDigest)
+
 /** Strict evidence mode is explicit state, separate from the pin: it is
  * entered when the bridge connects for a project/run and only the
  * user's explicit return-to-manual clears it. Disconnecting before any
- * match (dirty tree, HEAD mismatch) therefore stays strict. */
-export type StrictEvidence = { project: string; resultId: string | null } | null
+ * match (dirty tree, HEAD mismatch) therefore stays strict.
+ * `executionId` binds the gate to the stable v3 execution (see
+ * stableExecutionId); `resultId` is kept for legacy v1 binding and
+ * display. Records written before executionId existed have it absent:
+ * such a record cannot prove a v3 result is a different execution
+ * (its resultId embedded the old importedAt), so it fails closed for
+ * v3 results until reconnect rewrites it or the user returns to
+ * manual. An explicit null executionId means the bound result was
+ * legacy v1 (or none yet, when resultId is also null). */
+export type StrictEvidence = {
+  project: string
+  resultId: string | null
+  executionId?: string | null
+} | null
+
+/** The strict record for the currently accepted result (or none). */
+export const strictRecordFor = (
+  project: string,
+  result: ImportedResult | null,
+): StrictEvidence => ({
+  project,
+  resultId: result ? resultId(result) : null,
+  executionId: stableExecutionId(result),
+})
+
+/** Pending strict binding anchored to an outstanding export: resultId
+ * not yet known, execution identity known. Unlike the unrestricted
+ * wildcard (no identifiable export), this permits a later genuinely
+ * new offline export's anchored transition (Astra PR #55 round 5 P2)
+ * while keeping the outstanding run itself strict. */
+export const pendingStrictRecordFor = (
+  project: string,
+  run: ExportedRunRecord,
+): StrictEvidence => ({
+  project,
+  resultId: null,
+  executionId: exportedExecutionId(run),
+})
 
 export const strictRequired = (
   strict: StrictEvidence,
   project: string,
   result: ImportedResult | null,
-) =>
-  Boolean(strict) &&
-  strict!.project === project &&
-  (strict!.resultId === null ||
-    (result !== null && strict!.resultId === resultId(result)))
+  /** Locally recorded export for the current spec, when one exists.
+   * A transition away from the bound execution is permitted only when
+   * the new result answers this operator-authorized export exactly
+   * (ctx + runId + digests): a merely different imported claim — no
+   * export record, or a result that does not answer it — cannot relax
+   * strict mode (Dot PR #55 P1). Omit = no export anchor. */
+  activeRun?: ExportedRunRecord | null,
+): boolean => {
+  if (!strict || strict.project !== project) return false
+  // Entered before any result: binds whatever result arrives.
+  if (strict.resultId === null && !strict.executionId) return true
+  // Latched: losing/resetting the accepted result (e.g. plan change
+  // clears result + export) is not an authorized transition — strict
+  // stays until explicit manual return or a result answering a
+  // locally authorized new export (Dot PR #55 round 2 P1).
+  if (!result) return true
+  if (strict.executionId && stableExecutionId(result) === strict.executionId)
+    return true
+  if (strict.resultId !== null && strict.resultId === resultId(result))
+    return true
+  if (strict.executionId === undefined && result.schemaVersion === 3)
+    // Legacy record (pre-executionId): fail closed, see above. Even an
+    // export-anchored result cannot be proven a different execution
+    // than the one this record bound.
+    return true
+  // Different execution/claim: permitted only as an operator-exported
+  // new run. Anything else stays strict until explicit manual mode.
+  return !answersExportedRun(result, activeRun)
+}
+
+/** The result answers the locally recorded export exactly (ctx +
+ * runId + spec/handoff digests) — an operator-authorized execution,
+ * not merely a claimed identity. */
+export const answersExportedRun = (
+  result: ImportedResult | null,
+  activeRun?: ExportedRunRecord | null,
+): boolean =>
+  Boolean(
+    result &&
+      result.schemaVersion === 3 &&
+      activeRun &&
+      result.ctxId === activeRun.ctxId &&
+      result.run.runId === activeRun.runId &&
+      result.run.specDigest === activeRun.specDigest &&
+      result.run.handoffDigest === activeRun.handoffDigest,
+  )
+
+/**
+ * Next strict record when the bridge observes / a result is imported
+ * while connected. The bound execution may only be replaced by the
+ * same execution or an operator-exported new run: importing a legacy
+ * v1, expired, or otherwise unanchored different claim while connected
+ * must NOT overwrite (and thereby relax) the strict v3 binding —
+ * disconnecting and re-importing the original v3 result would then
+ * qualify in manual mode without explicit consent (Astra PR #55 P1).
+ * `outstandingRun` is the locally recorded export whether or not it
+ * currently answers the spec (temporary spec drift makes activeRun
+ * null, but the export is still outstanding): expired history must
+ * never become the binding while such an export exists — not on
+ * first connection, and not by consuming a pending wildcard during
+ * spec drift (Astra PR #55 round 3 P1). The binding then stays the
+ * pending wildcard until a result answering the export binds its
+ * execution, a new export is made, or the user returns to manual.
+ */
+export function nextStrictRecord(input: {
+  strict: StrictEvidence
+  project: string
+  result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
+  outstandingRun?: ExportedRunRecord | null
+}): StrictEvidence {
+  const { strict, project, result, activeRun } = input
+  const outstanding = input.outstandingRun ?? activeRun ?? null
+  const expiredHistory =
+    Boolean(outstanding) &&
+    Boolean(result) &&
+    !answersExportedRun(result, outstanding)
+  if (!strict || strict.project !== project)
+    // Known outstanding export with no answering result (incl. absent
+    // result on first connection): pending anchored, never the
+    // unrestricted wildcard (Dot PR #55 round 6 P2).
+    return outstanding && !answersExportedRun(result, outstanding)
+      ? pendingStrictRecordFor(project, outstanding)
+      : strictRecordFor(project, result)
+  if (strict.resultId === null && !strict.executionId) {
+    if (expiredHistory) return pendingStrictRecordFor(project, outstanding!)
+    if (!result && outstanding)
+      return pendingStrictRecordFor(project, outstanding)
+    return strictRecordFor(project, result)
+  }
+  // Reconnection with a superseded concrete binding (Astra PR #55
+  // round 4 P1): run B was exported offline while A stayed attached;
+  // re-entering bridge mode with B outstanding must anchor strict to
+  // B (pending wildcard), not retain A — otherwise B later reads as
+  // a different authorized execution although it was already
+  // outstanding at reconnect. A genuinely new export made after the
+  // final disconnect still permits its anchored transition, because
+  // no observation rewrites the binding in between.
+  if (
+    outstanding &&
+    strict.executionId !== exportedExecutionId(outstanding) &&
+    !answersExportedRun(result, outstanding)
+  )
+    return pendingStrictRecordFor(project, outstanding)
+  if (!result) return strict
+  const sameExecution =
+    (strict.executionId &&
+      stableExecutionId(result) === strict.executionId) ||
+    (strict.resultId !== null && strict.resultId === resultId(result))
+  if (sameExecution) return strictRecordFor(project, result)
+  if (answersExportedRun(result, outstanding))
+    return strictRecordFor(project, result)
+  return strict
+}
 
 /** While the bridge is connected the gate is strict for whatever run is
  * current — a result imported mid-connection is gated immediately, not
@@ -843,9 +1025,10 @@ export const evidenceGateRequired = (input: {
   strict: StrictEvidence
   project: string
   result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
 }) =>
   input.connected ||
-  strictRequired(input.strict, input.project, input.result)
+  strictRequired(input.strict, input.project, input.result, input.activeRun)
 
 /** Importing a result while the bridge is active binds strict mode to
  * that run immediately — disconnecting before the next observation
@@ -855,7 +1038,33 @@ export const bindStrictOnImport = (input: {
   connected: boolean
   project: string
   result: ImportedResult | null
+  activeRun?: ExportedRunRecord | null
+  outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence =>
   input.connected && input.result
-    ? { project: input.project, resultId: resultId(input.result) }
+    ? nextStrictRecord(input)
+    : input.strict
+
+/** Exporting a handoff while the bridge is connected binds strict
+ * mode to that export immediately — disconnecting before the next
+ * bridge poll must not leave the previous binding in place and let
+ * the connected export read as an authorized offline transition
+ * (Astra PR #55 final P1). Offline export is a no-op: a genuinely
+ * new offline export keeps its anchored transition. Result may be
+ * null (pending export) or superseded history. */
+export const bindStrictOnExport = (input: {
+  strict: StrictEvidence
+  connected: boolean
+  project: string
+  result: ImportedResult | null
+  run: ExportedRunRecord
+}): StrictEvidence =>
+  input.connected
+    ? nextStrictRecord({
+        strict: input.strict,
+        project: input.project,
+        result: input.result,
+        activeRun: input.run,
+        outstandingRun: input.run,
+      })
     : input.strict

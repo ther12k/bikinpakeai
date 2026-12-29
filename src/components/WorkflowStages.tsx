@@ -185,7 +185,7 @@ export function DevelopmentWorkspace({
   /** Last exported run binding; a v3 result must answer this exact
    * export when it matches the current spec ctx. */
   handoffRun: ExportedRunRecord | null
-  onExportHandoff: (ctxId: string, run: ExportedRunRecord) => void
+  onExportHandoff: (ctxId: string, run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
   taskSources: CompletionSource[]
@@ -361,6 +361,10 @@ export function DevelopmentWorkspace({
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
+    // Capture connection context at dispatch: disconnecting during
+    // the clipboard await must not turn this connected-origin export
+    // into an offline transition (Dot PR #55 round 7 P1).
+    const connectedAtDispatch = Boolean(bridge.repo)
     const generation = exportGuard.current.begin(owner)
     let stale = false
     // onExportHandoff fires only on a successful, still-current copy:
@@ -371,7 +375,7 @@ export function DevelopmentWorkspace({
       ctxId: handoff.ctxId,
       run: exportedRunRecordOf(handoff),
       onExportHandoff: (ctxId, run) => {
-        if (run) onExportHandoff(ctxId, run)
+        if (run) onExportHandoff(ctxId, run, connectedAtDispatch)
       },
       isCurrent: () =>
         mounted.current &&
@@ -413,7 +417,7 @@ export function DevelopmentWorkspace({
     link.click()
     // Deferred revoke: Safari/Firefox may cancel the download otherwise.
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    onExportHandoff(handoff.ctxId, exportedRunRecordOf(handoff))
+    onExportHandoff(handoff.ctxId, exportedRunRecordOf(handoff), Boolean(bridge.repo))
     notify(
       `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
     )
@@ -495,7 +499,7 @@ export function DevelopmentWorkspace({
       specIdentityOf(latestImport.current.specInput).ctxId === preview.ctxId
     ) {
       const handoff = JSON.parse(preview.json)
-      onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff))
+      onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff), true)
     }
     notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.ctxId}, ${shortRunId(preview.runId)})`)
   }
@@ -2289,6 +2293,11 @@ export function DeployWorkspace({
                 {s}
               </label>
             ))}
+            <p className="handoff-note" role="status">
+              Manual attestations below are scoped to {environment} only —
+              attesting here does not attest the other environment, and
+              switching back restores this environment's own attestations.
+            </p>
             {requiredChecks && (
               <p className="handoff-note" role="status">
                 {requiredChecks.summary}

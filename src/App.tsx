@@ -52,7 +52,14 @@ import {
   Modal,
   Tooth,
 } from './components/UI'
-import { completedStages, deployReadiness } from './stage-readiness'
+import {
+  completedStages,
+  deployReadiness,
+  normalizePreflightByEnv,
+  preflightChecksForEnv,
+  withPreflightChecksForEnv,
+  type PreflightByEnv,
+} from './stage-readiness'
 import {
   applyDesignStarter,
   getDesignStarter,
@@ -583,7 +590,20 @@ function Workspace({
     projectKey('releases', project),
     isSample ? initialReleases : [],
   )
-  const [checks, setChecks] = useStored(projectKey('preflight', project), Array<boolean>(5).fill(isSample))
+  // Manual preflight attestations are scoped per environment: Staging
+  // attestations must not leak into Production (and switching back
+  // restores Staging's own). Legacy unscoped arrays normalize to no
+  // environment (fail closed).
+  const [storedPreflight, setStoredPreflight] = useStored<unknown>(
+    projectKey('preflight', project),
+    // No seeded attestations in any template/environment: manual
+    // checks start unset until the operator attests (Dot PR #55 P2).
+    {},
+  )
+  const preflightByEnv: PreflightByEnv = normalizePreflightByEnv(storedPreflight)
+  const checks = preflightChecksForEnv(preflightByEnv, environment)
+  const setChecks = (next: boolean[]) =>
+    setStoredPreflight(withPreflightChecksForEnv(preflightByEnv, environment, next))
   // Explicit manual attestation of required checks the agent did not
   // establish, bound to the exact spec + imported result (P1.1).
   const [manualCheckRecord, setManualCheckRecord] =
@@ -780,6 +800,9 @@ function Workspace({
     validationKey: `${currentCtxId}:${storedRun?.runId ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
     currentCtxId,
     activeRun: storedRun,
+    // Raw recorded export, even while spec drift makes it inactive:
+    // strict binding must distinguish outstanding from absent.
+    exportedRun: handoffRun,
   })
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -854,7 +877,7 @@ function Workspace({
         [projectKey('test-fix', project)]: fixed,
         [projectKey('environment', project)]: environment,
         [projectKey('releases', project)]: releases,
-        [projectKey('preflight', project)]: checks,
+        [projectKey('preflight', project)]: preflightByEnv,
         [projectKey('published', project)]: published,
         [projectKey('imported-result', project)]: importedResult,
         [projectKey('handoff-ctx', project)]: handoffCtx,
@@ -1101,13 +1124,15 @@ function Workspace({
     setSimulatedImplCount(0)
     setHandoffCtx('')
     setHandoffRun(null)
+    // Preflight attestations were for the old plan, in every env —
+    // cleared whether or not a task board exists yet.
+    setStoredPreflight({})
     if (hasBoard) {
       setStaleStages([2, 3, 4, 5])
       setBuilding(false)
       setTesting(false)
       setPublishing(false)
       setFixed(false)
-      setChecks((old) => old.map(() => false))
     }
   }
   const reviewSource = (id: string) => {
@@ -1732,9 +1757,20 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              onExportHandoff={(ctxId, run) => {
+              onExportHandoff={(ctxId, run, connectedAtDispatch) => {
+                // Exporting a NEW run supersedes the previous result:
+                // persisted Development/Testing approvals belong to
+                // the old run and must not display as complete while
+                // readiness waits for the new run's result (Astra
+                // slice 2 P2). A companion re-export of the same run
+                // keeps them.
+                if (handoffRun?.runId !== run.runId)
+                  setApproved((old) => old.filter((s) => s !== 3 && s !== 4))
                 setHandoffCtx(ctxId)
                 setHandoffRun(run)
+                // Connected export binds strict immediately, before
+                // any bridge poll (Astra PR #55 final P1).
+                bridge.bindStrictToExport(run, connectedAtDispatch)
               }}
               onImportResult={acceptResult}
             />

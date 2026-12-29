@@ -684,9 +684,21 @@ function checkEntry(base: string, key: string, value: unknown): void {
       checkRows(key, value, ['id', 'label', 'note'])
       break
     case 'tasks':
-    case 'preflight':
       if (!isBooleanArray(value)) fail(`${key} must be an array of booleans.`)
       break
+    case 'preflight': {
+      // Environment-scoped attestations { [env]: boolean[] }; a legacy
+      // bare boolean[] (recorded without an environment) stays
+      // readable and is attributed to no environment at use time.
+      const scoped =
+        isRecord(value) &&
+        Object.entries(value).every(
+          ([env, checks]) => env.trim().length > 0 && isBooleanArray(checks),
+        )
+      if (!isBooleanArray(value) && !scoped)
+        fail(`${key} must be an array of booleans or an environment-scoped record of boolean arrays.`)
+      break
+    }
     case 'task-sources': {
       const sourceOk = (v: unknown) =>
         v === null ||
@@ -775,8 +787,12 @@ function checkEntry(base: string, key: string, value: unknown): void {
     case 'evidence-strict':
       if (value !== null &&
         (!isRecord(value) || typeof value.project !== 'string' ||
-          !(value.resultId === null || typeof value.resultId === 'string')))
-        fail(`${key} must be null or { project, resultId }.`)
+          !(value.resultId === null || typeof value.resultId === 'string') ||
+          !(value.executionId === undefined ||
+            value.executionId === null ||
+            (typeof value.executionId === 'string' &&
+              /^exec-[0-9a-f]{8}$/.test(value.executionId)))))
+        fail(`${key} must be null or { project, resultId, executionId? }.`)
       break
     case 'evidence-pin': {
       // Provenance and the five v3 binding fields are cross-checked
@@ -905,7 +921,7 @@ export function defaultStoredEntry(base: string): unknown {
     case 'branch-snapshots':
       return {}
     case 'preflight':
-      return [false, false, false, false, false]
+      return {}
     case 'test-fix':
     case 'published':
       return false
