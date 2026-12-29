@@ -33,9 +33,11 @@ import {
   getStoredSessionState,
   makeId,
   nowTime,
+  readStoredValue,
   setStoredWriteListener,
   stages,
   themes,
+  updateStoredValue,
   useStored,
   type DesignSettings,
   type Note,
@@ -78,16 +80,19 @@ import {
   type PublishRequest,
 } from './release-metadata'
 import {
+  answersExportedRun,
+  bindStrictOnExport,
   expectedBindingFromPin,
   expectedBindingFromRecord,
   resultId,
+  type StrictEvidence,
 } from './bridge-evidence'
-import { useBridgeConnection } from './components/BridgePanel'
+import { useBridgeConnection, type BridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
-import { recordExportedRun, type ExportedRunHistory } from './run-contract'
+import { HandoffExportOrder, recordExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -303,6 +308,8 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
+type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => void
+
 function AppShell({
   storeNotice,
   setStoreNotice,
@@ -315,6 +322,26 @@ function AppShell({
   const [activeProject, setProject] = useStored('active-project', '')
   const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
   const [creating, setCreating] = useState(isCreateProjectPage)
+  const [exportOrder] = useState(() => new HandoffExportOrder())
+  const beginHandoffExport: BeginHandoffExport = (owner, run) => {
+    const sequence = exportOrder.begin()
+    return (connected) => {
+      const position = exportOrder.complete(owner, run, sequence)
+      if (position === 'superseded') return
+      const promote = position === 'latest'
+      const result = readStoredValue<ImportedResult | null>(projectKey('imported-result', owner), null)
+      if (connected)
+        updateStoredValue<StrictEvidence>(projectKey('evidence-strict', owner), null, (strict) =>
+          bindStrictOnExport({ strict, connected, project: owner, result, run, historical: !promote }),
+        )
+      if (result?.ctxId === run.ctxId && !answersExportedRun(result, run))
+        updateStoredValue<number[]>(projectKey('approved-v2', owner), [], (old) => old.filter((stage) => stage !== 3 && stage !== 4))
+      if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
+      updateStoredValue<ExportedRunHistory | null>(projectKey('handoff-run', owner), null, (history) =>
+        recordExportedRun(history, run, promote),
+      )
+    }
+  }
   const project = projects.includes(activeProject) ? activeProject : projects[0]
   // Version gate BEFORE the workspace renders: an unsupported-version
   // project must never become editable or exportable as v1. v0 state is
@@ -420,6 +447,7 @@ function AppShell({
       template={templates?.[project] === 'blank' ? 'blank' : 'clinic'}
       switchProject={setProject}
       openCreatePage={openCreatePage}
+      beginHandoffExport={beginHandoffExport}
     />
     </>
   )
@@ -471,12 +499,14 @@ function Workspace({
   template,
   switchProject,
   openCreatePage,
+  beginHandoffExport,
 }: {
   project: string
   projects: string[]
   template: ProjectTemplate
   switchProject: (name: string) => void
   openCreatePage: () => void
+  beginHandoffExport: BeginHandoffExport
 }) {
   const isSample = template === 'clinic'
   const implementationTaskNames = isSample ? taskNames : blankTaskNames
@@ -564,7 +594,7 @@ function Workspace({
   const [handoffCtx, setHandoffCtx] = useStored(projectKey('handoff-ctx', project), '')
   // A v3 result must answer the newest recorded export for its spec,
   // even after exporting another spec and returning to this one.
-  const [handoffRun, setHandoffRun] = useStored<ExportedRunHistory | null>(
+  const [handoffRun] = useStored<ExportedRunHistory | null>(
     projectKey('handoff-run', project),
     null,
   )
@@ -809,6 +839,12 @@ function Workspace({
     // strict binding must distinguish outstanding from absent.
     exportedRun: handoffRun,
   })
+  const writeExportedHandoff = async (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => {
+    const recordSuccess = beginHandoffExport(project, run)
+    const result = await bridge.writeHandoff(input)
+    if (result.ok) recordSuccess(true)
+    return result
+  }
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
     buildDone,
@@ -1761,21 +1797,8 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              onExportHandoff={(ctxId, run, connectedAtDispatch) => {
-                // Exporting a NEW run supersedes the previous result:
-                // persisted Development/Testing approvals belong to
-                // the old run and must not display as complete while
-                // readiness waits for the new run's result (Astra
-                // slice 2 P2). A companion re-export of the same run
-                // keeps them.
-                if (handoffRun?.runId !== run.runId)
-                  setApproved((old) => old.filter((s) => s !== 3 && s !== 4))
-                setHandoffCtx(ctxId)
-                setHandoffRun((history) => recordExportedRun(history, run))
-                // Connected export binds strict immediately, before
-                // any bridge poll (Astra PR #55 final P1).
-                bridge.bindStrictToExport(run, connectedAtDispatch)
-              }}
+              beginExport={(run) => beginHandoffExport(project, run)}
+              writeExportedHandoff={writeExportedHandoff}
               onImportResult={acceptResult}
             />
           )}

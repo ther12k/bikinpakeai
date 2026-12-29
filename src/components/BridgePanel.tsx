@@ -3,7 +3,6 @@ import { FolderGit2, Link2, Unlink } from 'lucide-react'
 import {
   evidenceLabel,
   matchResultToRepo,
-  bindStrictOnExport,
   bindStrictOnContextChange,
   evidenceGateRequired,
   expectedBindingFromPin,
@@ -69,9 +68,7 @@ export type BridgeConnection = {
    * across disconnect until explicit manual mode. */
   repoMatchRequired: boolean
   returnToManual: () => void
-  /** Bind strict mode to a just-exported run immediately when
-   * connected (no waiting for the next poll). */
-  bindStrictToExport: (run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
+  isConnected: () => boolean
   /** Bridge-detected result awaiting review; never auto-applied. */
   pendingResult: PendingResult | null
   acceptPendingResult: () => void
@@ -240,6 +237,10 @@ export function useBridgeConnection(
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)
   const generation = useRef(0)
+  useLayoutEffect(() => () => {
+    session.current = null
+    generation.current++
+  }, [project])
   const probeSeq = useRef(0)
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
@@ -749,12 +750,12 @@ export function useBridgeConnection(
           body: JSON.stringify({ confirmed: true, ...input }),
         })
         const body = await res.json().catch(() => null)
-        if (session.current?.gen !== active.gen)
-          return { ok: false, error: 'Bridge session changed during the write — check the repository files before retrying.' }
         if (!res.ok)
           return { ok: false, error: body?.error ?? `handoff write failed (${res.status})` }
-        if (body?.repo) observe(body.repo as RepoState)
-        setError('')
+        if (session.current?.gen === active.gen) {
+          if (body?.repo) observe(body.repo as RepoState)
+          setError('')
+        }
         return { ok: true }
       } catch {
         return { ok: false, error: 'Write outcome unknown (network error) — refresh and inspect the repository handoff files before retrying or downloading.' }
@@ -1105,20 +1106,7 @@ export function useBridgeConnection(
     repoMatchRequired: evidenceGateRequired({ connected, strict, project, result: importedResult, activeRun }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
-    bindStrictToExport: (run, connectedAtDispatch = false) => {
-      // Connected at dispatch counts even if the session ended during
-      // an async export completion (clipboard copy).
-      if (!session.current && !connectedAtDispatch) return
-      setStrict((strict) =>
-        bindStrictOnExport({
-          strict,
-          connected: true,
-          project,
-          result: importedRef.current,
-          run,
-        }),
-      )
-    },
+    isConnected: () => Boolean(session.current),
     pendingResult,
     acceptPendingResult: () => {
       if (!pendingResult?.applied) return

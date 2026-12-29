@@ -499,6 +499,22 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(boundA, 'Demo', runB, exportB)).toBe(false)
   })
 
+  test('delayed connected write retains strict provenance without replacing the newer strict anchor', () => {
+    const lateResult = v3()
+    const lateExport = {
+      ctxId: lateResult.ctxId, runId: 'run-aaaaaaaa', specDigest: DIGEST,
+      handoffDigest: DIGEST2, baseCommit: 'b'.repeat(40),
+    }
+    const newerResult = v3({ ctxId: 'ctx-newer' })
+    const newerStrict = strictRecordFor('Demo', newerResult)
+    const strict = bindStrictOnExport({
+      strict: newerStrict, connected: true, project: 'Demo',
+      result: newerResult, run: lateExport, historical: true,
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(newerResult))
+    expect(strictRequired(strict, 'Demo', lateResult, lateExport)).toBe(true)
+  })
+
   test('deferred clipboard copy: disconnect during await keeps connected-origin strict (Dot round7 P1)', async () => {
     const exportA = {
       ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',

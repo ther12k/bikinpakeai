@@ -489,16 +489,55 @@ try {
   }
   record('Run A checkmarks established', Object.values(baseline).every(Boolean), JSON.stringify({ ...baseline, baselineComplete, baselineApproved }))
   await shot('07a-run-a-established')
-  await page.evaluate(() => document.querySelectorAll('.stage-step')[3].click())
-  await page.waitForTimeout(800)
-  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
-  await page.getByRole('button', { name: /confirm design/i }).click()
-  await page.waitForTimeout(300)
-  await writeBtn.click()
-  await page.waitForTimeout(800)
-  await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
-  await page.waitForTimeout(1500)
-  const handoffB = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
+  const delayedWrite = async (whileResponseHeld) => {
+    const writeUrl = '**/api/handoff/write'
+    let signalWritten, releaseResponse
+    const written = new Promise((resolve) => { signalWritten = resolve })
+    const responseGate = new Promise((resolve) => { releaseResponse = resolve })
+    const holdResponse = async (route) => {
+      try {
+        const response = await route.fetch()
+        signalWritten(response.ok())
+        await responseGate
+        await route.fulfill({ response })
+      } catch {
+        signalWritten(false)
+        await route.abort().catch(() => {})
+      }
+    }
+    await page.route(writeUrl, holdResponse)
+    try {
+      await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+      await page.getByRole('button', { name: /confirm design/i }).click()
+      await writeBtn.click()
+      await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
+      if (!(await written)) throw new Error('Bridge rejected the confirmed write')
+      const onDisk = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
+      await whileResponseHeld(onDisk)
+      const response = page.waitForResponse((res) => res.url().endsWith('/api/handoff/write'))
+      releaseResponse()
+      await (await response).finished()
+      return onDisk
+    } finally {
+      releaseResponse()
+      await page.unroute(writeUrl, holdResponse)
+    }
+  }
+  const waitForRecordedRun = (exported) => page.waitForFunction(({ runId }) =>
+    Object.keys(localStorage).some((key) => key.includes('handoff-run')
+      && JSON.parse(localStorage.getItem(key))?.runId === runId), exported.run, { timeout: 5000 })
+  await page.getByText(/Yes — preflight gate/).waitFor()
+  await page.locator('.stage-step').nth(3).click()
+  const handoffB = await delayedWrite(async () => {
+    await page.locator('.stage-step').nth(5).click()
+    await page.getByText(/Yes — preflight gate/).waitFor()
+  })
+  await waitForRecordedRun(handoffB)
+  await page.getByText(/No — preflight gate/).waitFor()
+  record('Delayed write supersedes ready evidence after leaving Development',
+    handoffB.run.specDigest === handoff.run.specDigest
+      && !(await page.getByLabel(/Implementation established/).isChecked())
+      && !(await page.getByLabel(/Required checks established/).isChecked()), 'Write completed on disk before stage change; readiness dropped on response')
   record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, 'A=' + handoff.run.runId.slice(0,12) + ' B=' + handoffB.run.runId.slice(0,12) + ' Bbase=' + handoffB.run.baseCommit?.slice(0,7) + ' head=' + head.slice(0,7))
   // Stale checkmarks (Astra slice 2 P2): with run B exported and no
   // result answering it, Development/Testing must not display
@@ -530,6 +569,7 @@ try {
       ctxId: exported.ctxId,
       project: { name: exported.project.name },
       run: { runId, specDigest, handoffDigest, baseCommit, headCommit: head },
+      changedFiles: baseCommit === head ? [] : result.changedFiles,
       agent: { name: agent },
       tasks: [...exported.tasks, ...exported.implementation].map(({ id }) => ({ id, status: 'done' })),
       verification: ['bun run build', 'bunx tsc --noEmit', 'bun test tests/', 'bun run e2e']
@@ -556,6 +596,9 @@ try {
   await page.locator('.stage-step').nth(3).click()
   const resultBPath = writeCompletedResult(handoffB, 'result-b.v3.json', 'Strict provenance fixture B')
   const importResultInput = page.getByLabel('Import run result JSON file')
+  const replayRejected = page.locator('.import-error').filter({ hasText: /runId mismatch/ })
+  await importResultInput.setInputFiles(path.join(outputDir, 'result.v3.json'))
+  await replayRejected.waitFor()
   await importResultInput.setInputFiles(resultBPath)
   const attachedB = page.getByRole('status').filter({ hasText: /Agent-reported result attached: Strict provenance fixture B/ })
   await attachedB.waitFor()
@@ -588,6 +631,45 @@ try {
   await page.locator('.stage-step').nth(5).click()
   record('Connected run stays strict across spec round-trip', Object.values(strictRestored).every(Boolean)
     && canExplicitlyReturn && await page.getByText(/Yes — preflight gate/).isVisible(), JSON.stringify(strictRestored))
+  await page.locator('.stage-step').nth(3).click()
+  fs.copyFileSync(resultBPath, path.join(bound, 'bikinpakeai-result.v3.json'))
+  bridge.kill()
+  await new Promise((resolve) => bridge.once('exit', resolve))
+  await startBridge()
+  await page.getByLabel('Bridge URL').fill(`http://127.0.0.1:${port}`)
+  await page.getByLabel('Pairing code').fill(code)
+  await page.getByRole('button', { name: /connect bridge/i }).click()
+  await page.getByText(/Evidence: Repo matched/).waitFor()
+  await page.locator('.stage-step').nth(5).click()
+  await page.getByText(/Yes — preflight gate/).waitFor()
+  await page.locator('.stage-step').nth(3).click()
+  const delayedStack = await delayedWrite(async () => {
+    await setFrontend(page, originalFrontend === 'Next.js' ? 'Vue' : 'Next.js')
+  })
+  await waitForRecordedRun(delayedStack)
+  await setFrontend(page, originalFrontend)
+  await page.getByText(/superseded history/).first().waitFor()
+  await importResultInput.setInputFiles(resultBPath)
+  await replayRejected.waitFor()
+  await page.locator('.stage-step').nth(5).click()
+  await page.getByText(/No — preflight gate/).waitFor()
+  record('Delayed write supersedes ready evidence after stack round-trip',
+    delayedStack.run.specDigest === handoffB.run.specDigest && delayedStack.run.runId !== handoffB.run.runId
+      && !(await page.getByLabel(/Implementation established/).isChecked())
+      && !(await page.getByLabel(/Required checks established/).isChecked()), 'Confirmed write survived spec drift; old result replay rejected')
+  await page.locator('.stage-step').nth(3).click()
+  let newerDownload
+  const olderWrite = await delayedWrite(async () => {
+    await page.getByRole('button', { name: /cancel confirmation/i }).click()
+    newerDownload = await downloadHandoff(page, 'handoff-newer-download.v3.json')
+  })
+  await page.getByText(new RegExp(`Wrote .*${olderWrite.run.runId.slice(0, 12)}`)).waitFor()
+  await waitForRecordedRun(newerDownload)
+  await importResultInput.setInputFiles(writeCompletedResult(olderWrite, 'result-older-write.v3.json', 'Older write fixture'))
+  await replayRejected.waitFor()
+  record('Delayed write cannot replace a newer successful export',
+    olderWrite.run.specDigest === newerDownload.run.specDigest && olderWrite.run.runId !== newerDownload.run.runId,
+    'The newer download stayed active after the older same-spec write response')
   await page.locator('.stage-step').nth(2).click()
   await exerciseDesignStarters(page)
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')

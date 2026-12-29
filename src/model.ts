@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type SetStateAction } from 'react'
+import { useCallback, useSyncExternalStore, type SetStateAction } from 'react'
 import {
   STORAGE_PREFIX,
   legacyFallbackKey,
@@ -126,6 +126,7 @@ export const nowTime = () =>
  * component re-reads the session value instead of stale storage.
  */
 const sessionStore = new Map<string, unknown>()
+const storedSubscribers = new Map<string, Set<() => void>>()
 
 export function registerStoredValue(key: string, value: unknown): void {
   sessionStore.set(key, value)
@@ -257,18 +258,34 @@ export function resolveStoredValue<T>(
   }
 }
 
+export function readStoredValue<T>(key: string, initial: T): T {
+  if (sessionStore.has(key)) return sessionStore.get(key) as T
+  const resolved = resolveStoredValue(key, initial, localStorage)
+  sessionStore.set(key, resolved)
+  return resolved
+}
+
+export function updateStoredValue<T>(key: string, initial: T, update: SetStateAction<T>): void {
+  const previous = readStoredValue(key, initial)
+  const latest = { current: previous }
+  createStoredSetter(key, latest, () => {
+    if (!Object.is(previous, latest.current))
+      storedSubscribers.get(key)?.forEach((notify) => notify())
+  }, () => localStorage)(update)
+}
+
 export function useStored<T>(key: string, initial: T) {
-  const [value, setState] = useState<T>(() => {
-    if (sessionStore.has(key)) return sessionStore.get(key) as T
-    const resolved = resolveStoredValue(key, initial, localStorage)
-    sessionStore.set(key, resolved)
-    return resolved
-  })
-  const latest = useRef(value)
-  const setValue = useCallback(
-    createStoredSetter(key, latest, setState, () => localStorage),
-    [key],
-  )
+  const subscribe = useCallback((notify: () => void) => {
+    const subscribers = storedSubscribers.get(key) ?? new Set<() => void>()
+    storedSubscribers.set(key, subscribers)
+    subscribers.add(notify)
+    return () => {
+      subscribers.delete(notify)
+      if (!subscribers.size) storedSubscribers.delete(key)
+    }
+  }, [key])
+  const value = useSyncExternalStore(subscribe, () => readStoredValue(key, initial))
+  const setValue = useCallback((update: SetStateAction<T>) => updateStoredValue(key, initial, update), [key])
   return [value, setValue] as const
 }
 

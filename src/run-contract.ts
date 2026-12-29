@@ -71,7 +71,7 @@ export type ExportedRunRecord = {
 }
 
 /** `handoff-run` keeps the latest export at the top level for legacy
- * backups, plus the latest binding for each other spec, newest first. */
+ * backups, plus the latest binding for each other spec. */
 export type ExportedRunHistory = ExportedRunRecord & {
   priorSpecs?: readonly ExportedRunRecord[]
 }
@@ -81,12 +81,35 @@ const runSpecKey = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
 export function recordExportedRun(
   history: ExportedRunHistory | null,
   run: ExportedRunRecord,
+  promote = true,
 ): ExportedRunHistory {
   if (!history) return run
   const { priorSpecs = [], ...latest } = history
   const key = runSpecKey(run)
+  if (!promote && runSpecKey(latest) !== key)
+    return { ...latest, priorSpecs: [run, ...priorSpecs.filter((record) => runSpecKey(record) !== key)] }
   const prior = [latest, ...priorSpecs].filter((record) => runSpecKey(record) !== key)
   return prior.length ? { ...run, priorSpecs: prior } : run
+}
+
+export class HandoffExportOrder {
+  #sequence = 0
+  #projects = new Map<string, { latest: number; specs: Map<string, number> }>()
+
+  begin(): number {
+    return ++this.#sequence
+  }
+
+  complete(project: string, run: ExportedRunRecord, sequence: number): 'latest' | 'historical' | 'superseded' {
+    const successful = this.#projects.get(project) ?? { latest: 0, specs: new Map<string, number>() }
+    const key = runSpecKey(run)
+    if (sequence <= (successful.specs.get(key) ?? 0)) return 'superseded'
+    successful.specs.set(key, sequence)
+    this.#projects.set(project, successful)
+    if (sequence < successful.latest) return 'historical'
+    successful.latest = sequence
+    return 'latest'
+  }
 }
 
 /** Persisted record for one exact export. The repository identity the

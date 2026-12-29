@@ -1073,13 +1073,15 @@ export const bindStrictOnExport = (input: {
   project: string
   result: ImportedResult | null
   run: ExportedRunRecord
-}): StrictEvidence =>
-  input.connected
-    ? nextStrictRecord({
-        strict: input.strict,
-        project: input.project,
-        result: input.result,
-        activeRun: input.run,
-        outstandingRun: input.run,
-      })
-    : input.strict
+  historical?: boolean
+}): StrictEvidence => {
+  const { strict, connected, project, result, run, historical } = input
+  if (!connected) return strict
+  if (historical && strict?.project === project) {
+    const executionId = exportedExecutionId(run)
+    return strict.executionId === executionId || strict.priorExecutionIds?.includes(executionId)
+      ? strict
+      : { ...strict, priorExecutionIds: [...(strict.priorExecutionIds ?? []), executionId] }
+  }
+  return nextStrictRecord({ strict, project, result, activeRun: run, outstandingRun: run })
+}

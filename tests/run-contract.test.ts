@@ -15,7 +15,9 @@ import {
   canonicalJson,
   digestOf,
   generateRunId,
+  HandoffExportOrder,
   isRunId,
+  recordExportedRun,
   sha256Hex,
 } from '../src/run-contract'
 import {
@@ -1116,6 +1118,41 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     expect(guard.isCurrent(generationC, 'Project B')).toBe(false)
     guard.invalidate()
     expect(guard.isCurrent(generationC, 'Project A')).toBe(false)
+  })
+
+  test('delayed successful write cannot overwrite a newer export of the same spec', () => {
+    const order = new HandoffExportOrder()
+    const write = exportedRunRecordOf(buildHandoff(bareInput))
+    const download = { ...write, runId: generateRunId() }
+    const writeOrder = order.begin()
+    const downloadOrder = order.begin()
+    expect(order.complete('project', download, downloadOrder)).toBe('latest')
+    expect(order.complete('project', write, writeOrder)).toBe('superseded')
+  })
+
+  test('newer attempts without success and activity in other projects do not discard successful writes', () => {
+    const order = new HandoffExportOrder()
+    const write = exportedRunRecordOf(buildHandoff(bareInput))
+    const writeOrder = order.begin()
+    order.begin()
+    expect(order.complete('another project', write, order.begin())).toBe('latest')
+    expect(order.complete('project', write, writeOrder)).toBe('latest')
+  })
+
+  test('delayed successful write supersedes its own spec in history without displacing a newer spec', () => {
+    const order = new HandoffExportOrder()
+    const accepted = exportedRunRecordOf(buildHandoff(bareInput))
+    const write = { ...accepted, runId: generateRunId() }
+    const unrelated = exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' }))
+    const writeOrder = order.begin()
+    const unrelatedOrder = order.begin()
+    expect(order.complete('project', unrelated, unrelatedOrder)).toBe('latest')
+    const history = recordExportedRun(accepted, unrelated)
+    expect(order.complete('project', write, writeOrder)).toBe('historical')
+    const updated = recordExportedRun(history, write, false)
+    expect(updated.runId).toBe(unrelated.runId)
+    expect(updated.priorSpecs).toEqual([write])
+    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(write)
   })
 
   test('companion exports reuse the outstanding run; changed binding or accepted result mints', () => {

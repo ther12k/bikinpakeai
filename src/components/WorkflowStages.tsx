@@ -171,7 +171,8 @@ export function DevelopmentWorkspace({
   setAgent,
   stack,
   setStack,
-  onExportHandoff,
+  beginExport,
+  writeExportedHandoff,
   onImportResult,
 }: Common & {
   agent: string
@@ -182,7 +183,8 @@ export function DevelopmentWorkspace({
   bridge: BridgeConnection
   handoffCtx: string
   handoffRun: ExportedRunHistory | null
-  onExportHandoff: (ctxId: string, run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
+  beginExport: (run: ExportedRunRecord) => (connected: boolean) => void
+  writeExportedHandoff: (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
   taskSources: CompletionSource[]
@@ -201,10 +203,7 @@ export function DevelopmentWorkspace({
   const [stackOpen, setStackOpen] = useState(false)
   const [importError, setImportError] = useState('')
   const [writePreview, setWritePreview] = useState<{
-    ctxId: string
-    specDigest: string
-    runId: string
-    handoffDigest: string
+    run: ExportedRunRecord
     repoId: string
     repoName: string
     repoHead: string
@@ -363,8 +362,9 @@ export function DevelopmentWorkspace({
     // Capture connection context at dispatch: disconnecting during
     // the clipboard await must not turn this connected-origin export
     // into an offline transition (Dot PR #55 round 7 P1).
-    const connectedAtDispatch = Boolean(bridge.repo)
+    const connectedAtDispatch = bridge.isConnected()
     const generation = exportGuard.current.begin(owner)
+    const recordSuccess = beginExport(exportedRunRecordOf(handoff))
     let stale = false
     // onExportHandoff fires only on a successful, still-current copy:
     // generation + workspace owner + spec ctx are rechecked after the
@@ -372,10 +372,7 @@ export function DevelopmentWorkspace({
     const copied = await copyAgentPrompt({
       text: renderHandoffMarkdown(handoff),
       ctxId: handoff.ctxId,
-      run: exportedRunRecordOf(handoff),
-      onExportHandoff: (ctxId, run) => {
-        if (run) onExportHandoff(ctxId, run, connectedAtDispatch)
-      },
+      onExportHandoff: () => recordSuccess(connectedAtDispatch || bridge.isConnected()),
       isCurrent: () =>
         mounted.current &&
         exportGuard.current.isCurrent(generation, owner) &&
@@ -404,6 +401,7 @@ export function DevelopmentWorkspace({
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
     exportGuard.current.begin(project)
+    const recordSuccess = beginExport(exportedRunRecordOf(handoff))
     const isJson = format === 'json'
     const blob = new Blob(
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
@@ -415,7 +413,7 @@ export function DevelopmentWorkspace({
     link.click()
     // Deferred revoke: Safari/Firefox may cancel the download otherwise.
     setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    onExportHandoff(handoff.ctxId, exportedRunRecordOf(handoff), Boolean(bridge.repo))
+    recordSuccess(bridge.isConnected())
     notify(
       `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
     )
@@ -439,10 +437,7 @@ export function DevelopmentWorkspace({
       expectedExisting[name] = meta?.exists ? meta.sha256 : null
     }
     setWritePreview({
-      ctxId: handoff.ctxId,
-      specDigest: handoff.run.specDigest,
-      runId: handoff.run.runId,
-      handoffDigest: handoff.run.handoffDigest,
+      run: exportedRunRecordOf(handoff),
       repoId: bridge.repo.repoId,
       repoName: bridge.repo.repoName,
       repoHead: bridge.repo.head,
@@ -463,7 +458,7 @@ export function DevelopmentWorkspace({
       execConfirmation?.fingerprint !== preview.confirmationFingerprint ||
       !mounted.current ||
       latestImport.current.project !== project ||
-      specIdentityOf(latestImport.current.specInput).specDigest !== preview.specDigest ||
+      specIdentityOf(latestImport.current.specInput).specDigest !== preview.run.specDigest ||
       bridge.repo?.repoId !== preview.repoId ||
       bridge.repo?.head !== preview.repoHead ||
       !bridge.repo?.capabilities?.handoffWrite ||
@@ -476,8 +471,8 @@ export function DevelopmentWorkspace({
       setWriteError('Write preview is stale (spec, repository, or existing handoff files changed) — preview again before writing.')
       return
     }
-    const generation = exportGuard.current.begin(project)
-    const result = await bridge.writeHandoff({
+    exportGuard.current.begin(project)
+    const result = await writeExportedHandoff(preview.run, {
       markdown: preview.markdown,
       json: preview.json,
       expectedExisting: preview.expectedExisting,
@@ -485,22 +480,14 @@ export function DevelopmentWorkspace({
       expectedHead: preview.repoHead,
     })
     if (!mounted.current) return
+    setWritePreview((current) => current === preview ? null : current)
     if (!result.ok) {
-      setWritePreview(null)
       setWriteError(result.error ?? 'Handoff write failed — nothing was confirmed written; download instead.')
       void bridge.refresh()
       return
     }
-    setWritePreview(null)
     setWriteError('')
-    if (
-      exportGuard.current.isCurrent(generation, project) &&
-      specIdentityOf(latestImport.current.specInput).specDigest === preview.specDigest
-    ) {
-      const handoff = JSON.parse(preview.json)
-      onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff), true)
-    }
-    notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.ctxId}, ${shortRunId(preview.runId)})`)
+    notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.run.ctxId}, ${shortRunId(preview.run.runId)})`)
   }
   const importContextOf = (
     state: typeof latestImport.current,
@@ -704,9 +691,9 @@ export function DevelopmentWorkspace({
           {writePreview && (
             <div className="handoff-note" role="alert">
               <strong>Write handoff to {writePreview.repoName}?</strong>{' '}
-              Destination: repository root · {writePreview.ctxId} ·{' '}
-              {shortRunId(writePreview.runId)} · digest{' '}
-              {writePreview.handoffDigest.slice(0, 19)}…
+              Destination: repository root · {writePreview.run.ctxId} ·{' '}
+              {shortRunId(writePreview.run.runId)} · digest{' '}
+              {writePreview.run.handoffDigest.slice(0, 19)}…
               {writePreview.existing.map((f) => (
                 <span key={f.name}>
                   <br />
