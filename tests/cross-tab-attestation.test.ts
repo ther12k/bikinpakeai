@@ -43,3 +43,39 @@ describe('cross-tab attestation merge', () => {
     expect(unreported.sources).toEqual([null, 'manual'])
   })
 })
+
+import { applyImportToPersisted } from '../src/result-import'
+
+describe('stale result import vs concurrent withdrawal (Astra r11 P1)', () => {
+  test('unreported withdrawn item stays withdrawn', () => {
+    // Tab A withdrew impl-01 (persisted false/null). Tab B imports a
+    // result reporting only impl-02 done; impl-01 unreported.
+    const merged = applyImportToPersisted({
+      persistedTasks: [false, false],
+      persistedRecord: { ctxId: 'ctx', resultKey: null, sources: [null, null] },
+      result: {
+        ctxId: 'ctx', importedAt: '2026-12-30T00:00:00Z',
+        tasks: [{ id: 'impl-02', status: 'done' }],
+      } as never,
+      taskStatuses: { 'impl-02': 'done' },
+      count: 2,
+    })
+    expect(merged.tasks).toEqual([false, true])
+    expect(merged.record.sources).toEqual([null, 'agent'])
+  })
+
+  test('reported not-done beats persisted manual claim', () => {
+    const merged = applyImportToPersisted({
+      persistedTasks: [true],
+      persistedRecord: { ctxId: 'ctx', resultKey: null, sources: ['manual'] },
+      result: {
+        ctxId: 'ctx', importedAt: '2026-12-30T00:00:00Z',
+        tasks: [{ id: 'impl-01', status: 'blocked' }],
+      } as never,
+      taskStatuses: { 'impl-01': 'blocked' },
+      count: 1,
+    })
+    expect(merged.tasks).toEqual([false])
+    expect(merged.record.sources).toEqual([null])
+  })
+})

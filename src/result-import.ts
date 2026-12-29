@@ -423,6 +423,41 @@ export function sourcesAfterImport(
   })
 }
 
+/** Cross-tab result acceptance (Astra PR56 round11 P1): apply only
+ *  the statuses the result reports onto the PERSISTED checklist and
+ *  provenance — a stale tab finishing an import must not resurrect
+ *  an attestation another tab withdrew while it imported. */
+export function applyImportToPersisted(input: {
+  persistedTasks: boolean[]
+  persistedRecord: TaskSourceRecord | CompletionSource[] | null | undefined
+  result: ImportedResult
+  taskStatuses: Record<string, ResultTaskStatus>
+  count: number
+}): { tasks: boolean[]; record: TaskSourceRecord } {
+  const resultKey = resultAttestationKey(input.result)
+  const tasks = Array.from({ length: input.count }, (_, i) => {
+    const status = input.taskStatuses[implTaskId(i)]
+    return status ? status === 'done' : Boolean(input.persistedTasks[i])
+  })
+  return {
+    tasks,
+    record: {
+      ctxId: input.result.ctxId,
+      resultKey,
+      sources: sourcesAfterImport(
+        effectiveTaskSources(
+          input.persistedRecord,
+          input.result.ctxId,
+          resultKey,
+          new Set(input.result.tasks.filter((t) => t.status === 'done').map((t) => t.id)),
+        ),
+        input.taskStatuses,
+        input.count,
+      ),
+    },
+  }
+}
+
 /** Identity a manual check attestation binds to: the exact imported
  *  result (re-import mints a new importedAt, so attestation does not
  *  carry onto a re-imported copy), or null in manual mode. */

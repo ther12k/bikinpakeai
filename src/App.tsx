@@ -94,7 +94,7 @@ import {
 import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
 import { writeClipboardText } from './clipboard'
 import { parseProjectKey, projectKey } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
+import { applyImportToPersisted, applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
@@ -623,7 +623,7 @@ function Workspace({
   const [dialog, setDialog] = useState<DialogName>(null)
   const [toast, setToast] = useState('')
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const [storedTasks, setTasks] = useStored(
+  const [storedTasks] = useStored(
     projectKey('tasks', project),
     initialTasks,
   )
@@ -837,30 +837,31 @@ function Workspace({
     staleStages,
   })
   const acceptResult = (applied: AppliedResult) => {
-    setImportedResult(applied.result)
-    setTasks(applied.implementation)
-    // Unreported items keep only provenance still valid for this
-    // spec/result; a previous run's agent/manual claims do not carry.
-    setTaskSourceRecord({
-      ctxId: applied.result.ctxId,
-      resultKey: resultAttestationKey(applied.result),
-      sources: sourcesAfterImport(
-        effectiveTaskSources(
-          taskSourceRecord,
-          applied.result.ctxId,
-          resultAttestationKey(applied.result),
-          new Set(
-            applied.result.tasks
-              .filter((t) => t.status === 'done')
-              .map((t) => t.id),
-          ),
-        ),
-        applied.taskStatuses,
-        applied.implementation.length,
-      ),
-    })
-    setSimulatedImplCount(0)
-    setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+    // Locked persisted RMW (Astra PR56 round11 P1): only reported
+    // statuses apply onto persisted checklist/provenance, so a
+    // withdrawal in another tab during import is never resurrected
+    // by this tab's stale rendered state.
+    const update = () => {
+      const persistedTasks = readSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks)
+      const persistedRecord = readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)
+      if (!persistedTasks || !persistedRecord) return false
+      const merged = applyImportToPersisted({
+        persistedTasks: persistedTasks.value,
+        persistedRecord: persistedRecord.value,
+        result: applied.result,
+        taskStatuses: applied.taskStatuses,
+        count: applied.implementation.length,
+      })
+      return persistSharedEvidence(projectKey('tasks', project), initialTasks, merged.tasks) &&
+        persistSharedEvidence(projectKey('task-sources', project), initialTaskSources, merged.record) &&
+        persistSharedEvidence(projectKey('imported-result', project), null, applied.result)
+    }
+    void (async () => {
+      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      if (!saved) { notify('Imported result could not be saved.'); return }
+      setSimulatedImplCount(0)
+      setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+    })()
   }
   // Cross-tab attestation toggles are locked persisted
   // read-modify-writes (Astra PR56 P1, like preflight): only the
