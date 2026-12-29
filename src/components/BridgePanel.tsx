@@ -18,7 +18,7 @@ import {
   type RepoState,
   type StrictEvidence,
 } from '../bridge-evidence'
-import { sameCommit, type ExportedRunRecord } from '../run-contract'
+import { sameCommit, type ExportedRunHistory, type ExportedRunRecord } from '../run-contract'
 import { currentResult, type AppliedResult, type ImportedResult, type ResultScope } from '../result-import'
 import type { Validation } from '../handoff-contract'
 import {
@@ -215,7 +215,7 @@ export function useBridgeConnection(
     /** Locally recorded export even when temporarily inactive (spec
      * drift): strict binding must not bind expired history while an
      * export is outstanding. */
-    exportedRun?: ExportedRunRecord | null
+    exportedRun?: ExportedRunHistory | null
   },
 ): BridgeConnection {
   const importedResult = currentResult(
@@ -337,7 +337,7 @@ export function useBridgeConnection(
           project,
           result: importedResult,
           activeRun: callbacks.current?.activeRun ?? null,
-          outstandingRun: callbacks.current?.exportedRun ?? null,
+          outstandingRun: callbacks.current?.activeRun ?? callbacks.current?.exportedRun ?? null,
         }),
       )
       // Pin earning waits for the observed run diff (PR #17 S1b):
@@ -448,7 +448,7 @@ export function useBridgeConnection(
         project,
         result: importedResult,
         activeRun: callbacks.current?.activeRun ?? null,
-        outstandingRun: callbacks.current?.exportedRun ?? null,
+        outstandingRun: callbacks.current?.activeRun ?? callbacks.current?.exportedRun ?? null,
       }),
     )
   }, [repo, project, importedResult])

@@ -76,7 +76,7 @@ Rules:
   `commit.sha` when both are present. `baseCommit`/`headCommit` are
   7–40 hex chars or explicit `null` — omitting them is invalid.
 - Import binding: a v3 result's `specDigest` must match the current
-  spec; when the last exported run is known (persisted per project as
+  spec; when its latest export is known (persisted per project as
   `handoff-run` at export/copy, including the observed `repositoryId`
   and `baseCommit`), `runId` + `handoffDigest` + echoed `baseCommit`
   must match that exact export — including an explicit null base (a
@@ -84,10 +84,12 @@ Rules:
   base is copied exactly, including its length and case. Prefix-based
   comparison is only for independently observed repository commits.
 - Active-run currency (use time, not only import): exporting run B of
-  the same spec supersedes an accepted result A immediately. A is displaced
-  (single latest-result slot, not archived) and cannot pass Development/Testing, readiness,
-  or a Repo-matched pin until B's result is accepted. A legacy v1
-  result likewise cannot satisfy an active v3 run. The same hold
+  the same spec supersedes an accepted result A immediately. A remains
+  history and cannot pass Development/Testing, readiness, or a Repo-matched
+  pin. The newest export for each spec stays recorded when another spec
+  is exported, so returning to the original spec still requires B's
+  result and rejects A on re-import. A legacy v1 result likewise cannot
+  satisfy an active v3 run. The same hold
   applies when NO result was ever imported: after the first v3
   export, a manual checklist cannot pass
   Development/Testing/readiness until the active run's result is
@@ -137,7 +139,9 @@ Rules:
 - **There is no contract v2.** `schemaVersion: 2` is the project
   snapshot/store schema (PROJECT-SCHEMA-V2.md), never a handoff/result
   version; validators reject it with that explanation. Snapshot v2 is
-  unaffected and carries `handoff-run` as ordinary project state.
+  unaffected and carries `handoff-run` as ordinary project state, including
+  its optional `priorSpecs` bindings. Backups containing only one export
+  still load; they cannot recover run history that was never recorded.
 
 ## `bikinpakeai-handoff.v3.json` (current export)
 

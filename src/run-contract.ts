@@ -47,7 +47,7 @@ export type ResultRunBinding = {
   headCommit: string | null
 }
 
-/** The last exported run, persisted per project (`handoff-run`) so an
+/** An exported run binding, persisted per project so an
  * imported v3 result can be checked against the exact export it claims
  * to answer, not just against the current spec. `repositoryId` is the
  * bridge-observed repository identity at export (explicit null when
@@ -70,6 +70,25 @@ export type ExportedRunRecord = {
   createdAt?: string
 }
 
+/** `handoff-run` keeps the latest export at the top level for legacy
+ * backups, plus the latest binding for each other spec, newest first. */
+export type ExportedRunHistory = ExportedRunRecord & {
+  priorSpecs?: readonly ExportedRunRecord[]
+}
+
+const runSpecKey = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
+
+export function recordExportedRun(
+  history: ExportedRunHistory | null,
+  run: ExportedRunRecord,
+): ExportedRunHistory {
+  if (!history) return run
+  const { priorSpecs = [], ...latest } = history
+  const key = runSpecKey(run)
+  const prior = [latest, ...priorSpecs].filter((record) => runSpecKey(record) !== key)
+  return prior.length ? { ...run, priorSpecs: prior } : run
+}
+
 /** Persisted record for one exact export. The repository identity the
  * handoff was exported against is part of the record: without it, a
  * later repo observation could not be checked against the export. */
@@ -88,25 +107,35 @@ export const exportedRunRecordOf = (handoff: {
 
 /** Match both spec identifiers. A partial match cannot act as either
  * an active export or unrelated history: it blocks evidence until re-export. */
-export function exportedRunStatus(
-  record: ExportedRunRecord | null | undefined,
+export function selectExportedRun(
+  history: ExportedRunHistory | null | undefined,
   currentCtxId: string,
   currentSpecDigest?: string,
-): 'absent' | 'unrelated' | 'inconsistent' | 'active' {
-  if (!record) return 'absent'
-  const ctxMatches = record.ctxId === currentCtxId
-  if (!currentSpecDigest) return ctxMatches ? 'active' : 'unrelated'
-  const digestMatches = record.specDigest === currentSpecDigest
-  if (ctxMatches !== digestMatches) return 'inconsistent'
-  return ctxMatches ? 'active' : 'unrelated'
+): { status: 'absent' | 'unrelated'; run: null } | { status: 'inconsistent' | 'active'; run: ExportedRunRecord } {
+  if (!history) return { status: 'absent', run: null }
+  for (const run of [history, ...(history.priorSpecs ?? [])]) {
+    const ctxMatches = run.ctxId === currentCtxId
+    const digestMatches = currentSpecDigest === undefined ? ctxMatches : run.specDigest === currentSpecDigest
+    if (ctxMatches || digestMatches)
+      return { status: ctxMatches && digestMatches ? 'active' : 'inconsistent', run }
+  }
+  return { status: 'unrelated', run: null }
 }
 
-export const activeExportedRun = (
-  record: ExportedRunRecord | null | undefined,
+export const exportedRunStatus = (
+  history: ExportedRunHistory | null | undefined,
   currentCtxId: string,
   currentSpecDigest?: string,
-): ExportedRunRecord | null =>
-  record && exportedRunStatus(record, currentCtxId, currentSpecDigest) === 'active' ? record : null
+) => selectExportedRun(history, currentCtxId, currentSpecDigest).status
+
+export function activeExportedRun(
+  history: ExportedRunHistory | null | undefined,
+  currentCtxId: string,
+  currentSpecDigest?: string,
+): ExportedRunRecord | null {
+  const { status, run } = selectExportedRun(history, currentCtxId, currentSpecDigest)
+  return status === 'active' ? run : null
+}
 
 export const RUN_ID_RE =
   /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -274,4 +303,19 @@ export function isExportedRunRecord(
         ) &&
         !Number.isNaN(Date.parse(record.createdAt))))
   )
+}
+
+export function isExportedRunHistory(value: unknown): value is ExportedRunHistory {
+  if (!isExportedRunRecord(value)) return false
+  const { priorSpecs } = value as ExportedRunRecord & { priorSpecs?: unknown }
+  if (priorSpecs === undefined) return true
+  if (!Array.isArray(priorSpecs)) return false
+  const seen = new Set([runSpecKey(value)])
+  for (const run of priorSpecs) {
+    if (!isExportedRunRecord(run) || 'priorSpecs' in run) return false
+    const key = runSpecKey(run)
+    if (seen.has(key)) return false
+    seen.add(key)
+  }
+  return true
 }

@@ -86,7 +86,8 @@ import { useBridgeConnection } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
-import { activeExportedRun, specIdentityOf, type ExportedRunRecord } from './handoff-contract'
+import { activeExportedRun, specIdentityOf } from './handoff-contract'
+import { recordExportedRun, type ExportedRunHistory } from './run-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -561,9 +562,9 @@ function Workspace({
     null,
   )
   const [handoffCtx, setHandoffCtx] = useStored(projectKey('handoff-ctx', project), '')
-  // Last exported run binding (PR #16): a v3 result must answer this
-  // exact export while it still matches the current spec ctx.
-  const [handoffRun, setHandoffRun] = useStored<ExportedRunRecord | null>(
+  // A v3 result must answer the newest recorded export for its spec,
+  // even after exporting another spec and returning to this one.
+  const [handoffRun, setHandoffRun] = useStored<ExportedRunHistory | null>(
     projectKey('handoff-run', project),
     null,
   )
@@ -1771,7 +1772,7 @@ function Workspace({
                 if (handoffRun?.runId !== run.runId)
                   setApproved((old) => old.filter((s) => s !== 3 && s !== 4))
                 setHandoffCtx(ctxId)
-                setHandoffRun(run)
+                setHandoffRun((history) => recordExportedRun(history, run))
                 // Connected export binds strict immediately, before
                 // any bridge poll (Astra PR #55 final P1).
                 bridge.bindStrictToExport(run, connectedAtDispatch)

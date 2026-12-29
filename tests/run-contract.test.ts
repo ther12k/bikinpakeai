@@ -550,16 +550,23 @@ describe('snapshot handoff-run + pin binding', () => {
   })
 
   test('valid handoff-run round-trips; malformed rejected', () => {
+    const prior = exportedRunRecordOf(buildHandoff({ ...input, branch: 'previous', runId: OTHER_RUN_ID }))
+    const history = { ...runRecord, priorSpecs: [prior] }
     const parsed = parseProjectSnapshot(
-      snapshotText({ ...completeState('X'), 'handoff-run-X': runRecord }),
+      snapshotText({ ...completeState('X'), 'handoff-run-X': history }),
     )
-    expect(parsed.state[projectKey('handoff-run', 'X')]).toEqual(runRecord)
+    expect(parsed.state[projectKey('handoff-run', 'X')]).toEqual(history)
     expect(isValidStoredEntry('handoff-run', runRecord)).toBe(true)
     expect(isValidStoredEntry('handoff-run', null)).toBe(true)
     for (const bad of [
       { ...runRecord, runId: 'run-nope' },
       { ...runRecord, specDigest: 'sha256:xyz' },
       { ...runRecord, baseCommit: 'not-a-sha!' },
+      { ...history, priorSpecs: 'not-an-array' },
+      { ...history, priorSpecs: [{ ...prior, handoffDigest: '' }] },
+      { ...history, priorSpecs: [runRecord] },
+      { ...history, priorSpecs: [prior, prior] },
+      { ...history, priorSpecs: [{ ...prior, priorSpecs: [] }] },
       { ctxId: handoff.ctxId },
       'run-11111111',
     ]) {

@@ -23,7 +23,9 @@ import {
 import {
   activeExportedRun,
   exportedRunStatus,
+  selectExportedRun,
   shortRunId,
+  type ExportedRunHistory,
   type ExportedRunRecord,
   type RunProvenance,
 } from './run-contract'
@@ -97,8 +99,8 @@ const inconsistentExportMessage = 'The recorded export has an inconsistent spec 
  * whole file rather than silently dropping agent work.
  *
  * Run binding (v3): when `expectedSpecDigest` is given (deterministic
- * from the current spec) a v3 result must echo it. When the last
- * exported run is known (`exportedRun`, or explicit expected binding
+ * from the current spec) a v3 result must echo it. When the newest
+ * export for that spec is known (`exportedRun`, or explicit expected binding
  * fields), a v3 result must answer
  * that exact export — a stale/replayed result from an earlier run of
  * the same spec is rejected, and the echoed base must match the base
@@ -114,7 +116,7 @@ export function applyResultImport(input: {
   text: string
   expectedCtxId: string
   expectedSpecDigest?: string
-  exportedRun?: ExportedRunRecord | null
+  exportedRun?: ExportedRunHistory | null
   expectedRunId?: string
   expectedHandoffDigest?: string
   expectedBaseCommit?: string | null
@@ -123,9 +125,9 @@ export function applyResultImport(input: {
   implementation: boolean[]
   importedAt?: Date
 }): Validation<AppliedResult> {
-  if (exportedRunStatus(input.exportedRun, input.expectedCtxId, input.expectedSpecDigest) === 'inconsistent')
+  const { status, run: activeRun } = selectExportedRun(input.exportedRun, input.expectedCtxId, input.expectedSpecDigest)
+  if (status === 'inconsistent')
     return { ok: false, errors: [inconsistentExportMessage] }
-  const activeRun = activeExportedRun(input.exportedRun, input.expectedCtxId, input.expectedSpecDigest)
   const parsed = parseResultJson(input.text)
   if (!parsed.ok) return parsed
   const result = parsed.value
@@ -206,21 +208,21 @@ export type ResultExpiry =
 export function resultExpiry(
   imported: ImportedResult | null,
   currentCtxId: string,
-  exportedRun?: ExportedRunRecord | null,
+  exportedRun?: ExportedRunHistory | null,
   currentSpecDigest?: string,
   scope?: ResultScope,
 ): ResultExpiry | null {
   if (!imported) return null
-  const exportStatus = exportedRunStatus(exportedRun, currentCtxId, currentSpecDigest)
-  if (exportStatus === 'inconsistent') return 'inconsistent-export'
+  const { status, run } = selectExportedRun(exportedRun, currentCtxId, currentSpecDigest)
+  if (status === 'inconsistent') return 'inconsistent-export'
   if (imported.ctxId !== currentCtxId) return 'spec-changed'
   if (currentSpecDigest && imported.schemaVersion !== 3) return 'legacy-no-run-binding'
   if (currentSpecDigest && imported.schemaVersion === 3 && imported.run.specDigest !== currentSpecDigest)
     return 'spec-changed'
-  if (exportedRun && exportStatus === 'active') {
+  if (status === 'active') {
     if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
-    if (imported.run.runId !== exportedRun.runId) return 'superseded-run'
-    if (resultRunBindingErrors(imported.run, exportedRun).length) return 'run-binding-mismatch'
+    if (imported.run.runId !== run.runId) return 'superseded-run'
+    if (resultRunBindingErrors(imported.run, run).length) return 'run-binding-mismatch'
   }
   if (scope && resultScopeErrors(imported, scope).length) return 'result-scope-mismatch'
   return null
@@ -229,7 +231,7 @@ export function resultExpiry(
 export const isResultExpired = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  exportedRun?: ExportedRunRecord | null,
+  exportedRun?: ExportedRunHistory | null,
   currentSpecDigest?: string,
   scope?: ResultScope,
 ) => resultExpiry(imported, currentCtxId, exportedRun, currentSpecDigest, scope) !== null
@@ -240,7 +242,7 @@ export const isResultExpired = (
 export const currentResult = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  exportedRun?: ExportedRunRecord | null,
+  exportedRun?: ExportedRunHistory | null,
   currentSpecDigest?: string,
   scope?: ResultScope,
 ): ImportedResult | null =>
@@ -253,7 +255,7 @@ export const currentResult = (
 export function resultExpiryMessage(
   imported: ImportedResult | null,
   currentCtxId: string,
-  exportedRun?: ExportedRunRecord | null,
+  exportedRun?: ExportedRunHistory | null,
   currentSpecDigest?: string,
   scope?: ResultScope,
 ): string | null {
@@ -422,7 +424,7 @@ export const resultAttestationKey = (
 export const realTestsPassed = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  exportedRun?: ExportedRunRecord | null,
+  exportedRun?: ExportedRunHistory | null,
   manualAttestations: Partial<Record<RequiredCheckId, boolean>> = {},
 ) =>
   Boolean(imported) &&
@@ -450,7 +452,7 @@ export function buildTestsDone(input: {
   currentCtxId: string
   currentSpecDigest?: string
   scope?: ResultScope
-  exportedRun?: ExportedRunRecord | null
+  exportedRun?: ExportedRunHistory | null
   /** Every implementation item agent-reported or manually attested
    *  (see implementationCompletion); simulated checks excluded. */
   implementationComplete: boolean

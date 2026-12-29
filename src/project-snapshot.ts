@@ -8,7 +8,7 @@ import { isStarterScreenRef } from './design-starters'
 import { isIsoDateTime, validateResult } from './handoff-contract'
 import {
   isDigest,
-  isExportedRunRecord,
+  isExportedRunHistory,
   isNullableCommit,
   isRunId,
 } from './run-contract'
@@ -855,9 +855,9 @@ function checkEntry(base: string, key: string, value: unknown): void {
       break
     }
     case 'handoff-run':
-      if (value !== null && !isExportedRunRecord(value))
+      if (value !== null && !isExportedRunHistory(value))
         fail(
-          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId?, createdAt? } with valid run binding fields.`,
+          `${key} must be null or a valid export binding with optional priorSpecs for distinct specifications.`,
         )
       break
     case 'handoff-ctx':

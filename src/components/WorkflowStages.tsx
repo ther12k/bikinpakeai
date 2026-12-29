@@ -57,7 +57,7 @@ import {
   RESULT_FILENAME,
   type ExportedRunRecord,
 } from '../handoff-contract'
-import { shortRunId } from '../run-contract'
+import { selectExportedRun, shortRunId, type ExportedRunHistory } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
 import { copyAgentPrompt, ExportOrderGuard } from '../clipboard'
 import { projectKey } from '../storage-keys'
@@ -181,9 +181,7 @@ export function DevelopmentWorkspace({
   importedResult: ImportedResult | null
   bridge: BridgeConnection
   handoffCtx: string
-  /** Last exported run binding; a v3 result must answer this exact
-   * export when it matches the current spec ctx. */
-  handoffRun: ExportedRunRecord | null
+  handoffRun: ExportedRunHistory | null
   onExportHandoff: (ctxId: string, run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
@@ -512,7 +510,7 @@ export function DevelopmentWorkspace({
       projectName: state.project,
       ctxId: spec.ctxId,
       specDigest: spec.specDigest,
-      exportedRun: state.handoffRun,
+      exportedRun: selectExportedRun(state.handoffRun, spec.ctxId, spec.specDigest).run,
     }
   }
   const importResult = async (file: File) => {
@@ -801,7 +799,7 @@ export function DevelopmentWorkspace({
                 simulation cannot pass this run.
               </p>
             )}
-          {handoffCtx && handoffCtx !== currentSpec.ctxId && (
+          {!activeRun && handoffCtx && handoffCtx !== currentSpec.ctxId && (
             <p className="handoff-note import-error" role="status">
               Spec changed since the last handoff export ({handoffCtx}) —
               export a fresh handoff; results for the old spec are rejected.

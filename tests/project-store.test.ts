@@ -31,7 +31,7 @@ import {
   implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf,
   type ImportedResult, type TaskSourceRecord,
 } from '../src/result-import'
-import { exportedRunStatus, type ExportedRunRecord } from '../src/run-contract'
+import { exportedRunStatus, recordExportedRun, type ExportedRunHistory } from '../src/run-contract'
 import { answersExportedRun, evidenceLabel, expectedBindingFromRecord, matchResultToRepo } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
@@ -172,8 +172,11 @@ const restoredResultCases: {
   omitExport?: boolean
   exportDrift?: 'ctxId' | 'specDigest' | 'both'
   baseCommit?: string
+  stackRoundTrip?: 'superseded' | 'current'
 }[] = [
   { label: 'exact export and known tasks' },
+  { label: 'stack round-trip cannot revive A after exports B and C', stackRoundTrip: 'superseded', error: 'runId mismatch' },
+  { label: 'stack round-trip still accepts B after unrelated export C', stackRoundTrip: 'current' },
   { label: 'no recorded export', omitExport: true },
   { label: 'recorded export from another spec', exportDrift: 'both' },
   { label: 'newer export matches only specDigest', exportDrift: 'ctxId', error: 'inconsistent spec identity' },
@@ -211,7 +214,7 @@ const restoredResultCases: {
   { label: 'board/checklist ID collision', error: 'duplicate task id "impl-01"', collision: true },
 ]
 
-for (const { label, error, change, collision, omitExport, exportDrift, baseCommit } of restoredResultCases) {
+for (const { label, error, change, collision, omitExport, exportDrift, baseCommit, stackRoundTrip } of restoredResultCases) {
   test(`backup restore and direct import agree on result currency: ${label}`, async () => {
     const { project, template, agent, plan, branch, screens, settings, stack } = approvedIntentInput
     const [generated] = generatePlanTasks(plan, [], project, template)
@@ -223,7 +226,20 @@ for (const { label, error, change, collision, omitExport, exportDrift, baseCommi
     const result = resultForHandoff(handoff)
     if (collision) result.tasks = [{ id: 'impl-01', status: 'done' }]
     change?.(result)
-    let exportedRun = omitExport ? null : exportedRunRecordOf(handoff)
+    let exportedRun: ExportedRunHistory | null = omitExport ? null : exportedRunRecordOf(handoff)
+    if (stackRoundTrip) {
+      const original = { ...result, importedAt: handoff.exportedAt }
+      expect(currentResult(original, handoff.ctxId, exportedRun, handoff.run.specDigest)).toBe(original)
+      const successor = buildHandoff({ ...handoffInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+      const otherStack = buildHandoff({ ...handoffInput, stack: ['Next.js'], runId: 'run-00000000-0000-4000-8000-000000000032' })
+      const successorRecord = exportedRunRecordOf(successor)
+      const successorHistory = recordExportedRun(exportedRun, successorRecord)
+      expect(currentResult(original, handoff.ctxId, successorHistory, handoff.run.specDigest)).toBeNull()
+      exportedRun = recordExportedRun(successorHistory, exportedRunRecordOf(otherStack))
+      expect(exportedRun.priorSpecs).toEqual([successorRecord])
+      expect(activeExportedRun(exportedRun, otherStack.ctxId, otherStack.run.specDigest)?.runId).toBe(otherStack.run.runId)
+      if (stackRoundTrip === 'current') result.run = resultForHandoff(successor).run
+    }
     if (exportDrift) {
       const newerInput = { ...handoffInput, runId: 'run-00000000-0000-4000-8000-000000000031' }
       const newerExport = exportedRunRecordOf(buildHandoff(newerInput))
@@ -240,7 +256,7 @@ for (const { label, error, change, collision, omitExport, exportDrift, baseCommi
       exportedRun,
       boardTaskIds: boardTasks.map(({ id }) => id), implementation: taskNames.map(() => false),
     })
-    if (error) expect(direct).toMatchObject({ ok: false, errors: [expect.stringContaining(error)] })
+    if (error) expect(direct).toMatchObject({ ok: false, errors: expect.arrayContaining([expect.stringContaining(error)]) })
     else expect(direct).toMatchObject({ ok: true, value: { implementation: taskNames.map(() => true) } })
 
     const sourceStorage = new MemoryStorage()
@@ -281,7 +297,7 @@ for (const { label, error, change, collision, omitExport, exportDrift, baseCommi
     const cached = <Value>(key: string, global = false): Value =>
       JSON.parse(cache.getItem(`studio-v1:${global ? key : projectKey(key, project)}`)!)
     const embedded = cached<ImportedResult>('imported-result')
-    const savedRun = cached<ExportedRunRecord | null>('handoff-run')
+    const savedRun = cached<ExportedRunHistory | null>('handoff-run')
     expect(embedded).toEqual(imported)
     expect(savedRun).toEqual(exportedRun)
     const restoredBoard = cached<BoardTask[]>('task-board')
@@ -296,11 +312,21 @@ for (const { label, error, change, collision, omitExport, exportDrift, baseCommi
     const exportStatus = exportedRunStatus(savedRun, ctxId, specDigest)
     expect(exportStatus).toBe(omitExport ? 'absent' : exportDrift === 'both' ? 'unrelated' : exportDrift ? 'inconsistent' : 'active')
     const activeRun = activeExportedRun(savedRun, ctxId, specDigest)
-    expect(activeRun).toEqual(exportStatus === 'active' ? exportedRun : null)
+    const expectedActive = stackRoundTrip ? exportedRun?.priorSpecs?.[0] : exportedRun
+    expect(activeRun).toEqual(exportStatus === 'active' ? expectedActive : null)
     const scope = resultScopeOf(project, restoredBoard.map(({ id }) => id), implementationTasks.length)
     const current = currentResult(embedded, ctxId, savedRun, specDigest, scope)
     expect(current).toEqual(error ? null : embedded)
-    if (error) expect(resultExpiryMessage(embedded, ctxId, savedRun, specDigest, scope)).toContain(error)
+    if (error) expect(resultExpiryMessage(embedded, ctxId, savedRun, specDigest, scope)).toContain(
+      stackRoundTrip ? 'superseded history' : error,
+    )
+    if (stackRoundTrip === 'superseded') {
+      expect(applyResultImport({
+        text: JSON.stringify(embedded), expectedCtxId: ctxId, expectedSpecDigest: specDigest,
+        exportedRun: savedRun, projectName: project, boardTaskIds: restoredBoard.map(({ id }) => id),
+        implementation: taskNames.map(() => true),
+      })).toMatchObject({ ok: false, errors: expect.arrayContaining([expect.stringContaining('runId mismatch')]) })
+    }
     expect(evidenceLabel({
       result: embedded, repo: null, pin: null, currentCtxId: ctxId, currentSpecDigest: specDigest,
       activeRun, exportedRun: savedRun, resultScope: scope,

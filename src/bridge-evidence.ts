@@ -15,6 +15,7 @@ import {
   isNullableCommit,
   isRunId,
   sameCommit,
+  type ExportedRunHistory,
   type ExportedRunRecord,
   type RunProvenance,
 } from './run-contract'
@@ -761,7 +762,7 @@ export function evidenceLabel(input: {
   currentCtxId?: string
   currentSpecDigest?: string
   resultScope?: ResultScope
-  exportedRun?: ExportedRunRecord | null
+  exportedRun?: ExportedRunHistory | null
   activeRun?: ExportedRunRecord | null
 }): EvidenceAssessment {
   if (!input.result)
