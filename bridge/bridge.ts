@@ -2111,8 +2111,11 @@ export function createBridge(options: BridgeOptions) {
         return json({ token, repo: repoState() }, 200, origin)
       }
       const auth = req.headers.get('authorization') ?? ''
+      const handoffWrite = req.method === 'POST' && url.pathname === '/api/handoff/write'
+      const rejectUnwrittenHandoff = (error: string, status: number) =>
+        json({ error, outcome: 'not-written' }, status, origin)
       if (!token || origin !== pairedOrigin || !safeEqual(auth, `Bearer ${token}`))
-        return json({ error: 'not paired' }, 401, origin)
+        return handoffWrite ? rejectUnwrittenHandoff('not paired', 401) : json({ error: 'not paired' }, 401, origin)
       if (req.method === 'GET' && url.pathname === '/api/repo/state')
         return json({ repo: repoState() }, 200, origin)
       if (req.method === 'GET' && url.pathname === '/api/result') {
@@ -2158,15 +2161,12 @@ export function createBridge(options: BridgeOptions) {
           return json({ error: 'preview URL points at the bridge itself' }, 400, origin)
         return json({ probe: await probePreview(repo, body.url) }, 200, origin)
       }
-      if (req.method === 'POST' && url.pathname === '/api/handoff/write') {
+      if (handoffWrite) {
         // Separate capability: pairing/token/origin are necessary but
         // never sufficient — the operator must have started the
         // bridge with --allow-handoff-write.
         if (options.allowHandoffWrite !== true)
-          return json(
-            { error: 'handoff write is not enabled on this bridge (restart with --allow-handoff-write); download the handoff instead' },
-            403, origin,
-          )
+          return rejectUnwrittenHandoff('handoff write is not enabled on this bridge (restart with --allow-handoff-write); download the handoff instead', 403)
         // Bounded byte read BEFORE parsing (Dot PR #18 P2): the wire
         // cap accounts for worst-case JSON escaping (\u00XX = 6 bytes
         // per content byte) so a valid max-size handoff is never
@@ -2186,7 +2186,7 @@ export function createBridge(options: BridgeOptions) {
             total += value.byteLength
             if (total > wireCap) {
               await reader.cancel().catch(() => {})
-              return json({ error: 'handoff write body too large' }, 413, origin)
+              return rejectUnwrittenHandoff('handoff write body too large', 413)
             }
             raw += decoder.decode(value, { stream: true })
           }
@@ -2201,18 +2201,19 @@ export function createBridge(options: BridgeOptions) {
           pairedOrigin !== sessionOrigin || origin !== pairedOrigin ||
           !safeEqual(auth, `Bearer ${token}`)
         )
-          return json({ error: 'session changed during handoff write; nothing written' }, 401, origin)
+          return rejectUnwrittenHandoff('session changed during handoff write; nothing written', 401)
         let body: HandoffWriteRequest | null = null
         try {
           body = JSON.parse(raw) as HandoffWriteRequest
         } catch {
-          return json({ error: 'handoff write requires a JSON body' }, 400, origin)
+          return rejectUnwrittenHandoff('handoff write requires a JSON body', 400)
         }
         const result = writeHandoffFiles(repo, body)
         if (!result.ok)
           return json(
             {
               error: result.error,
+              outcome: result.recovery?.needsRecovery.length ? 'unknown' : 'not-written',
               handoffFiles: result.handoffFiles,
               recovery: result.recovery,
             },

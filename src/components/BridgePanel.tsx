@@ -57,6 +57,16 @@ import {
   type DeploymentConnection,
 } from '../deployment-evidence'
 
+export type BridgeHandoffWriteOutcome =
+  | { ok: true }
+  | { ok: false; outcome: 'not-written' | 'unknown'; error: string }
+
+const unconfirmedWrite = (detail?: string): BridgeHandoffWriteOutcome => ({
+  ok: false,
+  outcome: 'unknown',
+  error: `Write outcome unknown${detail ? ` (${detail})` : ''}. Inspect the repository, then confirm a fresh repository write before using release evidence for this spec.`,
+})
+
 export type BridgeConnection = {
   repo: RepoState | null
   pin: EvidencePin | null
@@ -108,7 +118,7 @@ export type BridgeConnection = {
     expectedExisting: Record<string, string | null>
     expectedRepoId: string
     expectedHead: string
-  }) => Promise<{ ok: boolean; error?: string }>
+  }, expected: Pick<ExportedRunRecord, 'runId' | 'handoffDigest'>) => Promise<BridgeHandoffWriteOutcome>
   /** Locally verified runner (PR #19): session-only record minted
    * by the bridge; never persisted/imported. verified only while
    * run/head/digest/repo bindings all still hold. */
@@ -734,9 +744,9 @@ export function useBridgeConnection(
       expectedExisting: Record<string, string | null>
       expectedRepoId: string
       expectedHead: string
-    }): Promise<{ ok: boolean; error?: string }> => {
+    }, expected: Pick<ExportedRunRecord, 'runId' | 'handoffDigest'>): Promise<BridgeHandoffWriteOutcome> => {
       const active = session.current
-      if (!active) return { ok: false, error: 'Connect the bridge before writing the handoff.' }
+      if (!active) return { ok: false, outcome: 'not-written', error: 'Connect the bridge before writing the handoff.' }
       setBusy(true)
       try {
         const res = await fetch(`${active.baseUrl}/api/handoff/write`, {
@@ -750,15 +760,21 @@ export function useBridgeConnection(
           body: JSON.stringify({ confirmed: true, ...input }),
         })
         const body = await res.json().catch(() => null)
-        if (!res.ok)
-          return { ok: false, error: body?.error ?? `handoff write failed (${res.status})` }
+        if (!res.ok) {
+          const error = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
+          return body?.outcome === 'not-written'
+            ? { ok: false, outcome: 'not-written', error }
+            : unconfirmedWrite(error)
+        }
+        if (body?.ok !== true || body.runId !== expected.runId || body.handoffDigest !== expected.handoffDigest)
+          return unconfirmedWrite('the bridge did not confirm the requested run and digest')
         if (session.current?.gen === active.gen) {
           if (body?.repo) observe(body.repo as RepoState)
           setError('')
         }
         return { ok: true }
       } catch {
-        return { ok: false, error: 'Write outcome unknown (network error) — refresh and inspect the repository handoff files before retrying or downloading.' }
+        return unconfirmedWrite('network error')
       } finally {
         if (session.current?.gen === active.gen) setBusy(false)
       }

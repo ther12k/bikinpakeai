@@ -98,6 +98,7 @@ entry clears it. Markers are never exported.
 | `test-fix` | Testing | whether the suggested fix was applied |
 | `environment` | Deploy | selected environment name |
 | `preflight` | Deploy | `boolean[5]`; indexes 0/1 are derived, never trusted |
+| `handoff-write-holds` | Development / Deploy | Unconfirmed repository write attempts, bound to spec and repository. Persisted before dispatch so reload or backup restore cannot make the previous run release-ready. |
 | `releases` | Deploy | `{ version, env, date }[]` |
 | `published` | Deploy | whether a release was recorded |
 | `appointments` | preview | clinic sample bookings |

@@ -366,9 +366,6 @@ export function DevelopmentWorkspace({
     const generation = exportGuard.current.begin(owner)
     const recordSuccess = beginExport(exportedRunRecordOf(handoff))
     let stale = false
-    // onExportHandoff fires only on a successful, still-current copy:
-    // generation + workspace owner + spec ctx are rechecked after the
-    // clipboard await (see clipboard.ts).
     const copied = await copyAgentPrompt({
       text: renderHandoffMarkdown(handoff),
       ctxId: handoff.ctxId,
@@ -385,7 +382,7 @@ export function DevelopmentWorkspace({
     if (!mounted.current) return
     if (stale) {
       notify(
-        'Copy finished after a newer export — the newer run stays active; copy the prompt again to refresh the clipboard',
+        'Copy finished after the export context changed. Check the active run before using this prompt.',
       )
     } else if (copied) {
       notify(
@@ -2081,6 +2078,7 @@ export function DeployWorkspace({
   implementationEstablished = false,
   evidence,
   readyToRelease = false,
+  writeHoldMessage = null,
   acceptedRevisionSha = null,
   deploymentObservations = [],
   deploymentScope = null,
@@ -2106,6 +2104,7 @@ export function DeployWorkspace({
   implementationEstablished?: boolean
   /** Preflight gate result; deployment evidence never feeds it. */
   readyToRelease?: boolean
+  writeHoldMessage?: string | null
   acceptedRevisionSha?: string | null
   /** Provider observations (PR #23 connector); empty until then. */
   deploymentObservations?: unknown[]
@@ -2286,6 +2285,7 @@ export function DeployWorkspace({
                 preflight.
               </p>
             )}
+            {writeHoldMessage && <p className="handoff-note import-error" role="alert">{writeHoldMessage}</p>}
             {evidence?.repoMatchRequired && evidence.label !== 'Repo matched' && (
               <p className="handoff-note import-error" role="alert">
                 Release gate blocked: bridge evidence is {evidence.label},

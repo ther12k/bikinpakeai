@@ -265,10 +265,10 @@ export function readStoredValue<T>(key: string, initial: T): T {
   return resolved
 }
 
-export function updateStoredValue<T>(key: string, initial: T, update: SetStateAction<T>): void {
+export function updateStoredValue<T>(key: string, initial: T, update: SetStateAction<T>): boolean {
   const previous = readStoredValue(key, initial)
   const latest = { current: previous }
-  createStoredSetter(key, latest, () => {
+  return createStoredSetter(key, latest, () => {
     if (!Object.is(previous, latest.current))
       storedSubscribers.get(key)?.forEach((notify) => notify())
   }, () => localStorage)(update)
@@ -285,7 +285,7 @@ export function useStored<T>(key: string, initial: T) {
     }
   }, [key])
   const value = useSyncExternalStore(subscribe, () => readStoredValue(key, initial))
-  const setValue = useCallback((update: SetStateAction<T>) => updateStoredValue(key, initial, update), [key])
+  const setValue = useCallback((update: SetStateAction<T>) => { updateStoredValue(key, initial, update) }, [key])
   return [value, setValue] as const
 }
 
@@ -320,11 +320,13 @@ export function createStoredSetter<T>(
     } catch {
       journaled = false
     }
+    let persisted = false
     if (journaled) {
       // Commit before navigating: a preview screen may unmount in the same event.
       try {
         const store = storage()
         store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
+        persisted = true
         // The value exists again: clear any import tombstone (P2-02).
         // Only after a successful persist — if the write failed, the
         // marker must stay so a reload cannot resurrect the legacy copy.
@@ -337,5 +339,6 @@ export function createStoredSetter<T>(
       }
     }
     setState(next)
+    return persisted
   }
 }

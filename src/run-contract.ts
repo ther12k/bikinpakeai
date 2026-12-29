@@ -78,6 +78,17 @@ export type ExportedRunHistory = ExportedRunRecord & {
 
 const runSpecKey = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
 
+export type HandoffWriteHold = Pick<ExportedRunRecord, 'ctxId' | 'specDigest'> & {
+  attemptId: string
+  repositoryId: string
+}
+
+export const hasHandoffWriteHold = (
+  holds: readonly HandoffWriteHold[],
+  ctxId: string,
+  specDigest: string,
+) => holds.some((hold) => hold.ctxId === ctxId || hold.specDigest === specDigest)
+
 export function recordExportedRun(
   history: ExportedRunHistory | null,
   run: ExportedRunRecord,

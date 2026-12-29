@@ -87,12 +87,12 @@ import {
   resultId,
   type StrictEvidence,
 } from './bridge-evidence'
-import { useBridgeConnection, type BridgeConnection } from './components/BridgePanel'
+import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
-import { HandoffExportOrder, recordExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
+import { generateRunId, HandoffExportOrder, hasHandoffWriteHold, recordExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -308,7 +308,12 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => void
+type BeginHandoffExport = (project: string, run: ExportedRunRecord) => (connected: boolean) => boolean
+type BeginHandoffWrite = (project: string, run: ExportedRunRecord, repositoryId: string) =>
+  ((outcome: BridgeHandoffWriteOutcome) => BridgeHandoffWriteOutcome) | null
+
+const writeHoldsKey = (project: string) => projectKey('handoff-write-holds', project)
+const unconfirmedWriteMessage = 'Repository handoff write not confirmed. Release stays blocked until the outcome is confirmed or a fresh write succeeds for this spec and repository.'
 
 function AppShell({
   storeNotice,
@@ -323,23 +328,53 @@ function AppShell({
   const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
   const [creating, setCreating] = useState(isCreateProjectPage)
   const [exportOrder] = useState(() => new HandoffExportOrder())
+  const [inFlightWrites] = useState(() => new Set<string>())
   const beginHandoffExport: BeginHandoffExport = (owner, run) => {
     const sequence = exportOrder.begin()
     return (connected) => {
       const position = exportOrder.complete(owner, run, sequence)
-      if (position === 'superseded') return
+      const historyKey = projectKey('handoff-run', owner)
+      if (position === 'superseded')
+        return updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) => history)
       const promote = position === 'latest'
       const result = readStoredValue<ImportedResult | null>(projectKey('imported-result', owner), null)
-      if (connected)
+      const strictSaved = !connected ||
         updateStoredValue<StrictEvidence>(projectKey('evidence-strict', owner), null, (strict) =>
           bindStrictOnExport({ strict, connected, project: owner, result, run, historical: !promote }),
         )
       if (result?.ctxId === run.ctxId && !answersExportedRun(result, run))
         updateStoredValue<number[]>(projectKey('approved-v2', owner), [], (old) => old.filter((stage) => stage !== 3 && stage !== 4))
       if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
-      updateStoredValue<ExportedRunHistory | null>(projectKey('handoff-run', owner), null, (history) =>
+      const historySaved = updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) =>
         recordExportedRun(history, run, promote),
       )
+      return strictSaved && historySaved
+    }
+  }
+  const beginHandoffWrite: BeginHandoffWrite = (owner, run, repositoryId) => {
+    const key = writeHoldsKey(owner)
+    const holds = readStoredValue<HandoffWriteHold[]>(key, [])
+    const recoverable = new Set(holds.filter((hold) =>
+      hold.ctxId === run.ctxId && hold.specDigest === run.specDigest && hold.repositoryId === repositoryId &&
+      !inFlightWrites.has(hold.attemptId),
+    ).map((hold) => hold.attemptId))
+    const attemptId = generateRunId()
+    const hold = { attemptId, ctxId: run.ctxId, specDigest: run.specDigest, repositoryId }
+    if (!updateStoredValue<HandoffWriteHold[]>(key, [], [...holds, hold])) {
+      updateStoredValue(key, [], holds)
+      return null
+    }
+    const recordSuccess = beginHandoffExport(owner, run)
+    inFlightWrites.add(attemptId)
+    return (outcome) => {
+      inFlightWrites.delete(attemptId)
+      if (!outcome.ok && outcome.outcome === 'unknown') return outcome
+      if (outcome.ok && !recordSuccess(true))
+        return { ok: false, outcome: 'unknown', error: 'Handoff written, but its binding could not be saved. Release stays blocked; check browser storage before retrying.' }
+      updateStoredValue<HandoffWriteHold[]>(key, [], (current) => current.filter((entry) =>
+        entry.attemptId !== attemptId && (!outcome.ok || !recoverable.has(entry.attemptId)),
+      ))
+      return outcome
     }
   }
   const project = projects.includes(activeProject) ? activeProject : projects[0]
@@ -448,6 +483,7 @@ function AppShell({
       switchProject={setProject}
       openCreatePage={openCreatePage}
       beginHandoffExport={beginHandoffExport}
+      beginHandoffWrite={beginHandoffWrite}
     />
     </>
   )
@@ -500,6 +536,7 @@ function Workspace({
   switchProject,
   openCreatePage,
   beginHandoffExport,
+  beginHandoffWrite,
 }: {
   project: string
   projects: string[]
@@ -507,6 +544,7 @@ function Workspace({
   switchProject: (name: string) => void
   openCreatePage: () => void
   beginHandoffExport: BeginHandoffExport
+  beginHandoffWrite: BeginHandoffWrite
 }) {
   const isSample = template === 'clinic'
   const implementationTaskNames = isSample ? taskNames : blankTaskNames
@@ -598,6 +636,7 @@ function Workspace({
     projectKey('handoff-run', project),
     null,
   )
+  const [writeHolds] = useStored<HandoffWriteHold[]>(writeHoldsKey(project), [])
   // Lifted from DevelopmentWorkspace so the Workspace can compute the
   // current spec ctx and expire an imported result after any spec
   // change (branch/stack/design/plan), not just at import time.
@@ -661,7 +700,7 @@ function Workspace({
         publishRequest.current = null
     }
   }, [project])
-  const liveRef = useRef({ project, environment, branch, currentCtxId: '', importedResult, resultExpired: false, activeRunId: null as string | null, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
+  const liveRef = useRef({ project, environment, branch, currentCtxId: '', currentSpecDigest: '', importedResult, resultExpired: false, activeRunId: null as string | null, deployReady: false, repoMatchRequired: false, bridge: null as ReturnType<typeof useBridgeConnection> | null })
   const [published, setPublished] = useStored(projectKey('published', project), false)
   const [previewKind, setPreviewKind] = useState<ScreenKind>('home')
   const releaseScreen = isSample
@@ -702,6 +741,9 @@ function Workspace({
     settings,
   })
   const currentCtxId = currentSpec.ctxId
+  const writeHeld = hasHandoffWriteHold(writeHolds, currentCtxId, currentSpec.specDigest)
+  const isWriteHeldNow = (ctxId: string, specDigest: string) =>
+    hasHandoffWriteHold(readStoredValue<HandoffWriteHold[]>(writeHoldsKey(project), []), ctxId, specDigest)
   // The active exported run for this spec. Exporting run B of the same
   // spec supersedes accepted result A at USE time: A stays as history
   // but Build/Testing/readiness/pin are held until B's result is
@@ -750,9 +792,9 @@ function Workspace({
   const awaitingMessage = expiryMessage ?? (storedRun
     ? `Run ${storedRun.runId.slice(0, 12)} is exported but no result answers it yet — import its result in Development. Manual checks and simulation cannot pass this run.`
     : null)
-  const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
-  const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
-  const currentRelease = currentImportedResult ? currentRecordedRelease(releases, {
+  const buildDone = !writeHeld && !staleStages.includes(3) && stageEvidence.buildDone
+  const testsDone = !writeHeld && !staleStages.includes(4) && stageEvidence.testsDone
+  const currentRelease = !writeHeld && currentImportedResult ? currentRecordedRelease(releases, {
     env: environment,
     branch,
     ctxId: currentCtxId,
@@ -840,10 +882,10 @@ function Workspace({
     exportedRun: handoffRun,
   })
   const writeExportedHandoff = async (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => {
-    const recordSuccess = beginHandoffExport(project, run)
-    const result = await bridge.writeHandoff(input)
-    if (result.ok) recordSuccess(true)
-    return result
+    const finish = beginHandoffWrite(project, run, input.expectedRepoId)
+    if (!finish)
+      return { ok: false as const, outcome: 'not-written' as const, error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
+    return finish(await bridge.writeHandoff(input, run))
   }
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -862,7 +904,7 @@ function Workspace({
       label: bridge.label.label,
     },
   })
-  liveRef.current = { project, environment, branch, currentCtxId, importedResult, resultExpired, activeRunId: storedRun?.runId ?? null, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
+  liveRef.current = { project, environment, branch, currentCtxId, currentSpecDigest: currentSpec.specDigest, importedResult, resultExpired, activeRunId: storedRun?.runId ?? null, deployReady: deploy.ready, repoMatchRequired: bridge.repoMatchRequired, bridge }
   const stageName = stages[activeStage]
   const missingApproval = (target: number) =>
     staleStages.includes(target)
@@ -1096,7 +1138,7 @@ function Workspace({
                   live.importedResult && !live.resultExpired
                     ? resultId(live.importedResult)
                     : null,
-                deployReady: live.deployReady,
+                deployReady: live.deployReady && !isWriteHeldNow(live.currentCtxId, live.currentSpecDigest),
                 repoMatchRequired: live.repoMatchRequired,
                 activeRunId: live.activeRunId,
               },
@@ -1270,6 +1312,10 @@ function Workspace({
     return `I've saved this ${activeStage === 0 ? 'planning' : 'design'} feedback to your project notes. You can find it under your profile menu, in Review notes.`
   }
   const advance = () => {
+    if (activeStage >= 3 && isWriteHeldNow(currentCtxId, currentSpec.specDigest)) {
+      notify(unconfirmedWriteMessage)
+      return
+    }
     if (activeStage === 0) {
       setApproved((old) => [...new Set([...old, 0])])
       setStage(1)
@@ -1816,7 +1862,7 @@ function Workspace({
               onImportNewest={() => setStage(3)}
               resultExpired={resultExpired}
               expiryMessage={expiryMessage}
-              awaitingMessage={awaitingRunResult ? awaitingMessage : null}
+              awaitingMessage={writeHeld ? unconfirmedWriteMessage : awaitingRunResult ? awaitingMessage : null}
               requiredChecks={requiredChecks}
               onAttestCheck={attestRequiredCheck}
               bridge={bridge}
@@ -1840,6 +1886,7 @@ function Workspace({
               implementationEstablished={buildDone}
               evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
               readyToRelease={deploy.ready}
+              writeHoldMessage={writeHeld ? unconfirmedWriteMessage : null}
               acceptedRevisionSha={currentImportedResult?.commit?.sha ?? null}
               deploymentObservations={bridge.vercelObservation?.observations ?? []}
               deploymentScope={bridge.vercelObservation?.scope ?? null}
@@ -1869,11 +1916,11 @@ function Workspace({
           </div>
           <button
             className="primary-btn approval-button"
-            disabled={busy || (activeStage === 5 && priorStage < 0 && !releaseCurrent && !deploy.effectiveChecks.every(Boolean))}
+            disabled={busy || (activeStage >= 3 && writeHeld) || (activeStage === 5 && priorStage < 0 && !releaseCurrent && !deploy.effectiveChecks.every(Boolean))}
             onClick={advance}
           >
             {activeStage === 5 && priorStage < 0 && !releaseCurrent && <Rocket size={14} />}
-            {priorStage < 0 ? actionLabel : `Review ${stages[priorStage]} first`}
+            {activeStage >= 3 && writeHeld ? 'Handoff write not confirmed' : priorStage < 0 ? actionLabel : `Review ${stages[priorStage]} first`}
             {busy ? (
               <LoaderCircle size={14} className="spin" />
             ) : (
@@ -1991,10 +2038,7 @@ function Workspace({
             </div>
             <div className="release-notice">
               <ShieldCheck size={17} />
-              <span>
-                All preflight checks are complete. This frontend prototype
-                creates a local release, not a hosted deployment.
-              </span>
+              <span>{writeHeld ? unconfirmedWriteMessage : 'This frontend prototype creates a local release, not a hosted deployment.'}</span>
             </div>
             <div className="modal-actions">
               <button className="secondary-btn" onClick={() => setDialog(null)}>
@@ -2002,7 +2046,12 @@ function Workspace({
               </button>
               <button
                 className="primary-btn"
+                disabled={!deploy.ready}
                 onClick={() => {
+                  if (!deploy.ready || isWriteHeldNow(currentCtxId, currentSpec.specDigest)) {
+                    notify('Release not recorded: preflight is no longer ready.')
+                    return
+                  }
                   publishRequest.current = capturePublishRequest({
                     owner: publishOwner.current,
                     project,

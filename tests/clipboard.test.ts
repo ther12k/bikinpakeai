@@ -1,6 +1,18 @@
 import { expect, test } from 'bun:test'
 import { copyAgentPrompt, copyTextToClipboard } from '../src/clipboard'
 
+test('a successful copy still reports its export when its UI is stale', async () => {
+  const callbacks: string[] = []
+  expect(await copyAgentPrompt({
+    text: 'prompt', ctxId: 'ctx-original',
+    clipboard: { writeText: async () => {} },
+    isCurrent: () => false,
+    onExportHandoff: (ctxId) => callbacks.push(ctxId),
+    onStale: () => callbacks.push('stale feedback'),
+  })).toBe(true)
+  expect(callbacks).toEqual(['ctx-original', 'stale feedback'])
+})
+
 test('copyTextToClipboard writes the exact text and reports success', async () => {
   const written: string[] = []
   const ok = await copyTextToClipboard('# Handoff: bikinpakeai (ctx-63e562bf)', {

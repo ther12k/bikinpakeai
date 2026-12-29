@@ -16,6 +16,7 @@ import {
   digestOf,
   generateRunId,
   HandoffExportOrder,
+  hasHandoffWriteHold,
   isRunId,
   recordExportedRun,
   sha256Hex,
@@ -1091,7 +1092,11 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
 
   test('delayed copy finishing after a newer export does not overwrite its record', async () => {
     const guard = new ExportOrderGuard()
-    const records: string[] = []
+    const order = new HandoffExportOrder()
+    const runA = exportedRunRecordOf(buildHandoff(bareInput))
+    const runB = { ...runA, runId: generateRunId() }
+    const copyOrder = order.begin()
+    let position: ReturnType<HandoffExportOrder['complete']> | undefined
     let releaseCopy!: () => void
     const clipboardGate = new Promise<void>((resolve) => {
       releaseCopy = resolve
@@ -1100,24 +1105,36 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     const generationA = guard.begin('Project A')
     let staleA = false
     const copyA = copyAgentPrompt({
-      text: 'prompt A', ctxId: 'ctx-a', run: 'run-a',
-      onExportHandoff: (_ctx, run) => records.push(run as string),
+      text: 'prompt A', ctxId: runA.ctxId, run: runA,
+      onExportHandoff: () => { position = order.complete('Project A', runA, copyOrder) },
       clipboard: { writeText: () => clipboardGate },
       isCurrent: () => guard.isCurrent(generationA, 'Project A'),
       onStale: () => { staleA = true },
     })
     // A newer export (download) begins generation 2 and records run B.
     guard.begin('Project A')
-    records.push('run-b')
+    expect(order.complete('Project A', runB, order.begin())).toBe('latest')
     releaseCopy()
     expect(await copyA).toBe(true) // clipboard write itself succeeded
     expect(staleA).toBe(true)
-    expect(records).toEqual(['run-b']) // A never overwrote B
+    expect(position).toBe('superseded')
     // Owner mismatch / invalidation are stale too.
     const generationC = guard.begin('Project A')
     expect(guard.isCurrent(generationC, 'Project B')).toBe(false)
     guard.invalidate()
     expect(guard.isCurrent(generationC, 'Project A')).toBe(false)
+  })
+
+  test('unconfirmed repository writes are stored and hold only matching or contradictory spec identities', () => {
+    const exported = exportedRunRecordOf(buildHandoff(bareInput))
+    const other = exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' }))
+    const hold = { attemptId: generateRunId(), ctxId: exported.ctxId, specDigest: exported.specDigest, repositoryId: 'repo-1' }
+    expect(isValidStoredEntry('handoff-write-holds', [hold])).toBe(true)
+    expect(isValidStoredEntry('handoff-write-holds', [hold, hold])).toBe(false)
+    expect(hasHandoffWriteHold([hold], exported.ctxId, exported.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], exported.ctxId, other.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], other.ctxId, exported.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], other.ctxId, other.specDigest)).toBe(false)
   })
 
   test('delayed successful write cannot overwrite a newer export of the same spec', () => {

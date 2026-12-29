@@ -252,6 +252,7 @@ describe('handoff write capability (PR #18)', () => {
         expectedExisting: { 'handoff.md': sha(md2), 'bikinpakeai-handoff.v3.json': sha(json2) },
       })
       expect(staleHead.status).toBe(409)
+      expect((await staleHead.json()).outcome).toBe('not-written')
       expect(readFileSync(join(dir, 'handoff.md'), 'utf8')).toBe(md2)
       // Oversize wire body rejected by bounded read, not parsed.
       const huge = await fetch(`${wBase}/api/handoff/write`, {

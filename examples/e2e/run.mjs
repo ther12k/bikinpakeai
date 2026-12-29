@@ -148,10 +148,12 @@ try {
   browser = await chromium.launch({ executablePath: chromiumPath(), args: ['--no-sandbox'] })
   const ctx = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
   const page = await ctx.newPage()
+  let expectedWriteError = null
   page.on('pageerror', (e) => { pageErrors.push(e.message); console.log('PAGEERROR', e.message) })
   page.on('console', (m) => {
     if (m.type() !== 'error') return
     const url = m.location()?.url ?? ''
+    if (url.endsWith('/api/handoff/write') && expectedWriteError?.test(m.text())) return
     // Single-file artifact: public/ assets are not inlined, so these exact
     // paths 404 when the bridge serves only dist/index.html. The UI has
     // designed fallbacks (avatar initials, SafeImage). Allowlisted by
@@ -489,17 +491,20 @@ try {
   }
   record('Run A checkmarks established', Object.values(baseline).every(Boolean), JSON.stringify({ ...baseline, baselineComplete, baselineApproved }))
   await shot('07a-run-a-established')
-  const delayedWrite = async (whileResponseHeld) => {
+  const delayedWrite = async (whileResponseHeld, mode = 'written') => {
     const writeUrl = '**/api/handoff/write'
     let signalWritten, releaseResponse
     const written = new Promise((resolve) => { signalWritten = resolve })
     const responseGate = new Promise((resolve) => { releaseResponse = resolve })
     const holdResponse = async (route) => {
       try {
-        const response = await route.fetch()
-        signalWritten(response.ok())
+        const response = await route.fetch(mode === 'rejected' ? {
+          postData: { ...route.request().postDataJSON(), expectedHead: '0'.repeat(40) },
+        } : {})
+        signalWritten(mode === 'rejected' ? (await response.json()).outcome === 'not-written' : response.ok())
         await responseGate
-        await route.fulfill({ response })
+        if (mode === 'lost-response') await route.abort()
+        else await route.fulfill({ response })
       } catch {
         signalWritten(false)
         await route.abort().catch(() => {})
@@ -511,33 +516,64 @@ try {
       await page.getByRole('button', { name: /confirm design/i }).click()
       await writeBtn.click()
       await page.getByRole('button', { name: /confirm (write|overwrite)/i }).click()
-      if (!(await written)) throw new Error('Bridge rejected the confirmed write')
+      if (!(await written)) throw new Error(`Unexpected bridge write outcome (${mode})`)
       const onDisk = JSON.parse(fs.readFileSync(handoffPath, 'utf8'))
       await whileResponseHeld(onDisk)
-      const response = page.waitForResponse((res) => res.url().endsWith('/api/handoff/write'))
+      const acknowledged = mode === 'lost-response'
+        ? page.waitForEvent('requestfailed', (request) => request.url().endsWith('/api/handoff/write'))
+        : page.waitForResponse((res) => res.url().endsWith('/api/handoff/write')).then((res) => res.finished())
       releaseResponse()
-      await (await response).finished()
+      await acknowledged
       return onDisk
     } finally {
       releaseResponse()
       await page.unroute(writeUrl, holdResponse)
     }
   }
-  const waitForRecordedRun = (exported) => page.waitForFunction(({ runId }) =>
+  const waitForRecordedRun = (exported, target = page) => target.waitForFunction(({ runId }) =>
     Object.keys(localStorage).some((key) => key.includes('handoff-run')
       && JSON.parse(localStorage.getItem(key))?.runId === runId), exported.run, { timeout: 5000 })
   await page.getByText(/Yes — preflight gate/).waitFor()
   await page.locator('.stage-step').nth(3).click()
+  const expectReleaseHeld = async (target) => {
+    await target.getByRole('alert').filter({ hasText: /Repository handoff write not confirmed/ }).waitFor()
+    await target.getByText(/No — preflight gate/).waitFor()
+    if (!await target.locator('.approval-button').isDisabled()) throw new Error('Release action was enabled during an unconfirmed write')
+  }
+  expectedWriteError = /409/
+  const rejected = await delayedWrite(async () => {
+    await page.locator('.stage-step').nth(5).click()
+    await expectReleaseHeld(page)
+  }, 'rejected')
+  await page.getByText(/Yes — preflight gate/).waitFor()
+  expectedWriteError = null
+  record('Confirmed write rejection restores prior readiness', rejected.run.runId === handoff.run.runId,
+    'The bridge rejected the write before changing files; readiness returned only after the rejection arrived')
+
+  let resumeReleaseCheck
+  const releaseCheckGate = new Promise((resolve) => { resumeReleaseCheck = resolve })
+  const holdReleaseCheck = async (route) => { await releaseCheckGate; await route.continue() }
+  await page.route('**/api/repo/state', holdReleaseCheck)
+  await page.getByRole('button', { name: 'Publish to production' }).click()
+  await page.getByRole('button', { name: 'Publish release', exact: true }).click()
+  await page.locator('.stage-step').nth(3).click()
   const handoffB = await delayedWrite(async () => {
     await page.locator('.stage-step').nth(5).click()
-    await page.getByText(/Yes — preflight gate/).waitFor()
+    await expectReleaseHeld(page)
+    resumeReleaseCheck()
+    await page.getByText(/Release not recorded:/).waitFor()
+    const releases = await page.evaluate(() => Object.keys(localStorage)
+      .filter((key) => key.endsWith(':releases')).flatMap((key) => JSON.parse(localStorage.getItem(key))))
+    record('Unacknowledged write blocks in-flight release recording', releases.length === 0,
+      'A was Repo matched at click; B was on disk before A’s release check completed. No local release was saved.')
   })
+  await page.unroute('**/api/repo/state', holdReleaseCheck)
   await waitForRecordedRun(handoffB)
   await page.getByText(/No — preflight gate/).waitFor()
   record('Delayed write supersedes ready evidence after leaving Development',
     handoffB.run.specDigest === handoff.run.specDigest
       && !(await page.getByLabel(/Implementation established/).isChecked())
-      && !(await page.getByLabel(/Required checks established/).isChecked()), 'Write completed on disk before stage change; readiness dropped on response')
+      && !(await page.getByLabel(/Required checks established/).isChecked()), 'Readiness stayed blocked from write dispatch through supersession')
   record('New confirmation fresh run B', handoffB.run.runId !== handoff.run.runId && handoffB.run.baseCommit === head, 'A=' + handoff.run.runId.slice(0,12) + ' B=' + handoffB.run.runId.slice(0,12) + ' Bbase=' + handoffB.run.baseCommit?.slice(0,7) + ' head=' + head.slice(0,7))
   // Stale checkmarks (Astra slice 2 P2): with run B exported and no
   // result answering it, Development/Testing must not display
@@ -670,6 +706,30 @@ try {
   record('Delayed write cannot replace a newer successful export',
     olderWrite.run.specDigest === newerDownload.run.specDigest && olderWrite.run.runId !== newerDownload.run.runId,
     'The newer download stayed active after the older same-spec write response')
+  const readyBeforeLostResponse = writeCompletedResult(newerDownload, 'result-before-lost-response.v3.json', 'Ready before lost response')
+  fs.copyFileSync(readyBeforeLostResponse, path.join(bound, 'bikinpakeai-result.v3.json'))
+  await importResultInput.setInputFiles(readyBeforeLostResponse)
+  await page.getByText(/Imported agent-reported result from Ready before lost response/).waitFor()
+  await page.getByRole('button', { name: /refresh repo state/i }).click()
+  await page.getByText(/Evidence: Repo matched/).waitFor()
+  await page.locator('.stage-step').nth(5).click()
+  await page.getByText(/Yes — preflight gate/).waitFor()
+  await page.locator('.stage-step').nth(3).click()
+  expectedWriteError = /ERR_FAILED/
+  const unacknowledged = await delayedWrite(async () => {}, 'lost-response')
+  await page.getByText(/Write outcome unknown/).first().waitFor()
+  expectedWriteError = null
+  await page.locator('.stage-step').nth(5).click()
+  await expectReleaseHeld(page)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await expectReleaseHeld(page)
+  await page.locator('.stage-step').nth(3).click()
+  await manualMode.click()
+  await page.locator('.stage-step').nth(5).click()
+  await expectReleaseHeld(page)
+  record('Lost write response keeps release blocked across reload and manual mode',
+    unacknowledged.run.specDigest === newerDownload.run.specDigest && unacknowledged.run.runId !== newerDownload.run.runId,
+    'Real bridge write landed; client lost its HTTP response and could not release from old evidence')
   await page.locator('.stage-step').nth(2).click()
   await exerciseDesignStarters(page)
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
@@ -732,6 +792,51 @@ try {
     && offlineZ.run.specDigest === pendingX.run.specDigest && offlineZ.run.runId !== pendingX.run.runId
     && await pendingPage.getByText(/Evidence mode: manual — Agent reported is accepted/).isVisible()
     && await pendingPage.getByText(/Yes — preflight gate/).isVisible(), 'Fresh offline export and exact result, no manual reset')
+
+  const delayedClipboard = async (whileCopyHeld) => {
+    await pendingPage.locator('.stage-step').nth(3).click()
+    await pendingPage.evaluate(() => {
+      window.heldClipboard = null
+      Object.defineProperty(navigator, 'clipboard', {
+        configurable: true,
+        value: { writeText: (text) => new Promise((resolve) => { window.heldClipboard = { text, resolve } }) },
+      })
+    })
+    await pendingPage.getByLabel('Your execution model').fill('e2e-fixture-model')
+    await pendingPage.getByRole('button', { name: /confirm design/i }).click()
+    await pendingPage.getByRole('button', { name: /copy agent prompt/i }).click()
+    await pendingPage.waitForFunction(() => window.heldClipboard !== null)
+    const runId = await pendingPage.evaluate(() => window.heldClipboard.text.match(/runId: `(run-[^`]+)`/)[1])
+    await whileCopyHeld()
+    await pendingPage.evaluate(() => window.heldClipboard.resolve())
+    await waitForRecordedRun({ run: { runId } }, pendingPage)
+    return pendingPage.evaluate(({ runId }) => Object.keys(localStorage)
+      .filter((key) => key.endsWith(':handoff-run')).map((key) => JSON.parse(localStorage.getItem(key)))
+      .find((binding) => binding?.runId === runId), { runId })
+  }
+  await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+  const navigatedCopy = await delayedClipboard(async () => {
+    await pendingPage.locator('.stage-step').nth(5).click()
+    await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+  })
+  await pendingPage.getByText(/No — preflight gate/).waitFor()
+  record('Delayed copy supersedes ready evidence after leaving Development',
+    navigatedCopy.specDigest === offlineZ.run.specDigest && navigatedCopy.runId !== offlineZ.run.runId,
+    'The Clipboard promise completed after navigating to Deploy; the old gate closed')
+
+  await pendingPage.locator('.stage-step').nth(3).click()
+  const navigatedHandoff = { ...offlineZ, run: navigatedCopy }
+  await importCompleted(navigatedHandoff, 'result-after-navigated-copy.v3.json', 'Delayed copy fixture')
+  await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+  const stackCopy = await delayedClipboard(() => setFrontend(pendingPage, frontendX === 'Next.js' ? 'Vue' : 'Next.js'))
+  await setFrontend(pendingPage, frontendX)
+  await pendingPage.getByLabel('Import run result JSON file').setInputFiles(path.join(outputDir, 'result-after-navigated-copy.v3.json'))
+  await pendingPage.locator('.import-error').filter({ hasText: /runId mismatch/ }).waitFor()
+  await pendingPage.locator('.stage-step').nth(5).click()
+  await pendingPage.getByText(/No — preflight gate/).waitFor()
+  record('Delayed copy supersedes ready evidence after stack round-trip',
+    stackCopy.specDigest === navigatedCopy.specDigest && stackCopy.runId !== navigatedCopy.runId,
+    'Clipboard success was recorded for the originating spec while another stack was active; stale replay rejected')
   await pendingPage.close()
 
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
@@ -759,7 +864,17 @@ try {
 }
 
 const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Connected run stays strict across spec round-trip','Design starter interactions','Partial starter snapshot isolation','Pending spec switch stays strict without refresh','New offline run may qualify without repo match','Mobile overflow zero','No page errors','No console errors']
-const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
+const EXPECTED_EXPORT_RACES = [
+  'Confirmed write rejection restores prior readiness',
+  'Unacknowledged write blocks in-flight release recording',
+  'Delayed write supersedes ready evidence after leaving Development',
+  'Delayed write supersedes ready evidence after stack round-trip',
+  'Delayed write cannot replace a newer successful export',
+  'Lost write response keeps release blocked across reload and manual mode',
+  'Delayed copy supersedes ready evidence after leaving Development',
+  'Delayed copy supersedes ready evidence after stack round-trip',
+]
+const missing = [...EXPECTED_STAGES, ...EXPECTED_EXPORT_RACES].filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]
 if (failed.length) {

@@ -87,6 +87,7 @@ export const PROJECT_KEY_BASES = [
   // snapshots without it (or without repositoryId) stay readable; the
   // binding that cannot be checked is then labeled partial, not full.
   'handoff-run',
+  'handoff-write-holds',
   // Bridge evidence strict mode + pin (PR #10): persisted per project
   // so the release gate survives reload/migration. Never a token.
   'evidence-strict',
@@ -862,6 +863,13 @@ function checkEntry(base: string, key: string, value: unknown): void {
         fail(
           `${key} must be null or a valid export binding with optional priorSpecs for distinct specifications.`,
         )
+      break
+    case 'handoff-write-holds':
+      if (!Array.isArray(value) || !value.every((hold) => isRecord(hold) &&
+        isRunId(hold.attemptId) && typeof hold.ctxId === 'string' && /^ctx-[0-9a-f]{8}$/.test(hold.ctxId) &&
+        isDigest(hold.specDigest) && typeof hold.repositoryId === 'string' && hold.repositoryId.length > 0) ||
+        new Set(value.map((hold) => hold.attemptId)).size !== value.length)
+        fail(`${key} must contain distinct unresolved write attempts with valid spec and repository identities.`)
       break
     case 'handoff-ctx':
       if (value === null || value === '') break
