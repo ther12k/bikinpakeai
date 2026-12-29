@@ -682,6 +682,7 @@ describe('Astra/Dot ff788b2 final-review regressions', () => {
     for (const output of [
       '\x1b[36mℹ tests 0\x1b[39m\n\x1b[32mℹ pass 0\x1b[39m',
       '<?xml version="1.0"?><testsuites tests="0" failures="0"></testsuites>',
+      '<testsuites>\n  <!-- tests 0 -->\n  <!-- pass 0 -->\n</testsuites>',
     ]) {
       const m = requiredCheckMatrix([
         ...base,

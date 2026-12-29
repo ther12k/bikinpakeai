@@ -294,7 +294,7 @@ export function requiredCheckMatrix(
     // Strip ANSI colour codes: FORCE_COLOR summaries prefix counts
     // with escape sequences that would hide a zero.
     const out = row.output.replace(/\x1b\[[0-9;]*m/g, '')
-    return /(?<!\d)0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed|to run)|(?<!\d)0 tests? ran|(?:^|\n)\s*[#ℹ✔✖•-]?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b|tests="0"|tests='0'/i.test(
+    return /(?<!\d)0\s+(passed|pass|tests?|specs?)\b|no tests? (found|ran|executed|to run)|(?<!\d)0 tests? ran|(?:^|\n)\s*[#ℹ✔✖•-]?\s*(?:tests?|pass|passed|specs?)\s*[:=]?\s*0\b|tests="0"|tests='0'|<!--\s*(?:tests?|pass|passed)\s+0\s*-->/i.test(
       out,
     )
   }
