@@ -66,8 +66,8 @@ Rules:
   must match that exact export — including an explicit null base (a
   reported sha never satisfies an exported null, or vice versa).
 - Active-run currency (use time, not only import): exporting run B of
-  the same spec supersedes an accepted result A immediately. A stays
-  as labeled history but cannot pass Development/Testing, readiness,
+  the same spec supersedes an accepted result A immediately. A is displaced
+  (single latest-result slot, not archived) and cannot pass Development/Testing, readiness,
   or a Repo-matched pin until B's result is accepted. A legacy v1
   result likewise cannot satisfy an active v3 run. The same hold
   applies when NO result was ever imported: after the first v3

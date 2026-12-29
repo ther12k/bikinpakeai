@@ -8,7 +8,7 @@ A workspace for taking a software project from Planning through Deploy. New proj
 - **Local bridge (optional, operator-run):** `bun bridge/bridge.ts --repo <path>` pairs the workspace to one local repo, read-only by default. Handoff write, verification runner, GitHub/Vercel read-only observation, and the spec assistant (bridge/server key custody, no add-key UI) are separate operator-authorized capabilities, off by default — see `docs/LOCAL-BRIDGE.md`.
 - **MCP (optional, trusted-local):** `bun mcp/server.ts` exposes status/routing/advisory-confirmation/handoff/result/evidence to your own harness+model (BYO); it never dispatches, spends, or deploys — see `docs/MCP.md`.
 - **CLI (optional, local, read-only):** `bun cli/cli.ts status|task next|validate [path]` reads a local handoff/result/project-snapshot file (or a directory holding the transport files) with no account, server, network, or token; it never writes. Evidence labels stay honest: a result file is Agent reported, never locally verified by reading it.
-- **Routing:** Plan→Tasks detail uses the operator's primary model route with a labeled fallback; Design→Testing execution uses your harness/model only after explicit in-app confirmation.
+- **Routing (policy + gate, not a live generation call):** the Plan→Tasks route resolver/labels exist (operator primary model, labeled fallback) but generation is **not wired** — task generation today is the local deterministic breakdown below, and manual planning is the default. Design→Testing execution is by your own harness/model; the app only gates handoff copy/download/write behind explicit in-app confirmation and never dispatches itself. See `docs/ROUTING.md`.
 
 Real-provider enablement and external (G8) validation are open gates, not shipped claims.
 
