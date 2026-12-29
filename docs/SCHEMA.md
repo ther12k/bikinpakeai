@@ -97,8 +97,9 @@ entry clears it. Markers are never exported.
 | `tests` | Testing | `(boolean \| null)[]` simulated test-case results (display only, never readiness evidence) |
 | `test-fix` | Testing | whether the suggested fix was applied |
 | `environment` | Deploy | selected environment name |
-| `preflight` | Deploy | `boolean[5]`; indexes 0/1 are derived, never trusted |
-| `handoff-write-holds` | Development / Deploy | Unconfirmed repository write attempts, bound to spec and repository. Persisted before dispatch so reload or backup restore cannot make the previous run release-ready. |
+| `preflight` | Deploy | Environment → `boolean[5]`; indexes 0/1 are derived, never trusted. Unscoped legacy arrays do not attest any environment. |
+| `handoff-run` | Development | Latest successful binding overall and per spec; optional local export generations order completions across tabs. Older bindings without a generation remain readable. |
+| `handoff-write-holds` | Development / Deploy | Unconfirmed repository writes or clipboard copies. Persisted before dispatch with the originating spec and export generation (`repositoryId: null` for clipboard). They block release until settled or superseded by a qualifying export. |
 | `releases` | Deploy | `{ version, env, date }[]` |
 | `published` | Deploy | whether a release was recorded |
 | `appointments` | preview | clinic sample bookings |

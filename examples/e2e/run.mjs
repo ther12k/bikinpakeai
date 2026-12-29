@@ -411,12 +411,14 @@ try {
   // Staging, Production must stay unattested, switching back
   // restores Staging's own attestations only.
   const manualLabels = ['Environment configured', 'Local storage initialized', 'Release settings reviewed']
+  const setPreflightCheck = async (target, label, checked) => {
+    const box = target.getByLabel(label)
+    if (await box.isChecked() !== checked) await box.click()
+    await box.and(target.locator(checked ? ':checked' : ':not(:checked)')).waitFor()
+  }
   await page.getByLabel('Deployment environment').selectOption('Staging')
   await page.waitForTimeout(500)
-  for (const label of manualLabels) {
-    const box = page.getByLabel(label)
-    if (!(await box.isChecked())) await box.check()
-  }
+  for (const label of manualLabels) await setPreflightCheck(page, label, true)
   await page.waitForTimeout(500)
   const stagingChecked = []
   for (const label of manualLabels) stagingChecked.push(await page.getByLabel(label).isChecked())
@@ -436,10 +438,7 @@ try {
     stagingRestored: stagingRestored.every(Boolean),
   }
   record('Preflight env scoped', Object.values(envScope).every(Boolean), JSON.stringify(envScope))
-  for (const label of ['Environment configured', 'Local storage initialized', 'Release settings reviewed']) {
-    const box = page.getByLabel(label)
-    if (!(await box.isChecked())) await box.check()
-  }
+  for (const label of manualLabels) await setPreflightCheck(page, label, true)
   await page.waitForTimeout(800)
   const publishButtons = page.getByRole('button', { name: /publish|deploy now|release now/i })
   let enabledPublish = 0
@@ -520,6 +519,52 @@ try {
   await secondTab.getByText(/Yes — preflight gate/).waitFor()
   const releaseCount = () => secondTab.evaluate(() => Object.keys(localStorage)
     .filter((key) => key.endsWith(':releases')).flatMap((key) => JSON.parse(localStorage.getItem(key))).length)
+  const withdrawnCheck = 'Environment configured'
+  const confirmRelease = secondTab.getByRole('button', { name: 'Publish release', exact: true })
+  await secondTab.getByRole('button', { name: 'Publish to production' }).click()
+  await delayEvidenceEvents(true)
+  await setPreflightCheck(page, withdrawnCheck, false)
+  await page.getByText(/No — preflight gate/).waitFor()
+  if (!await confirmRelease.isEnabled()) throw new Error('Expected stale preflight confirmation in tab 2')
+  await confirmRelease.click()
+  const stalePreflightNotice = secondTab.getByText(/Release not recorded: preflight is no longer ready/)
+  await stalePreflightNotice.waitFor()
+  record('Second tab rechecks withdrawn preflight at release confirmation', await releaseCount() === 0,
+    'Tab 2 still showed ready, but tab 1 had durably withdrawn its environment attestation.')
+  await secondTab.getByRole('button', { name: 'Cancel', exact: true }).click()
+  await delayEvidenceEvents(false)
+  await secondTab.getByText(/No — preflight gate/).waitFor()
+  await setPreflightCheck(page, withdrawnCheck, true)
+  await secondTab.getByText(/Yes — preflight gate/).waitFor()
+  await stalePreflightNotice.waitFor({ state: 'hidden' })
+
+  let signalPreflightRead, releasePreflightRead
+  const preflightReadStarted = new Promise((resolve) => { signalPreflightRead = resolve })
+  const preflightReadGate = new Promise((resolve) => { releasePreflightRead = resolve })
+  const holdPreflightRead = async (route) => { signalPreflightRead(); await preflightReadGate; await route.continue() }
+  await secondTab.route('**/api/repo/state', holdPreflightRead)
+  try {
+    await secondTab.getByRole('button', { name: 'Publish to production' }).click()
+    await confirmRelease.click()
+    await secondTab.getByText('Publishing release...').waitFor()
+    await preflightReadStarted
+    await delayEvidenceEvents(true)
+    await setPreflightCheck(page, withdrawnCheck, false)
+    await page.getByText(/No — preflight gate/).waitFor()
+    releasePreflightRead()
+    await secondTab.getByText(/Release not recorded:/).waitFor()
+    record('Second tab rechecks withdrawn preflight at release completion', await releaseCount() === 0,
+      'Tab 2 confirmed while ready; a stored attestation was withdrawn before its final evidence check completed.')
+  } finally {
+    releasePreflightRead()
+    await secondTab.unroute('**/api/repo/state', holdPreflightRead)
+    await delayEvidenceEvents(false)
+  }
+  await secondTab.getByText(/No — preflight gate/).waitFor()
+  await setPreflightCheck(page, withdrawnCheck, true)
+  await secondTab.getByText(/Yes — preflight gate/).waitFor()
+  await secondTab.getByText(/Release not recorded:/).waitFor({ state: 'hidden' })
+
   const delayedWrite = async (whileResponseHeld, mode = 'written') => {
     const writeUrl = '**/api/handoff/write'
     let signalWritten, releaseResponse
@@ -822,7 +867,8 @@ try {
   bridge.kill()
   await new Promise((resolve) => bridge.once('exit', resolve))
   await startBridge()
-  const pendingPage = await browser.newPage()
+  const pendingPage = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+  const openStage = (target, index) => target.locator('.stage-step').nth(index).press('Enter')
   pendingPage.on('pageerror', (error) => pageErrors.push(error.message))
   let heldPolls = 0
   await pendingPage.route('**/api/repo/state', () => { heldPolls++ })
@@ -851,11 +897,8 @@ try {
   const importCompleted = async (exported, filename, agent) => {
     await pendingPage.getByLabel('Import run result JSON file').setInputFiles(writeCompletedResult(exported, filename, agent))
     await pendingPage.getByText(`Imported agent-reported result from ${agent}`, { exact: false }).waitFor()
-    await pendingPage.locator('.stage-step').nth(5).click()
-    for (const label of manualLabels) {
-      const box = pendingPage.getByLabel(label)
-      if (!(await box.isChecked())) await box.check()
-    }
+    await openStage(pendingPage, 5)
+    for (const label of manualLabels) await setPreflightCheck(pendingPage, label, true)
   }
   await importCompleted(pendingX, 'result-pending-x.v3.json', 'Pending spec X fixture')
   const pendingGate = {
@@ -868,7 +911,7 @@ try {
   }
   record('Pending spec switch stays strict without refresh', Object.values(pendingGate).every(Boolean),
     JSON.stringify({ ...pendingGate, heldPolls }))
-  await pendingPage.locator('.stage-step').nth(3).click()
+  await openStage(pendingPage, 3)
   await pendingPage.evaluate(() => {
     const originalClick = HTMLAnchorElement.prototype.click
     HTMLAnchorElement.prototype.click = function () {
@@ -893,8 +936,8 @@ try {
     && await pendingPage.getByText(/Evidence mode: manual — Agent reported is accepted/).isVisible()
     && await pendingPage.getByText(/Yes — preflight gate/).isVisible(), 'Fresh offline export and exact result, no manual reset')
 
-  const delayedClipboard = async (whileCopyHeld) => {
-    await pendingPage.locator('.stage-step').nth(3).click()
+  const beginDelayedClipboard = async () => {
+    await openStage(pendingPage, 3)
     await pendingPage.evaluate(() => {
       window.heldClipboard = null
       Object.defineProperty(navigator, 'clipboard', {
@@ -906,7 +949,13 @@ try {
     await pendingPage.getByRole('button', { name: /confirm design/i }).click()
     await pendingPage.getByRole('button', { name: /copy agent prompt/i }).click()
     await pendingPage.waitForFunction(() => window.heldClipboard !== null)
-    const runId = await pendingPage.evaluate(() => window.heldClipboard.text.match(/runId: `(run-[^`]+)`/)[1])
+    return pendingPage.evaluate(() => ({
+      runId: window.heldClipboard.text.match(/runId: `(run-[^`]+)`/)[1],
+      handoffDigest: window.heldClipboard.text.match(/handoffDigest: `([^`]+)`/)[1],
+    }))
+  }
+  const delayedClipboard = async (whileCopyHeld) => {
+    const { runId } = await beginDelayedClipboard()
     await whileCopyHeld()
     await pendingPage.evaluate(() => window.heldClipboard.resolve())
     await waitForRecordedRun({ run: { runId } }, pendingPage)
@@ -916,15 +965,16 @@ try {
   }
   await pendingPage.getByText(/Yes — preflight gate/).waitFor()
   const navigatedCopy = await delayedClipboard(async () => {
-    await pendingPage.locator('.stage-step').nth(5).click()
-    await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+    await openStage(pendingPage, 5)
+    await pendingPage.getByText(/Clipboard export not confirmed/).waitFor()
+    await pendingPage.getByText(/No — preflight gate/).waitFor()
   })
   await pendingPage.getByText(/No — preflight gate/).waitFor()
   record('Delayed copy supersedes ready evidence after leaving Development',
     navigatedCopy.specDigest === offlineZ.run.specDigest && navigatedCopy.runId !== offlineZ.run.runId,
     'The Clipboard promise completed after navigating to Deploy; the old gate closed')
 
-  await pendingPage.locator('.stage-step').nth(3).click()
+  await openStage(pendingPage, 3)
   const navigatedHandoff = { ...offlineZ, run: navigatedCopy }
   await importCompleted(navigatedHandoff, 'result-after-navigated-copy.v3.json', 'Delayed copy fixture')
   await pendingPage.getByText(/Yes — preflight gate/).waitFor()
@@ -932,11 +982,70 @@ try {
   await setFrontend(pendingPage, frontendX)
   await pendingPage.getByLabel('Import run result JSON file').setInputFiles(path.join(outputDir, 'result-after-navigated-copy.v3.json'))
   await pendingPage.locator('.import-error').filter({ hasText: /runId mismatch/ }).waitFor()
-  await pendingPage.locator('.stage-step').nth(5).click()
+  await openStage(pendingPage, 5)
   await pendingPage.getByText(/No — preflight gate/).waitFor()
   record('Delayed copy supersedes ready evidence after stack round-trip',
     stackCopy.specDigest === navigatedCopy.specDigest && stackCopy.runId !== navigatedCopy.runId,
     'Clipboard success was recorded for the originating spec while another stack was active; stale replay rejected')
+
+  await openStage(pendingPage, 3)
+  await importCompleted({ ...offlineZ, run: stackCopy }, 'result-before-cross-tab-copy.v3.json', 'Before cross-tab copy')
+  await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+  const copyTab = await pendingPage.context().newPage()
+  copyTab.on('pageerror', (error) => pageErrors.push(error.message))
+  await copyTab.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await openStage(copyTab, 3)
+  const olderCopy = await beginDelayedClipboard()
+  const winningCopy = await downloadHandoff(copyTab, 'handoff-cross-tab-winner.v3.json')
+  await pendingPage.evaluate(() => window.heldClipboard.resolve())
+  await pendingPage.getByText(/Copy finished after the export context changed/).waitFor()
+  const olderHandoff = { ...offlineZ, run: { ...offlineZ.run, ...olderCopy } }
+  await pendingPage.getByLabel('Import run result JSON file').setInputFiles(writeCompletedResult(olderHandoff, 'result-old-cross-tab-copy.v3.json', 'Stale cross-tab copy'))
+  await pendingPage.locator('.import-error').filter({ hasText: /runId mismatch/ }).waitFor()
+  await waitForRecordedRun(winningCopy, pendingPage)
+  await importCompleted(winningCopy, 'result-cross-tab-winner.v3.json', 'Cross-tab winner')
+  await pendingPage.getByText(/Yes — preflight gate/).waitFor()
+  record('Delayed clipboard cannot supersede a newer export in another tab',
+    winningCopy.run.runId !== olderCopy.runId && winningCopy.run.specDigest === stackCopy.specDigest,
+    'Tab 1 copied last, but tab 2 reserved later; tab 1’s result was rejected and tab 2’s result establishes readiness.')
+  await copyTab.close()
+
+  await openStage(pendingPage, 3)
+  await pendingPage.evaluate(() => {
+    const setItem = Storage.prototype.setItem
+    window.failExportKey = ':handoff-write-holds'
+    Storage.prototype.setItem = function (key, value) {
+      if (window.failExportKey && key.endsWith(window.failExportKey)) throw new DOMException('Injected quota failure', 'QuotaExceededError')
+      return setItem.call(this, key, value)
+    }
+    window.clipboardCalls = 0
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async () => { window.clipboardCalls++ } },
+    })
+  })
+  await pendingPage.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await pendingPage.getByRole('button', { name: /confirm design/i }).click()
+  const copyButton = pendingPage.getByRole('button', { name: /copy agent prompt/i })
+  await copyButton.click()
+  await pendingPage.getByText(/Handoff not copied: its export reservation could not be saved/).waitFor()
+  record('Clipboard reservation quota failure prevents dispatch',
+    await pendingPage.evaluate(() => window.clipboardCalls === 0), 'Clipboard was never called without a durable reservation.')
+  await pendingPage.getByRole('button', { name: 'Dismiss notification' }).press('Enter')
+
+  await pendingPage.evaluate(() => { window.failExportKey = ':handoff-run' })
+  await copyButton.click()
+  await pendingPage.getByText(/Clipboard export could not be confirmed/).waitFor()
+  await waitForRecordedRun(winningCopy, pendingPage)
+  await openStage(pendingPage, 5)
+  await pendingPage.getByText(/No — preflight gate/).waitFor()
+  const dispatchedBeforeFailure = await pendingPage.evaluate(() => window.clipboardCalls === 1)
+  await pendingPage.reload({ waitUntil: 'domcontentloaded' })
+  await openStage(pendingPage, 5)
+  await pendingPage.getByText(/Clipboard export not confirmed/).waitFor()
+  await pendingPage.getByText(/No — preflight gate/).waitFor()
+  record('Clipboard binding quota failure keeps earlier result blocked after reload',
+    dispatchedBeforeFailure && await pendingPage.locator('.approval-button').isDisabled(),
+    'The copy succeeded but its binding could not be saved. The earlier run remains blocked by the durable reservation.')
   await pendingPage.close()
 
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
@@ -970,6 +1079,8 @@ const EXPECTED_EXPORT_RACES = [
   'Unacknowledged write blocks in-flight release recording',
   'Second tab rechecks pending writes at release completion',
   'Second tab rechecks acknowledged export at release confirmation',
+  'Second tab rechecks withdrawn preflight at release confirmation',
+  'Second tab rechecks withdrawn preflight at release completion',
   'Second tab refresh respects explicit manual reset',
   'Download exposes only a recorded handoff',
   'Delayed write supersedes ready evidence after leaving Development',
@@ -978,6 +1089,9 @@ const EXPECTED_EXPORT_RACES = [
   'Lost write response keeps release blocked across reload and manual mode',
   'Delayed copy supersedes ready evidence after leaving Development',
   'Delayed copy supersedes ready evidence after stack round-trip',
+  'Delayed clipboard cannot supersede a newer export in another tab',
+  'Clipboard reservation quota failure prevents dispatch',
+  'Clipboard binding quota failure keeps earlier result blocked after reload',
 ]
 const missing = [...EXPECTED_STAGES, ...EXPECTED_EXPORT_RACES].filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))

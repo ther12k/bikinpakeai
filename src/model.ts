@@ -130,7 +130,7 @@ const storedSubscribers = new Map<string, Set<() => void>>()
 const sharedStoredRaw = new Map<string, string | null>()
 const unsavedSharedKeys = new Set<string>()
 const sharedEvidenceBases = new Set([
-  'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases',
+  'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases', 'preflight', 'approved-v2',
 ])
 const sharedEvidenceBase = (key: string) => {
   const base = parseProjectKey(key)?.base
@@ -270,8 +270,17 @@ export function resolveStoredValue<T>(
 }
 
 export function readSharedEvidence<T>(key: string, initial: T, storage?: Pick<Storage, 'getItem'>): { value: T } | null {
-  const base = sharedEvidenceBase(key)
-  if (!base || unsavedSharedKeys.has(key)) return null
+  if (!sharedEvidenceBase(key)) return null
+  return readPersistedEntry(key, initial, storage, true)
+}
+
+export function readPersistedValue<T>(key: string, initial: T, storage?: Pick<Storage, 'getItem'>): { value: T } | null {
+  return readPersistedEntry(key, initial, storage, false)
+}
+
+function readPersistedEntry<T>(key: string, initial: T, storage: Pick<Storage, 'getItem'> | undefined, cacheShared: boolean): { value: T } | null {
+  const base = parseProjectKey(key)?.base ?? ((GLOBAL_KEYS as readonly string[]).includes(key) ? key : null)
+  if (unsavedSharedKeys.has(key)) return null
   try {
     const store = storage ?? localStorage
     let raw = store.getItem(`${STORAGE_PREFIX}${key}`)
@@ -281,12 +290,14 @@ export function readSharedEvidence<T>(key: string, initial: T, storage?: Pick<St
       if (legacy && !(tombstone && isValidTombstoneRaw(store.getItem(`${STORAGE_PREFIX}${tombstone}`))))
         raw = store.getItem(`${STORAGE_PREFIX}${legacy}`)
     }
-    if (sharedStoredRaw.has(key) && sharedStoredRaw.get(key) === raw)
+    if (cacheShared && sharedStoredRaw.has(key) && sharedStoredRaw.get(key) === raw)
       return { value: sessionStore.get(key) as T }
     const value = raw === null ? initial : JSON.parse(raw)
-    if (!isValidStoredEntry(base, value)) return null
-    sharedStoredRaw.set(key, raw)
-    sessionStore.set(key, value)
+    if (raw !== null && base && !isValidStoredEntry(base, value)) return null
+    if (cacheShared) {
+      sharedStoredRaw.set(key, raw)
+      sessionStore.set(key, value)
+    }
     return { value }
   } catch {
     return null
@@ -314,6 +325,16 @@ export function updateStoredValue<T>(key: string, initial: T, update: SetStateAc
     if (!Object.is(previous, latest.current))
       storedSubscribers.get(key)?.forEach((notify) => notify())
   }, () => localStorage)(update)
+}
+
+export function persistSharedEvidence<T>(key: string, initial: T, update: SetStateAction<T>): boolean {
+  const previous = readSharedEvidence(key, initial)
+  if (!previous) return false
+  const next = typeof update === 'function' ? (update as (value: T) => T)(previous.value) : update
+  if (Object.is(previous.value, next)) return true
+  return createStoredSetter(key, { current: previous.value }, () => {
+    storedSubscribers.get(key)?.forEach((notify) => notify())
+  }, () => localStorage, true)(() => next)
 }
 
 export function useStored<T>(key: string, initial: T) {
@@ -352,19 +373,14 @@ export function createStoredSetter<T>(
   setState: (next: T) => void,
   storage: () => Pick<Storage, 'setItem'> &
     Partial<Pick<Storage, 'removeItem'>>,
+  durableOnly = false,
 ) {
   return (update: SetStateAction<T>) => {
     const next =
       typeof update === 'function'
         ? (update as (previous: T) => T)(latest.current)
         : update
-    latest.current = next
-    sessionStore.set(key, next)
     const shared = sharedEvidenceBase(key)
-    if (shared) {
-      sharedStoredRaw.delete(key)
-      unsavedSharedKeys.add(key)
-    }
     // Journal before edit (Dot P2): intent and cache state are one
     // operation. If the intent cannot be written, abort the cache
     // write — an unjournaled cache edit could be overwritten by boot
@@ -384,7 +400,6 @@ export function createStoredSetter<T>(
         const raw = JSON.stringify(next)
         store.setItem(`${STORAGE_PREFIX}${key}`, raw)
         persisted = true
-        if (shared) unsavedSharedKeys.delete(key)
         // The value exists again: clear any import tombstone (P2-02).
         // Only after a successful persist — if the write failed, the
         // marker must stay so a reload cannot resurrect the legacy copy.
@@ -395,6 +410,14 @@ export function createStoredSetter<T>(
         // the listener warns that this edit is session-only.
         try { storedWriteListener?.(key, 'persist-failed') } catch { /* notice only */ }
       }
+    }
+    if (durableOnly && !persisted) return false
+    latest.current = next
+    sessionStore.set(key, next)
+    if (shared) {
+      sharedStoredRaw.delete(key)
+      if (persisted) unsavedSharedKeys.delete(key)
+      else unsavedSharedKeys.add(key)
     }
     setState(next)
     return persisted

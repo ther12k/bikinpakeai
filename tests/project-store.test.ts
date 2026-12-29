@@ -902,6 +902,40 @@ test('shared evidence reads remote holds, history and strict changes without wai
   expect(readSharedEvidence(strictKey, null, storage)?.value).toEqual(strict)
 })
 
+test('persisted readiness reads do not reuse cached approvals or preflight', async () => {
+  const { createStoredSetter, readPersistedValue, readSharedEvidence } = await import('../src/model')
+  const storage = new MemoryStorage()
+  const project = 'Cross-tab preflight'
+  const preflightKey = projectKey('preflight', project)
+  const approvalKey = projectKey('approved-v2', project)
+  const ready = { Production: [false, false, true, true, true] }
+  const withdrawn = { Production: [false, false, false, true, true] }
+  const local = { current: ready }
+  createStoredSetter(preflightKey, local, () => {}, () => storage)(ready)
+  expect(readSharedEvidence(preflightKey, {}, storage)?.value).toEqual(ready)
+  storage.setItem(`studio-v1:${preflightKey}`, JSON.stringify(withdrawn))
+  storage.setItem(`studio-v1:${approvalKey}`, '[]')
+  expect(local.current).toEqual(ready)
+  expect(readPersistedValue(preflightKey, {}, storage)?.value).toEqual(withdrawn)
+  expect(readPersistedValue(approvalKey, [2], storage)?.value).toEqual([])
+  storage.setItem(`studio-v1:${approvalKey}`, 'false')
+  expect(readPersistedValue(approvalKey, [2], storage)).toBeNull()
+})
+
+test('a failed durable reservation does not advance session or persisted evidence', async () => {
+  const { createStoredSetter, getStoredSessionState, readSharedEvidence } = await import('../src/model')
+  const key = projectKey('handoff-write-holds', 'Failed durable reservation')
+  const storage = new MemoryStorage()
+  const hold = { attemptId: 'run-00000000-0000-4000-8000-000000000032', ctxId: 'ctx-01234567', specDigest: `sha256:${'a'.repeat(64)}`, repositoryId: null, exportGeneration: 1 }
+  const latest = { current: readSharedEvidence<typeof hold[]>(key, [], storage)!.value }
+  storage.quota = 0
+  const setter = createStoredSetter(key, latest, () => { throw new Error('Unexpected state update') }, () => storage, true)
+  expect(setter([hold])).toBe(false)
+  expect(latest.current).toEqual([])
+  expect(getStoredSessionState()[key]).toEqual([])
+  expect(readSharedEvidence(key, [], storage)?.value).toEqual([])
+})
+
 test('shared evidence fails closed for corrupt storage or a failed local strict write', async () => {
   const { createStoredSetter, readSharedEvidence, readStoredValue } = await import('../src/model')
   const storage = new MemoryStorage()

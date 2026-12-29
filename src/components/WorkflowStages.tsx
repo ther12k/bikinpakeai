@@ -60,7 +60,7 @@ import {
 } from '../handoff-contract'
 import { selectExportedRun, shortRunId, type ExportedRunHistory } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
-import { copyAgentPrompt, ExportOrderGuard } from '../clipboard'
+import { ExportOrderGuard } from '../clipboard'
 import { projectKey } from '../storage-keys'
 import {
   applyResultImport,
@@ -172,7 +172,8 @@ export function DevelopmentWorkspace({
   setAgent,
   stack,
   setStack,
-  beginExport,
+  downloadExport,
+  copyExport,
   writeExportedHandoff,
   onImportResult,
 }: Common & {
@@ -184,7 +185,8 @@ export function DevelopmentWorkspace({
   bridge: BridgeConnection
   handoffCtx: string
   handoffRun: ExportedRunHistory | null
-  beginExport: (run: ExportedRunRecord) => (connected: boolean, deliver?: () => void) => Promise<boolean>
+  downloadExport: (run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
+  copyExport: (run: ExportedRunRecord, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied'>
   writeExportedHandoff: (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => void
   tasks: boolean[]
@@ -360,32 +362,21 @@ export function DevelopmentWorkspace({
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
-    // Capture connection context at dispatch: disconnecting during
-    // the clipboard await must not turn this connected-origin export
-    // into an offline transition (Dot PR #55 round 7 P1).
-    const connectedAtDispatch = bridge.isConnected()
     const generation = exportGuard.current.begin(owner)
-    const recordSuccess = beginExport(exportedRunRecordOf(handoff))
-    let stale = false
-    const copied = await copyAgentPrompt({
-      text: renderHandoffMarkdown(handoff),
-      ctxId: handoff.ctxId,
-      onExportHandoff: () => recordSuccess(connectedAtDispatch || bridge.isConnected()),
-      isCurrent: () =>
-        mounted.current &&
-        exportGuard.current.isCurrent(generation, owner) &&
-        latestImport.current.project === owner &&
-        specIdentityOf(latestImport.current.specInput).specDigest === handoff.run.specDigest,
-      onStale: () => {
-        stale = true
-      },
-    })
+    const outcome = await copyExport(exportedRunRecordOf(handoff), renderHandoffMarkdown(handoff))
     if (!mounted.current) return
-    if (stale) {
+    if (outcome === 'not-dispatched') {
+      notify('Handoff not copied: its export reservation could not be saved. Check browser storage before retrying.')
+    } else if (outcome === 'unsaved') {
+      notify('Clipboard export could not be confirmed. Do not use this prompt; release stays blocked until a fresh export is recorded.')
+    } else if (outcome === 'superseded' || (outcome === 'recorded' && (
+      !exportGuard.current.isCurrent(generation, owner) || latestImport.current.project !== owner ||
+      specIdentityOf(latestImport.current.specInput).specDigest !== handoff.run.specDigest
+    ))) {
       notify(
         'Copy finished after the export context changed. Check the active run before using this prompt.',
       )
-    } else if (copied) {
+    } else if (outcome === 'recorded') {
       notify(
         `Copied agent prompt (${handoff.ctxId}, ${shortRunId(handoff.run.runId)}) — paste it into ${agent}`,
       )
@@ -399,14 +390,13 @@ export function DevelopmentWorkspace({
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
     exportGuard.current.begin(project)
-    const recordSuccess = beginExport(exportedRunRecordOf(handoff))
     const isJson = format === 'json'
     const blob = new Blob(
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
       { type: isJson ? 'application/json' : 'text/markdown' },
     )
     const filename = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
-    const saved = await recordSuccess(bridge.isConnected(), () => {
+    const saved = await downloadExport(exportedRunRecordOf(handoff), bridge.isConnected(), () => {
       const link = document.createElement('a')
       link.href = URL.createObjectURL(blob)
       link.download = filename
@@ -2102,7 +2092,7 @@ export function DeployWorkspace({
   publishing: boolean
   published: boolean
   checks: boolean[]
-  setChecks: (v: boolean[]) => void
+  setChecks: (index: number, checked: boolean) => void
   requiredChecks?: RequiredCheckMatrix
   implementationEstablished?: boolean
   /** Preflight gate result; deployment evidence never feeds it. */
@@ -2266,9 +2256,7 @@ export function DeployWorkspace({
                       ? 'Derived from Development / Testing state'
                       : undefined
                   }
-                  onChange={() =>
-                    setChecks(checks.map((v, n) => (n === i ? !v : v)))
-                  }
+                  onChange={(event) => setChecks(i, event.target.checked)}
                 />
                 {s}
               </label>

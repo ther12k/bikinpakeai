@@ -68,6 +68,7 @@ export type ExportedRunRecord = {
    * persisted stay readable; such a record cannot be reproduced
    * byte-identically, so the next export mints a fresh run once. */
   createdAt?: string
+  exportGeneration?: number
 }
 
 /** `handoff-run` keeps the latest export at the top level for legacy
@@ -80,7 +81,8 @@ const runSpecKey = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
 
 export type HandoffWriteHold = Pick<ExportedRunRecord, 'ctxId' | 'specDigest'> & {
   attemptId: string
-  repositoryId: string
+  repositoryId: string | null
+  exportGeneration?: number
 }
 
 export const hasHandoffWriteHold = (
@@ -103,25 +105,21 @@ export function recordExportedRun(
   return prior.length ? { ...run, priorSpecs: prior } : run
 }
 
-export class HandoffExportOrder {
-  #sequence = 0
-  #projects = new Map<string, { latest: number; specs: Map<string, number> }>()
+const historyRecords = (history: ExportedRunHistory | null) =>
+  history ? [history, ...(history.priorSpecs ?? [])] : []
 
-  begin(): number {
-    return ++this.#sequence
-  }
-
-  complete(project: string, run: ExportedRunRecord, sequence: number): 'latest' | 'historical' | 'superseded' {
-    const successful = this.#projects.get(project) ?? { latest: 0, specs: new Map<string, number>() }
-    const key = runSpecKey(run)
-    if (sequence <= (successful.specs.get(key) ?? 0)) return 'superseded'
-    successful.specs.set(key, sequence)
-    this.#projects.set(project, successful)
-    if (sequence < successful.latest) return 'historical'
-    successful.latest = sequence
-    return 'latest'
-  }
+export function nextExportGeneration(history: ExportedRunHistory | null, holds: readonly HandoffWriteHold[]): number {
+  return [...historyRecords(history), ...holds].reduce((max, record) => Math.max(max, record.exportGeneration ?? 0), 0) + 1
 }
+
+export function exportGenerationPosition(history: ExportedRunHistory | null, run: ExportedRunRecord, generation: number) {
+  if (historyRecords(history).some((record) => runSpecKey(record) === runSpecKey(run) && (record.exportGeneration ?? 0) >= generation))
+    return 'superseded'
+  return generation < (history?.exportGeneration ?? 0) ? 'historical' : 'latest'
+}
+
+export const isExportGeneration = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 
 /** Persisted record for one exact export. The repository identity the
  * handoff was exported against is part of the record: without it, a
@@ -321,6 +319,7 @@ export function isExportedRunRecord(
     isDigest(record.specDigest) &&
     isDigest(record.handoffDigest) &&
     isNullableCommit(record.baseCommit) &&
+    (record.exportGeneration === undefined || isExportGeneration(record.exportGeneration)) &&
     // Optional for records written before repositoryId was persisted;
     // when present it must be explicit null or a non-empty identity.
     (record.repositoryId === undefined ||

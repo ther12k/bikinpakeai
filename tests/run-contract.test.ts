@@ -14,12 +14,14 @@ import {
 import {
   canonicalJson,
   digestOf,
+  exportGenerationPosition,
   generateRunId,
-  HandoffExportOrder,
   hasHandoffWriteHold,
   isRunId,
+  nextExportGeneration,
   recordExportedRun,
   sha256Hex,
+  type ExportedRunHistory,
 } from '../src/run-contract'
 import {
   applyResultImport,
@@ -1092,11 +1094,14 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
 
   test('delayed copy finishing after a newer export does not overwrite its record', async () => {
     const guard = new ExportOrderGuard()
-    const order = new HandoffExportOrder()
     const runA = exportedRunRecordOf(buildHandoff(bareInput))
     const runB = { ...runA, runId: generateRunId() }
-    const copyOrder = order.begin()
-    let position: ReturnType<HandoffExportOrder['complete']> | undefined
+    const copyOrder = nextExportGeneration(null, [])
+    const hold = { attemptId: generateRunId(), ctxId: runA.ctxId, specDigest: runA.specDigest, repositoryId: null, exportGeneration: copyOrder }
+    const generationB = nextExportGeneration(null, JSON.parse(JSON.stringify([hold])))
+    expect(generationB).toBeGreaterThan(copyOrder)
+    let history: ExportedRunHistory | null = null
+    let position: ReturnType<typeof exportGenerationPosition> | undefined
     let releaseCopy!: () => void
     const clipboardGate = new Promise<void>((resolve) => {
       releaseCopy = resolve
@@ -1106,14 +1111,15 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     let staleA = false
     const copyA = copyAgentPrompt({
       text: 'prompt A', ctxId: runA.ctxId, run: runA,
-      onExportHandoff: () => { position = order.complete('Project A', runA, copyOrder) },
+      onExportHandoff: () => { position = exportGenerationPosition(history, runA, copyOrder) },
       clipboard: { writeText: () => clipboardGate },
       isCurrent: () => guard.isCurrent(generationA, 'Project A'),
       onStale: () => { staleA = true },
     })
     // A newer export (download) begins generation 2 and records run B.
     guard.begin('Project A')
-    expect(order.complete('Project A', runB, order.begin())).toBe('latest')
+    expect(exportGenerationPosition(history, runB, generationB)).toBe('latest')
+    history = JSON.parse(JSON.stringify(recordExportedRun(history, { ...runB, exportGeneration: generationB })))
     releaseCopy()
     expect(await copyA).toBe(true) // clipboard write itself succeeded
     expect(staleA).toBe(true)
@@ -1138,38 +1144,32 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
   })
 
   test('delayed successful write cannot overwrite a newer export of the same spec', () => {
-    const order = new HandoffExportOrder()
     const write = exportedRunRecordOf(buildHandoff(bareInput))
-    const download = { ...write, runId: generateRunId() }
-    const writeOrder = order.begin()
-    const downloadOrder = order.begin()
-    expect(order.complete('project', download, downloadOrder)).toBe('latest')
-    expect(order.complete('project', write, writeOrder)).toBe('superseded')
+    const download = { ...write, runId: generateRunId(), exportGeneration: 2 }
+    expect(exportGenerationPosition(download, write, 1)).toBe('superseded')
   })
 
   test('newer attempts without success and activity in other projects do not discard successful writes', () => {
-    const order = new HandoffExportOrder()
     const write = exportedRunRecordOf(buildHandoff(bareInput))
-    const writeOrder = order.begin()
-    order.begin()
-    expect(order.complete('another project', write, order.begin())).toBe('latest')
-    expect(order.complete('project', write, writeOrder)).toBe('latest')
+    const hold = { attemptId: generateRunId(), ctxId: write.ctxId, specDigest: write.specDigest, repositoryId: null, exportGeneration: 2 }
+    expect(nextExportGeneration(null, [hold])).toBe(3)
+    expect(nextExportGeneration(null, [])).toBe(1)
+    expect(exportGenerationPosition(null, write, 1)).toBe('latest')
   })
 
   test('delayed successful write supersedes its own spec in history without displacing a newer spec', () => {
-    const order = new HandoffExportOrder()
     const accepted = exportedRunRecordOf(buildHandoff(bareInput))
     const write = { ...accepted, runId: generateRunId() }
-    const unrelated = exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' }))
-    const writeOrder = order.begin()
-    const unrelatedOrder = order.begin()
-    expect(order.complete('project', unrelated, unrelatedOrder)).toBe('latest')
+    const unrelated = { ...exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' })), exportGeneration: 2 }
     const history = recordExportedRun(accepted, unrelated)
-    expect(order.complete('project', write, writeOrder)).toBe('historical')
-    const updated = recordExportedRun(history, write, false)
+    expect(exportGenerationPosition(history, write, 1)).toBe('historical')
+    const historicalWrite = { ...write, exportGeneration: 1 }
+    const updated = recordExportedRun(history, historicalWrite, false)
     expect(updated.runId).toBe(unrelated.runId)
-    expect(updated.priorSpecs).toEqual([write])
-    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(write)
+    expect(updated.priorSpecs).toEqual([historicalWrite])
+    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(historicalWrite)
+    expect(exportGenerationPosition(updated, write, 1)).toBe('superseded')
+    expect(isValidStoredEntry('handoff-run', updated)).toBe(true)
   })
 
   test('companion exports reuse the outstanding run; changed binding or accepted result mints', () => {

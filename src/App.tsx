@@ -33,6 +33,8 @@ import {
   getStoredSessionState,
   makeId,
   nowTime,
+  persistSharedEvidence,
+  readPersistedValue,
   readSharedEvidence,
   readStoredValue,
   setStoredWriteListener,
@@ -90,11 +92,12 @@ import {
   type StrictEvidence,
 } from './bridge-evidence'
 import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
+import { writeClipboardText } from './clipboard'
 import { parseProjectKey, projectKey } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf, sourcesAfterImport, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
-import { generateRunId, HandoffExportOrder, hasHandoffWriteHold, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
+import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -168,6 +171,8 @@ type DialogName =
 
 const sampleProject = 'Klinik Gigi'
 const createProjectView = 'new-project'
+const initialAgent = 'Claude Code'
+const initialStack = ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS']
 
 function legacyProjects() {
   // The original sample did not write a project list until another project was added.
@@ -310,15 +315,17 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type BeginHandoffExport = (project: string, run: ExportedRunRecord) =>
-  (connected: boolean, deliver?: () => void) => Promise<boolean>
-type BeginHandoffWrite = (project: string, run: ExportedRunRecord, repositoryId: string) =>
-  ((outcome: BridgeHandoffWriteOutcome) => BridgeHandoffWriteOutcome) | null
+type DownloadHandoff = (project: string, run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
+type ExportSettlement = 'recorded' | 'superseded' | 'unsaved'
+type ClipboardExportOutcome = ExportSettlement | 'not-dispatched' | 'denied'
+type ReserveHandoffExport = (project: string, run: ExportedRunRecord, repositoryId: string | null) =>
+  ((connected: boolean, written: boolean) => ExportSettlement) | null
 
 const writeHoldsKey = (project: string) => projectKey('handoff-write-holds', project)
 const unconfirmedWriteMessage = 'Repository handoff write not confirmed. Release stays blocked until the outcome is confirmed or a fresh write succeeds for this spec and repository.'
-const withEvidenceLock = <T,>(project: string, operation: () => T): Promise<T> =>
-  navigator.locks?.request(projectKey('handoff-evidence-lock', project), operation) ?? Promise.resolve(operation())
+const unconfirmedCopyMessage = 'Clipboard export not confirmed. Release stays blocked until its binding is saved or a fresh export succeeds for this spec.'
+const withEvidenceLock = <T,>(project: string, operation: () => T): Promise<T | null> =>
+  navigator.locks?.request(projectKey('handoff-evidence-lock', project), operation) ?? Promise.resolve(null)
 
 function AppShell({
   storeNotice,
@@ -332,62 +339,62 @@ function AppShell({
   const [activeProject, setProject] = useStored('active-project', '')
   const [templates, setTemplates] = useStored<Record<string, ProjectTemplate>>('project-templates', {})
   const [creating, setCreating] = useState(isCreateProjectPage)
-  const [exportOrder] = useState(() => new HandoffExportOrder())
-  const [inFlightWrites] = useState(() => new Set<string>())
-  const prepareHandoffExport = (owner: string, run: ExportedRunRecord) => {
-    const sequence = exportOrder.begin()
-    return (connected: boolean, deliver?: () => void) => {
-      const position = exportOrder.complete(owner, run, sequence)
-      const historyKey = projectKey('handoff-run', owner)
-      if (position === 'superseded')
-        return !deliver && updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) => history)
-      const promote = position === 'latest'
-      const result = readStoredValue<ImportedResult | null>(projectKey('imported-result', owner), null)
-      const strictSaved = !connected ||
-        updateStoredValue<StrictEvidence>(projectKey('evidence-strict', owner), null, (strict) =>
-          bindStrictOnExport({ strict, connected, project: owner, result, run, historical: !promote }),
-        )
-      if (result?.ctxId === run.ctxId && !answersExportedRun(result, run))
-        updateStoredValue<number[]>(projectKey('approved-v2', owner), [], (old) => old.filter((stage) => stage !== 3 && stage !== 4))
-      if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
-      const historySaved = updateStoredValue<ExportedRunHistory | null>(historyKey, null, (history) =>
-        recordExportedRun(history, run, promote),
-      )
-      if (!strictSaved || !historySaved) return false
-      deliver?.()
-      return true
-    }
+  const exportHistoryKey = (owner: string) => projectKey('handoff-run', owner)
+  const recordSuccess = (owner: string, run: ExportedRunRecord, generation: number, connected: boolean): ExportSettlement => {
+    const historyKey = exportHistoryKey(owner)
+    const history = readSharedEvidence<ExportedRunHistory | null>(historyKey, null)
+    if (!history) return 'unsaved'
+    const position = exportGenerationPosition(history.value, run, generation)
+    if (position === 'superseded') return position
+    const promote = position === 'latest'
+    const result = readStoredValue<ImportedResult | null>(projectKey('imported-result', owner), null)
+    if (connected && !persistSharedEvidence<StrictEvidence>(projectKey('evidence-strict', owner), null, (strict) =>
+      bindStrictOnExport({ strict, connected, project: owner, result, run, historical: !promote }),
+    )) return 'unsaved'
+    if (!persistSharedEvidence<ExportedRunHistory | null>(historyKey, null,
+      recordExportedRun(history.value, { ...run, exportGeneration: generation }, promote),
+    )) return 'unsaved'
+    if (result?.ctxId === run.ctxId && !answersExportedRun(result, run))
+      persistSharedEvidence<number[]>(projectKey('approved-v2', owner), [], (old) => old.filter((stage) => stage !== 3 && stage !== 4))
+    if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
+    return 'recorded'
   }
-  const beginHandoffExport: BeginHandoffExport = (owner, run) => {
-    const recordSuccess = prepareHandoffExport(owner, run)
-    return (connected, deliver) => withEvidenceLock(owner, () => recordSuccess(connected, deliver))
-  }
-  const beginHandoffWrite: BeginHandoffWrite = (owner, run, repositoryId) => {
+  const clearExportHolds = (owner: string, run: ExportedRunRecord, generation: number, written: boolean, attemptId?: string, recoverable?: Set<string>) =>
+    persistSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [], (holds) => {
+      const remaining = holds.filter((entry) => entry.attemptId !== attemptId && (!written || !(
+        recoverable?.has(entry.attemptId) ||
+        (entry.repositoryId === null && entry.ctxId === run.ctxId && entry.specDigest === run.specDigest && (entry.exportGeneration ?? 0) <= generation)
+      )))
+      return remaining.length === holds.length ? holds : remaining
+    })
+  const downloadHandoff: DownloadHandoff = async (owner, run, connected, deliver) => Boolean(await withEvidenceLock(owner, () => {
+    const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
+    const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [])
+    if (!history || !holds) return false
+    const generation = nextExportGeneration(history.value, holds.value)
+    if (!isExportGeneration(generation) || recordSuccess(owner, run, generation, connected) !== 'recorded') return false
+    deliver()
+    if (holds.value.some((hold) => hold.repositoryId === null)) clearExportHolds(owner, run, generation, true)
+    return true
+  }))
+  const reserveHandoffExport: ReserveHandoffExport = (owner, run, repositoryId) => {
     const key = writeHoldsKey(owner)
     const persisted = readSharedEvidence<HandoffWriteHold[]>(key, [])
-    if (!persisted) return null
+    const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
+    if (!persisted || !history) return null
     const holds = persisted.value
+    const generation = nextExportGeneration(history.value, holds)
+    if (!isExportGeneration(generation)) return null
     const recoverable = new Set(holds.filter((hold) =>
-      hold.ctxId === run.ctxId && hold.specDigest === run.specDigest && hold.repositoryId === repositoryId &&
-      !inFlightWrites.has(hold.attemptId),
+      repositoryId !== null && hold.ctxId === run.ctxId && hold.specDigest === run.specDigest && hold.repositoryId === repositoryId,
     ).map((hold) => hold.attemptId))
     const attemptId = generateRunId()
-    const hold = { attemptId, ctxId: run.ctxId, specDigest: run.specDigest, repositoryId }
-    if (!updateStoredValue<HandoffWriteHold[]>(key, [], [...holds, hold])) {
-      updateStoredValue(key, [], holds)
-      return null
-    }
-    const recordSuccess = prepareHandoffExport(owner, run)
-    inFlightWrites.add(attemptId)
-    return (outcome) => {
-      inFlightWrites.delete(attemptId)
-      if (!outcome.ok && outcome.outcome === 'unknown') return outcome
-      if (outcome.ok && !recordSuccess(true))
-        return { ok: false, outcome: 'unknown', error: 'Handoff written, but its binding could not be saved. Release stays blocked; check browser storage before retrying.' }
-      updateStoredValue<HandoffWriteHold[]>(key, [], (current) => current.filter((entry) =>
-        entry.attemptId !== attemptId && (!outcome.ok || !recoverable.has(entry.attemptId)),
-      ))
-      return outcome
+    const hold = { attemptId, ctxId: run.ctxId, specDigest: run.specDigest, repositoryId, exportGeneration: generation }
+    if (!persistSharedEvidence<HandoffWriteHold[]>(key, [], [...holds, hold])) return null
+    return (connected, written) => {
+      const status = written ? recordSuccess(owner, run, generation, connected) : 'recorded'
+      if (status === 'unsaved' || !clearExportHolds(owner, run, generation, written, attemptId, recoverable)) return 'unsaved'
+      return status
     }
   }
   const project = projects.includes(activeProject) ? activeProject : projects[0]
@@ -495,8 +502,8 @@ function AppShell({
       template={templates?.[project] === 'blank' ? 'blank' : 'clinic'}
       switchProject={setProject}
       openCreatePage={openCreatePage}
-      beginHandoffExport={beginHandoffExport}
-      beginHandoffWrite={beginHandoffWrite}
+      downloadHandoff={downloadHandoff}
+      reserveHandoffExport={reserveHandoffExport}
     />
     </>
   )
@@ -548,19 +555,23 @@ function Workspace({
   template,
   switchProject,
   openCreatePage,
-  beginHandoffExport,
-  beginHandoffWrite,
+  downloadHandoff,
+  reserveHandoffExport,
 }: {
   project: string
   projects: string[]
   template: ProjectTemplate
   switchProject: (name: string) => void
   openCreatePage: () => void
-  beginHandoffExport: BeginHandoffExport
-  beginHandoffWrite: BeginHandoffWrite
+  downloadHandoff: DownloadHandoff
+  reserveHandoffExport: ReserveHandoffExport
 }) {
   const isSample = template === 'clinic'
   const implementationTaskNames = isSample ? taskNames : blankTaskNames
+  const initialTasks = implementationTaskNames.map((_, index) => isSample && index < 5)
+  const initialTaskSources: TaskSourceRecord = {
+    ctxId: '', resultKey: null, sources: initialTasks.map((done) => done ? 'simulated' : null),
+  }
   const [stage, setStage] = useStored(projectKey('stage-v2', project), 0)
   const [approved, setApproved] = useStored<number[]>(
     projectKey('approved-v2', project),
@@ -614,7 +625,7 @@ function Workspace({
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [storedTasks, setTasks] = useStored(
     projectKey('tasks', project),
-    implementationTaskNames.map((_, i) => isSample && i < 5),
+    initialTasks,
   )
   // Normalize against the authoritative checklist: a short legacy
   // stored array must not shrink the completion denominator — missing
@@ -625,13 +636,7 @@ function Workspace({
   // attested items establish completion only under that binding;
   // simulated or unrecorded-provenance checks never do.
   const [taskSourceRecord, setTaskSourceRecord] =
-    useStored<TaskSourceRecord | null>(projectKey('task-sources', project), {
-      ctxId: '',
-      resultKey: null,
-      sources: implementationTaskNames.map((_, i) =>
-        isSample && i < 5 ? 'simulated' : null,
-      ),
-    })
+    useStored<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)
   // Simulated implementation progress: display only, never written
   // into tasks/taskSources, never readiness evidence.
   const [simulatedImplCount, setSimulatedImplCount] = useState(0)
@@ -653,13 +658,8 @@ function Workspace({
   // Lifted from DevelopmentWorkspace so the Workspace can compute the
   // current spec ctx and expire an imported result after any spec
   // change (branch/stack/design/plan), not just at import time.
-  const [agent, setAgent] = useStored('coding-agent', 'Claude Code')
-  const [stack, setStack] = useStored('tech-stack', [
-    'React + Vite',
-    'Local services',
-    'Browser storage',
-    'Tailwind CSS',
-  ])
+  const [agent, setAgent] = useStored('coding-agent', initialAgent)
+  const [stack, setStack] = useStored('tech-stack', initialStack)
   const [results, setResults] = useStored<(boolean | null)[]>(
     projectKey('tests', project),
     isSample ? [true, true, true, true, false, null, null, null] : Array<boolean | null>(8).fill(null),
@@ -670,24 +670,34 @@ function Workspace({
     projectKey('environment', project),
     'Production',
   )
-  const [releases, setReleases] = useStored(
-    projectKey('releases', project),
-    isSample ? initialReleases : [],
-  )
+  const releaseKey = projectKey('releases', project)
+  const releaseDefaults = isSample ? initialReleases : []
+  const [releases] = useStored(releaseKey, releaseDefaults)
   // Manual preflight attestations are scoped per environment: Staging
   // attestations must not leak into Production (and switching back
   // restores Staging's own). Legacy unscoped arrays normalize to no
   // environment (fail closed).
+  const preflightKey = projectKey('preflight', project)
   const [storedPreflight, setStoredPreflight] = useStored<unknown>(
-    projectKey('preflight', project),
+    preflightKey,
     // No seeded attestations in any template/environment: manual
     // checks start unset until the operator attests (Dot PR #55 P2).
     {},
   )
   const preflightByEnv: PreflightByEnv = normalizePreflightByEnv(storedPreflight)
   const checks = preflightChecksForEnv(preflightByEnv, environment)
-  const setChecks = (next: boolean[]) =>
-    setStoredPreflight(withPreflightChecksForEnv(preflightByEnv, environment, next))
+  const setChecks = (index: number, checked: boolean) => {
+    const update = () => persistSharedEvidence<unknown>(preflightKey, {}, (old: unknown) => {
+      const byEnv = normalizePreflightByEnv(old)
+      const next = preflightChecksForEnv(byEnv, environment)
+      next[index] = checked
+      return withPreflightChecksForEnv(byEnv, environment, next)
+    })
+    void (async () => {
+      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      if (!saved) notify('Preflight attestation could not be saved.')
+    })()
+  }
   // Explicit manual attestation of required checks the agent did not
   // establish, bound to the exact spec + imported result (P1.1).
   const [manualCheckRecord, setManualCheckRecord] =
@@ -755,6 +765,8 @@ function Workspace({
   })
   const currentCtxId = currentSpec.ctxId
   const writeHeld = hasHandoffWriteHold(writeHolds, currentCtxId, currentSpec.specDigest)
+  const exportHoldMessage = hasHandoffWriteHold(writeHolds.filter((hold) => hold.repositoryId !== null), currentCtxId, currentSpec.specDigest)
+    ? unconfirmedWriteMessage : unconfirmedCopyMessage
   const isWriteHeldNow = () => {
     const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(project), [])
     return !holds || hasHandoffWriteHold(holds.value, currentCtxId, currentSpec.specDigest)
@@ -898,15 +910,34 @@ function Workspace({
   })
   const writeExportedHandoff = async (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => {
     const writeWithHold = async (): Promise<BridgeHandoffWriteOutcome> => {
-      const finish = await withEvidenceLock(project, () => beginHandoffWrite(project, run, input.expectedRepoId))
+      const finish = await withEvidenceLock(project, () => reserveHandoffExport(project, run, input.expectedRepoId))
       if (!finish)
         return { ok: false, outcome: 'not-written', error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
       const outcome = await bridge.writeHandoff(input, run)
-      return withEvidenceLock(project, () => finish(outcome))
+      if (!outcome.ok && outcome.outcome === 'unknown') return outcome
+      const status = await withEvidenceLock(project, () => finish(true, outcome.ok))
+      if (outcome.ok && (!status || status === 'unsaved'))
+        return { ok: false, outcome: 'unknown', error: 'Handoff written, but its binding could not be saved. Release stays blocked; check browser storage before retrying.' }
+      return outcome
     }
     return navigator.locks?.request(projectKey('handoff-repo-write-lock', project), { ifAvailable: true },
       (lock) => lock ? writeWithHold() : { ok: false as const, outcome: 'not-written' as const, error: 'A repository handoff write is already in progress for this project. Nothing was sent.' },
     ) ?? writeWithHold()
+  }
+  const copyHandoff = async (run: ExportedRunRecord, text: string): Promise<ClipboardExportOutcome> => {
+    const dispatch = await withEvidenceLock(project, () => {
+      const finish = reserveHandoffExport(project, run, null)
+      if (!finish) return null
+      const connected = bridge.isConnected()
+      return { finish, connected, copied: writeClipboardText(text) }
+    })
+    if (!dispatch) return 'not-dispatched'
+    const outcome = await dispatch.copied
+    if (outcome === 'unknown') return 'unsaved'
+    const written = outcome === 'written'
+    const settled = await withEvidenceLock(project, () => dispatch.finish(dispatch.connected || bridge.isConnected(), written))
+    if (!settled || settled === 'unsaved') return 'unsaved'
+    return written ? settled : 'denied'
   }
   const deploy = deployReadiness({
     designApproved: approved.includes(2) && !staleStages.includes(2),
@@ -926,7 +957,31 @@ function Workspace({
     },
   })
   const evidenceCurrent = () => {
-    if (isWriteHeldNow()) return false
+    if (!navigator.locks || isWriteHeldNow()) return false
+    const preflight = readPersistedValue<unknown>(preflightKey, {})
+    const templates = readPersistedValue<Record<string, ProjectTemplate>>('project-templates', {})
+    if (!preflight || !templates?.value || typeof templates.value !== 'object' || Array.isArray(templates.value) ||
+      (templates.value?.[project] === 'blank' ? 'blank' : 'clinic') !== template ||
+      canonicalJson(preflightChecksForEnv(normalizePreflightByEnv(preflight.value), environment)) !== canonicalJson(checks)) return false
+    const inputs = [
+      [projectKey('approved-v2', project), approved, []],
+      [projectKey('plan-stage-review', project), staleStages, []],
+      [projectKey('environment', project), environment, 'Production'],
+      [projectKey('branch', project), branch, 'main'],
+      [projectKey('tasks', project), storedTasks, initialTasks],
+      [projectKey('task-sources', project), taskSourceRecord, initialTaskSources],
+      [projectKey('manual-check-attestations', project), manualCheckRecord, null],
+      [projectKey('product-plan', project), rawPlan, createInitialPlan(project, template)],
+      [projectKey('task-board', project), boardTasks, []],
+      [projectKey('screens', project), screens, createInitialScreens(template)],
+      [projectKey('design', project), settings, createInitialDesignSettings(template)],
+      ['coding-agent', agent, initialAgent],
+      ['tech-stack', stack, initialStack],
+    ] as const
+    if (!inputs.every(([key, rendered, initial]) => {
+      const persisted = readPersistedValue<unknown>(key, initial)
+      return persisted && canonicalJson(persisted.value) === canonicalJson(rendered)
+    })) return false
     const history = readSharedEvidence<ExportedRunHistory | null>(projectKey('handoff-run', project), null)
     const result = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
     const strict = readSharedEvidence<StrictEvidence>(projectKey('evidence-strict', project), null)
@@ -1187,7 +1242,7 @@ function Workspace({
             notify(`Release not recorded: ${decision.ok ? 'publish cancelled by project switch' : decision.reason}.`)
             return
           }
-          setReleases((old) => [
+          if (!persistSharedEvidence(releaseKey, releaseDefaults, (old) => [
             createReleaseRecord({
               version: nextReleaseVersion(old),
               env: request.env,
@@ -1200,7 +1255,10 @@ function Workspace({
               repoHead: freshRepo?.head ?? null,
             }),
             ...old,
-          ])
+          ])) {
+            notify('Release not recorded: release metadata could not be saved.')
+            return
+          }
           setPublished(true)
           setStaleStages((old) => old.filter((step) => step !== 5))
           setApproved((a) => [...new Set([...a, 5])])
@@ -1349,7 +1407,7 @@ function Workspace({
   }
   const advance = () => {
     if (activeStage >= 3 && isWriteHeldNow()) {
-      notify(unconfirmedWriteMessage)
+      notify(exportHoldMessage)
       return
     }
     if (activeStage === 0) {
@@ -1879,7 +1937,8 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              beginExport={(run) => beginHandoffExport(project, run)}
+              downloadExport={(run, connected, deliver) => downloadHandoff(project, run, connected, deliver)}
+              copyExport={copyHandoff}
               writeExportedHandoff={writeExportedHandoff}
               onImportResult={acceptResult}
             />
@@ -1898,7 +1957,7 @@ function Workspace({
               onImportNewest={() => setStage(3)}
               resultExpired={resultExpired}
               expiryMessage={expiryMessage}
-              awaitingMessage={writeHeld ? unconfirmedWriteMessage : awaitingRunResult ? awaitingMessage : null}
+              awaitingMessage={writeHeld ? exportHoldMessage : awaitingRunResult ? awaitingMessage : null}
               requiredChecks={requiredChecks}
               onAttestCheck={attestRequiredCheck}
               bridge={bridge}
@@ -1922,7 +1981,7 @@ function Workspace({
               implementationEstablished={buildDone}
               evidence={{ repoMatchRequired: bridge.repoMatchRequired, label: bridge.label.label, bindingNote: bridge.label.bindingNote }}
               readyToRelease={deploy.ready}
-              writeHoldMessage={writeHeld ? unconfirmedWriteMessage : null}
+              writeHoldMessage={writeHeld ? exportHoldMessage : null}
               acceptedRevisionSha={currentImportedResult?.commit?.sha ?? null}
               deploymentObservations={bridge.vercelObservation?.observations ?? []}
               deploymentScope={bridge.vercelObservation?.scope ?? null}
@@ -2074,7 +2133,7 @@ function Workspace({
             </div>
             <div className="release-notice">
               <ShieldCheck size={17} />
-              <span>{writeHeld ? unconfirmedWriteMessage : 'This frontend prototype creates a local release, not a hosted deployment.'}</span>
+              <span>{writeHeld ? exportHoldMessage : 'This frontend prototype creates a local release, not a hosted deployment.'}</span>
             </div>
             <div className="modal-actions">
               <button className="secondary-btn" onClick={() => setDialog(null)}>

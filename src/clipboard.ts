@@ -1,21 +1,25 @@
 /**
- * Copy text to the clipboard, reporting success instead of throwing.
+ * Copy text to the clipboard, distinguishing denial from uncertainty.
  * Clipboard access can be unavailable (non-secure context, denied
  * permission, older browser) — callers show a fallback message and the
  * user can still download the same content as a file.
  */
-export async function copyTextToClipboard(
+export async function writeClipboardText(
   text: string,
-  clipboard: Pick<Clipboard, 'writeText'> | undefined =
-    typeof navigator === 'undefined' ? undefined : navigator.clipboard,
-): Promise<boolean> {
-  if (!clipboard) return false
+  clipboard?: Pick<Clipboard, 'writeText'>,
+): Promise<'written' | 'not-written' | 'unknown'> {
   try {
-    await clipboard.writeText(text)
-    return true
-  } catch {
-    return false
+    const target = clipboard ?? (typeof navigator === 'undefined' ? undefined : navigator.clipboard)
+    if (!target) return 'not-written'
+    await target.writeText(text)
+    return 'written'
+  } catch (error) {
+    return error instanceof DOMException && error.name === 'NotAllowedError' ? 'not-written' : 'unknown'
   }
+}
+
+export async function copyTextToClipboard(text: string, clipboard?: Pick<Clipboard, 'writeText'>): Promise<boolean> {
+  return await writeClipboardText(text, clipboard) === 'written'
 }
 
 /**
