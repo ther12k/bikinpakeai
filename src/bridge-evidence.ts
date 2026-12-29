@@ -874,6 +874,7 @@ export type StrictEvidence = {
   project: string
   resultId: string | null
   executionId?: string | null
+  priorExecutionIds?: readonly string[]
 } | null
 
 /** The strict record for the currently accepted result (or none). */
@@ -915,12 +916,13 @@ export const strictRequired = (
   if (!strict || strict.project !== project) return false
   // Entered before any result: binds whatever result arrives.
   if (strict.resultId === null && !strict.executionId) return true
-  // Latched: losing/resetting the accepted result (e.g. plan change
-  // clears result + export) is not an authorized transition — strict
+  // Latched: losing/resetting the accepted result (e.g. after a plan
+  // edit) is not an authorized transition — strict
   // stays until explicit manual return or a result answering a
   // locally authorized new export (Dot PR #55 round 2 P1).
   if (!result) return true
-  if (strict.executionId && stableExecutionId(result) === strict.executionId)
+  const executionId = stableExecutionId(result)
+  if (executionId && (executionId === strict.executionId || strict.priorExecutionIds?.includes(executionId)))
     return true
   if (strict.resultId !== null && strict.resultId === resultId(result))
     return true
@@ -969,7 +971,7 @@ export const answersExportedRun = (
  * pending wildcard until a result answering the export binds its
  * execution, a new export is made, or the user returns to manual.
  */
-export function nextStrictRecord(input: {
+function nextStrictBinding(input: {
   strict: StrictEvidence
   project: string
   result: ImportedResult | null
@@ -1018,6 +1020,16 @@ export function nextStrictRecord(input: {
   if (answersExportedRun(result, outstanding))
     return strictRecordFor(project, result)
   return strict
+}
+
+export function nextStrictRecord(input: Parameters<typeof nextStrictBinding>[0]): StrictEvidence {
+  const binding = nextStrictBinding(input)
+  const { strict, project } = input
+  if (!binding || !strict || strict.project !== project || binding === strict) return binding
+  const prior = new Set(strict.priorExecutionIds)
+  if (strict.executionId) prior.add(strict.executionId)
+  if (binding.executionId) prior.delete(binding.executionId)
+  return prior.size ? { ...binding, priorExecutionIds: [...prior] } : binding
 }
 
 /** While the bridge is connected the gate is strict for whatever run is

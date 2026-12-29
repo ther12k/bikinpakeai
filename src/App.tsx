@@ -1128,7 +1128,6 @@ function Workspace({
     setManualCheckRecord(null)
     setSimulatedImplCount(0)
     setHandoffCtx('')
-    setHandoffRun(null)
     // Preflight attestations were for the old plan, in every env —
     // cleared whether or not a task board exists yet.
     setStoredPreflight({})

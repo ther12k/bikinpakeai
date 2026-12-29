@@ -223,12 +223,12 @@ it ships, do not claim run history.
   re-importing the identical result JSON offline does not relax the
   gate — import timestamps and agent-claimed fields are not part of
   the execution identity, so editing the result cannot relax it
-  either. Only an explicit return to manual mode, or a new run the
-  operator actually exported locally (the result answers that export
-  record exactly), leaves strict mode — a merely different imported
-  claim with no export anchor stays strict, as does losing/resetting
-  the accepted result (plan change) — strict is latched until an
-  allowed transition. Manual preflight attestations
+  either. Earlier strict bindings remain strict across spec changes
+  and backup restores until an explicit return to manual mode. A new
+  offline run may qualify in manual mode if its result exactly answers
+  the export the operator made for it. A different claim with no export
+  anchor cannot relax the gate, nor can losing or resetting the accepted
+  result during a plan edit. Manual preflight attestations
   are scoped per environment (Staging never attests Production;
   legacy unscoped attestations count for no environment), and
   Development/Testing stage completion is derived from current

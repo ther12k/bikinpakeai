@@ -86,9 +86,9 @@ Rules:
 - Active-run currency (use time, not only import): exporting run B of
   the same spec supersedes an accepted result A immediately. A remains
   history and cannot pass Development/Testing, readiness, or a Repo-matched
-  pin. The newest export for each spec stays recorded when another spec
-  is exported, so returning to the original spec still requires B's
-  result and rejects A on re-import. A legacy v1 result likewise cannot
+  pin. The newest export for each spec stays recorded across plan edits
+  and exports for other specs, so returning to the original spec still
+  requires B's result and rejects A on re-import. A legacy v1 result cannot
   satisfy an active v3 run. The same hold
   applies when NO result was ever imported: after the first v3
   export, a manual checklist cannot pass

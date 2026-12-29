@@ -565,7 +565,37 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(offlineStrict, 'Demo', runB, exportB)).toBe(false)
   })
 
-  test('snapshot validation accepts executionId, rejects malformed', () => {
+  test('connected bindings survive spec changes and restore without blocking a fresh offline run', () => {
+    const resultA = v3()
+    const exportA = {
+      ctxId: resultA.ctxId, runId: 'run-aaaaaaaa', specDigest: DIGEST,
+      handoffDigest: DIGEST2, baseCommit: 'b'.repeat(40),
+    }
+    const exportB = {
+      ...exportA, ctxId: 'ctx-87654321', specDigest: DIGEST2,
+      runId: 'run-bbbbbbbb', handoffDigest: DIGEST,
+    }
+    const resultFor = ({ ctxId, ...binding }: typeof exportA) =>
+      v3({ ctxId, run: { ...binding, headCommit: HEAD } })
+    const resultB = resultFor(exportB)
+    let strict = bindStrictOnExport({
+      strict: strictRecordFor('Demo', resultA), connected: true,
+      project: 'Demo', result: resultA, run: exportB,
+    })
+    expect(strictRequired(strict, 'Demo', resultA, exportA)).toBe(true)
+    strict = bindStrictOnImport({
+      strict, connected: true, project: 'Demo', result: resultB, activeRun: exportB,
+    })
+    const restored = JSON.parse(JSON.stringify(strict)) as typeof strict
+    expect(isValidStoredEntry('evidence-strict', restored)).toBe(true)
+    expect(strictRequired(restored, 'Demo', resultA, exportA)).toBe(true)
+    expect(strictRequired(restored, 'Demo', resultB, exportB)).toBe(true)
+    const exportC = { ...exportA, runId: 'run-cccccccc' }
+    expect(strictRequired(restored, 'Demo', resultFor(exportC), exportC)).toBe(false)
+    expect(strictRequired(null, 'Demo', resultA, exportA)).toBe(false)
+  })
+
+  test('snapshot validation accepts strict execution IDs, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),
     ).toBe(true)
@@ -577,6 +607,11 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(
       isValidStoredEntry('evidence-strict', { project: 'Demo', resultId: null }),
     ).toBe(true)
+    for (const priorExecutionIds of ['exec-12345678', ['exec-zzzz'], [null]]) {
+      expect(isValidStoredEntry('evidence-strict', {
+        project: 'Demo', resultId: null, executionId: 'exec-12345678', priorExecutionIds,
+      })).toBe(false)
+    }
   })
 })
 

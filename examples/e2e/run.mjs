@@ -522,6 +522,63 @@ try {
   }
   record('Run B clears stale checkmarks', Object.values(staleChecks).every(Boolean), JSON.stringify({ ...staleChecks, stepComplete }))
   await shot('07b-run-b-stale-checkmarks')
+  await page.locator('.stage-step').nth(3).click()
+  const resultBPath = path.join(outputDir, 'result-b.v3.json')
+  const { runId, specDigest, handoffDigest, baseCommit } = handoffB.run
+  fs.writeFileSync(resultBPath, JSON.stringify({
+    ...result,
+    run: { runId, specDigest, handoffDigest, baseCommit, headCommit: head },
+    agent: { name: 'Strict provenance fixture B' },
+    tasks: [...handoffB.tasks, ...handoffB.implementation].map(({ id }) => ({ id, status: 'done' })),
+    verification: ['bun run build', 'bunx tsc --noEmit', 'bun test tests/', 'bun run e2e']
+      .map((command) => ({ command, status: 'passed' })),
+  }))
+  const importResultInput = page.getByLabel('Import run result JSON file')
+  await importResultInput.setInputFiles(resultBPath)
+  const attachedB = page.getByRole('status').filter({ hasText: /Agent-reported result attached: Strict provenance fixture B/ })
+  await attachedB.waitFor()
+  const setFrontend = async (frontend) => {
+    await page.getByRole('button', { name: 'Manage stack' }).click()
+    await page.getByLabel('Frontend', { exact: true }).selectOption(frontend)
+    await page.getByRole('button', { name: 'Save stack' }).click()
+  }
+  const originalFrontend = handoffB.repository.stack.Frontend
+  await setFrontend(originalFrontend === 'Next.js' ? 'Vue' : 'Next.js')
+  await page.getByLabel('Your execution model').fill('e2e-fixture-model')
+  await page.getByRole('button', { name: /confirm design/i }).click()
+  const [otherDownload] = await Promise.all([
+    page.waitForEvent('download'),
+    page.getByRole('button', { name: /download bikinpakeai-handoff/i }).click(),
+  ])
+  const otherHandoffPath = path.join(outputDir, 'handoff-other-stack.v3.json')
+  await otherDownload.saveAs(otherHandoffPath)
+  const otherHandoff = JSON.parse(fs.readFileSync(otherHandoffPath, 'utf8'))
+  await page.getByRole('button', { name: /disconnect bridge/i }).click()
+  await setFrontend(originalFrontend)
+  await attachedB.waitFor()
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await attachedB.waitFor()
+  await importResultInput.setInputFiles(resultBPath)
+  await page.getByText(/Imported agent-reported result from Strict provenance fixture B/).waitFor()
+  await page.locator('.stage-step').nth(5).click()
+  for (const label of manualLabels) {
+    const box = page.getByLabel(label)
+    if (!(await box.isChecked())) await box.check()
+  }
+  const strictRestored = {
+    otherSpecConnected: otherHandoff.ctxId !== handoffB.ctxId && otherHandoff.run.repositoryId !== null,
+    implementationEstablished: await page.getByLabel(/Implementation established/).isChecked(),
+    checksEstablished: await page.getByLabel(/Required checks established/).isChecked(),
+    evidenceHeld: await page.getByText(/Release gate blocked: bridge evidence is Agent reported/).isVisible(),
+    releaseHeld: await page.getByText(/No — preflight gate/).isVisible(),
+  }
+  await page.locator('.stage-step').nth(3).click()
+  const manualMode = page.getByRole('button', { name: /return to manual mode/i })
+  const canExplicitlyReturn = await manualMode.isVisible()
+  if (canExplicitlyReturn) await manualMode.click()
+  await page.locator('.stage-step').nth(5).click()
+  record('Connected run stays strict across spec round-trip', Object.values(strictRestored).every(Boolean)
+    && canExplicitlyReturn && await page.getByText(/Yes — preflight gate/).isVisible(), JSON.stringify(strictRestored))
   await page.locator('.stage-step').nth(2).click()
   await exerciseDesignStarters(page)
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
@@ -551,7 +608,7 @@ try {
   fs.rmSync(bound, { recursive: true, force: true })
 }
 
-const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
+const EXPECTED_STAGES = ['Planning','Tasks','Design','Development bridge','Confirmation gate','Confirmation accepted','Checklist flip invalidates consent','Cancel zero dispatch','A-B-A re-confirm','Stale preview zero write','Handoff write','Handoff binding','Worker fixture tests','Head drift invalidates consent','Result v3 accept + Repo matched','Consent ends at acceptance','Selected command locally verified','Testing','Disconnect reimport stays strict','Reconnect restores Repo matched','Preflight env scoped','Deploy (no publish)','Run A checkmarks established','New confirmation fresh run B','Run B clears stale checkmarks','Connected run stays strict across spec round-trip','Design starter interactions','Partial starter snapshot isolation','Mobile overflow zero','No page errors','No console errors']
 const missing = EXPECTED_STAGES.filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))
 const failed = [...stages.filter((s) => !s.pass), ...missing.map((stage) => ({ stage }))]

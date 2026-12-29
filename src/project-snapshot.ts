@@ -531,6 +531,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === 'string')
+const isStrictExecutionId = (value: unknown): value is string =>
+  typeof value === 'string' && /^exec-[0-9a-f]{8}$/.test(value)
 const isBooleanArray = (v: unknown): v is boolean[] =>
   Array.isArray(v) && v.every((x) => typeof x === 'boolean')
 const isStageArray = (v: unknown): v is number[] =>
@@ -790,9 +792,10 @@ function checkEntry(base: string, key: string, value: unknown): void {
           !(value.resultId === null || typeof value.resultId === 'string') ||
           !(value.executionId === undefined ||
             value.executionId === null ||
-            (typeof value.executionId === 'string' &&
-              /^exec-[0-9a-f]{8}$/.test(value.executionId)))))
-        fail(`${key} must be null or { project, resultId, executionId? }.`)
+            isStrictExecutionId(value.executionId)) ||
+          !(value.priorExecutionIds === undefined ||
+            (Array.isArray(value.priorExecutionIds) && value.priorExecutionIds.every(isStrictExecutionId)))))
+        fail(`${key} must be null or { project, resultId, executionId?, priorExecutionIds? }.`)
       break
     case 'evidence-pin': {
       // Provenance and the five v3 binding fields are cross-checked
