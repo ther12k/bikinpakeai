@@ -884,7 +884,11 @@ export const strictRequired = (
   if (!strict || strict.project !== project) return false
   // Entered before any result: binds whatever result arrives.
   if (strict.resultId === null && !strict.executionId) return true
-  if (!result) return false
+  // Latched: losing/resetting the accepted result (e.g. plan change
+  // clears result + export) is not an authorized transition — strict
+  // stays until explicit manual return or a result answering a
+  // locally authorized new export (Dot PR #55 round 2 P1).
+  if (!result) return true
   if (strict.executionId && stableExecutionId(result) === strict.executionId)
     return true
   if (strict.resultId !== null && strict.resultId === resultId(result))
@@ -935,8 +939,19 @@ export function nextStrictRecord(input: {
   const { strict, project, result, activeRun } = input
   if (!strict || strict.project !== project)
     return strictRecordFor(project, result)
-  if (strict.resultId === null && !strict.executionId)
+  if (strict.resultId === null && !strict.executionId) {
+    // Pending (pre-result) binding: an incoming result that does not
+    // answer the active export (legacy/expired history) must not
+    // consume the wildcard — the exported run's result, imported
+    // later offline, would then read as an authorized new execution
+    // although no new export or manual return occurred (Astra PR #55
+    // round 2 P1). With no active export, binding the current claim
+    // is safe: any later different claim is unanchored and stays
+    // strict, and a later export is an operator-authorized new run.
+    if (activeRun && result && !answersExportedRun(result, activeRun))
+      return strict
     return strictRecordFor(project, result)
+  }
   if (!result) return strict
   const sameExecution =
     (strict.executionId &&

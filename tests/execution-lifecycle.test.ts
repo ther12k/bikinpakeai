@@ -244,6 +244,63 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(strict, 'Demo', null)).toBe(true)
   })
 
+  test('strict latched when result/export reset; manual return is the exit (Dot round2 P1)', () => {
+    const strict = strictRecordFor('Demo', v3())
+    // Plan change clears accepted result + local export, strict record
+    // preserved, disconnected: still strict, manual readiness blocked.
+    expect(strictRequired(strict, 'Demo', null, null)).toBe(true)
+    const manualReady = (repoMatchRequired: boolean) =>
+      deployReadiness({
+        designApproved: true, buildDone: true, testsDone: true,
+        checks: [true, true, true, true, true],
+        evidence: { repoMatchRequired, label: 'Agent reported' },
+      }).ready
+    expect(manualReady(strictRequired(strict, 'Demo', null, null))).toBe(false)
+    // Positive control: explicit return to manual (strict cleared).
+    expect(manualReady(strictRequired(null, 'Demo', null, null))).toBe(true)
+    // Operator exports a new run for the new plan and its result
+    // answers that export: authorized transition, strict relaxes.
+    const runB = v3({
+      ctxId: 'ctx-87654321',
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = {
+      ctxId: 'ctx-87654321', runId: 'run-bbbbbbbb',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: HEAD, repositoryId: null,
+    }
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(false)
+  })
+
+  test('expired legacy import cannot consume pre-result binding (Astra round2 P1)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    // Connect before any result, export run A, import legacy v1 while
+    // connected (expired history), disconnect, import valid v3 A.
+    let strict = strictRecordFor('Demo', null)
+    const legacy = v3({ schemaVersion: 1 })
+    strict = nextStrictRecord({
+      strict, project: 'Demo', result: legacy, activeRun: exportA,
+    })
+    strict = bindStrictOnImport({
+      strict, connected: true, project: 'Demo', result: legacy,
+      activeRun: exportA,
+    })
+    expect(strict?.resultId).toBeNull()
+    expect(strictRequired(strict, 'Demo', v3(), exportA)).toBe(true)
+    // Incoming result answering the active export binds its execution.
+    const bound = nextStrictRecord({
+      strict, project: 'Demo', result: v3(), activeRun: exportA,
+    })
+    expect(bound?.executionId).toBe(stableExecutionId(v3()))
+  })
+
   test('snapshot validation accepts executionId, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),

@@ -231,7 +231,9 @@ it ships, do not claim run history.
   either. Only an explicit return to manual mode, or a new run the
   operator actually exported locally (the result answers that export
   record exactly), leaves strict mode — a merely different imported
-  claim with no export anchor stays strict. Manual preflight attestations
+  claim with no export anchor stays strict, as does losing/resetting
+  the accepted result (plan change) — strict is latched until an
+  allowed transition. Manual preflight attestations
   are scoped per environment (Staging never attests Production;
   legacy unscoped attestations count for no environment), and
   Development/Testing stage completion is derived from current
