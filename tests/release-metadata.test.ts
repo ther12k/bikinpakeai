@@ -401,3 +401,9 @@ describe('same-spec renewal supersedes release currency (Dot PR51 P2)', () => {
     expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: 'b'.repeat(40) })).toBeNull()
   })
 })
+
+test('committed record is historical after same-run uncommitted result (Dot delta P2)', () => {
+  const v3result = { ...result, schemaVersion: 3, run: { runId: 'run-aaa' } } as unknown as ImportedResult
+  const rec = createReleaseRecord({ version: 'v0.4.4', env: 'Production', project: 'Demo', branch: 'main', result: v3result, evidenceLabel: 'Repo matched', repoMatchRequired: true, previewProbe: probe, repoHead: HEAD, now: new Date('2026-12-15T04:00:00.000Z') })
+  expect(currentRecordedRelease([rec], { env: 'Production', branch: 'main', ctxId: result.ctxId, runId: 'run-aaa', commitSha: null })).toBeNull()
+})

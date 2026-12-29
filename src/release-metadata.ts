@@ -82,8 +82,10 @@ export function currentRecordedRelease(
     if (release.metadata.ctxId !== identity.ctxId) continue
     // Same-spec renewal supersedes: an active newer run (or a different
     // accepted revision) makes the prior record historical.
-    if (identity.runId && release.metadata.runId !== identity.runId) continue
-    if (identity.commitSha && release.metadata.commit?.sha !== identity.commitSha) continue
+    // Exact nullable equality: undefined = legacy caller, no constraint;
+    // explicit null (uncommitted accepted result) must match exactly.
+    if (identity.runId !== undefined && (release.metadata.runId ?? null) !== identity.runId) continue
+    if (identity.commitSha !== undefined && (release.metadata.commit?.sha ?? null) !== identity.commitSha) continue
     return release
   }
   return null

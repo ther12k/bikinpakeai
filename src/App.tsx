@@ -644,13 +644,13 @@ function Workspace({
     : null
   const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
   const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
-  const currentRelease = currentRecordedRelease(releases, {
+  const currentRelease = currentImportedResult ? currentRecordedRelease(releases, {
     env: environment,
     branch,
     ctxId: currentCtxId,
     runId: storedRun?.runId ?? (currentImportedResult?.schemaVersion === 3 ? currentImportedResult.run.runId : null),
-    commitSha: currentImportedResult?.commit?.sha ?? null,
-  })
+    commitSha: currentImportedResult.commit?.sha ?? null,
+  }) : null
   const releaseCurrent = Boolean(currentRelease) && !staleStages.includes(5)
   const doneStages = completedStages({
     approved,
