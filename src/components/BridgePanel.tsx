@@ -3,6 +3,7 @@ import { FolderGit2, Link2, Unlink } from 'lucide-react'
 import {
   evidenceLabel,
   matchResultToRepo,
+  bindStrictOnExport,
   bindStrictOnImport,
   evidenceGateRequired,
   expectedBindingFromPin,
@@ -68,6 +69,9 @@ export type BridgeConnection = {
    * across disconnect until explicit manual mode. */
   repoMatchRequired: boolean
   returnToManual: () => void
+  /** Bind strict mode to a just-exported run immediately when
+   * connected (no waiting for the next poll). */
+  bindStrictToExport: (run: ExportedRunRecord) => void
   /** Bridge-detected result awaiting review; never auto-applied. */
   pendingResult: PendingResult | null
   acceptPendingResult: () => void
@@ -1086,6 +1090,18 @@ export function useBridgeConnection(
     repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult, activeRun: options?.activeRun ?? null }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
+    bindStrictToExport: (run) => {
+      if (!session.current) return
+      setStrict((strict) =>
+        bindStrictOnExport({
+          strict,
+          connected: true,
+          project,
+          result: importedRef.current,
+          run,
+        }),
+      )
+    },
     pendingResult,
     acceptPendingResult: () => {
       if (!pendingResult?.applied) return

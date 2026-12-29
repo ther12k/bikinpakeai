@@ -6,6 +6,7 @@
 // attested for another environment, or superseded by a new export.
 import { describe, expect, test } from 'bun:test'
 import {
+  bindStrictOnExport,
   bindStrictOnImport,
   evidenceGateRequired,
   nextStrictRecord,
@@ -447,6 +448,54 @@ describe('P1.3 stable strict binding across re-import', () => {
     })
     const exportC = { ...exportB, runId: 'run-cccccccc' }
     expect(strictRequired(strict, 'Demo', runC, exportC)).toBe(false)
+  })
+
+  test('connected export binds strict immediately, before any poll (Astra final P1)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    // Accept A connected, download B while connected, disconnect
+    // before next poll, import B offline: strict, not authorized.
+    let strict = bindStrictOnExport({
+      strict: strictRecordFor('Demo', v3()), connected: true,
+      project: 'Demo', result: v3(), run: exportB,
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(runB))
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    // Pending A (no accepted result), export B connected: same.
+    strict = bindStrictOnExport({
+      strict: strictRecordFor('Demo', null), connected: true,
+      project: 'Demo', result: null, run: exportB,
+    })
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    // Inverse: connect with no export (wildcard), export A connected,
+    // disconnect before observation: pending A anchored, later
+    // authorized offline B transition permitted.
+    strict = bindStrictOnExport({
+      strict: strictRecordFor('Demo', null), connected: true,
+      project: 'Demo', result: null, run: exportA,
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(v3()))
+    expect(strictRequired(strict, 'Demo', v3(), exportA)).toBe(true)
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(false)
+    // Offline export is a no-op (positive control preserved).
+    const boundA = strictRecordFor('Demo', v3())
+    expect(
+      bindStrictOnExport({
+        strict: boundA, connected: false, project: 'Demo',
+        result: v3(), run: exportB,
+      }),
+    ).toBe(boundA)
+    expect(strictRequired(boundA, 'Demo', runB, exportB)).toBe(false)
   })
 
   test('snapshot validation accepts executionId, rejects malformed', () => {

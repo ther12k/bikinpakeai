@@ -1044,3 +1044,27 @@ export const bindStrictOnImport = (input: {
   input.connected && input.result
     ? nextStrictRecord(input)
     : input.strict
+
+/** Exporting a handoff while the bridge is connected binds strict
+ * mode to that export immediately — disconnecting before the next
+ * bridge poll must not leave the previous binding in place and let
+ * the connected export read as an authorized offline transition
+ * (Astra PR #55 final P1). Offline export is a no-op: a genuinely
+ * new offline export keeps its anchored transition. Result may be
+ * null (pending export) or superseded history. */
+export const bindStrictOnExport = (input: {
+  strict: StrictEvidence
+  connected: boolean
+  project: string
+  result: ImportedResult | null
+  run: ExportedRunRecord
+}): StrictEvidence =>
+  input.connected
+    ? nextStrictRecord({
+        strict: input.strict,
+        project: input.project,
+        result: input.result,
+        activeRun: input.run,
+        outstandingRun: input.run,
+      })
+    : input.strict

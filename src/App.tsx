@@ -1768,6 +1768,9 @@ function Workspace({
                   setApproved((old) => old.filter((s) => s !== 3 && s !== 4))
                 setHandoffCtx(ctxId)
                 setHandoffRun(run)
+                // Connected export binds strict immediately, before
+                // any bridge poll (Astra PR #55 final P1).
+                bridge.bindStrictToExport(run)
               }}
               onImportResult={acceptResult}
             />
