@@ -7,6 +7,7 @@ import {
   VALUE_PROP,
   readFirstValueStats,
   recordFirstValueEvent,
+  recordQaProjectCreated,
 } from '../src/first-value'
 
 function fakeStorage(initial: Record<string, string> = {}) {
@@ -75,6 +76,14 @@ describe('local-only measurement', () => {
     expect(JSON.stringify(stats)).not.toContain('evil')
     const broken = fakeStorage({ [FIRST_VALUE_STORAGE_KEY]: 'not json' })
     expect(readFirstValueStats(broken).counts.viewed).toBe(0)
+  })
+
+  test('QA creation counted only after successful save, not on error', () => {
+    const storage = fakeStorage()
+    expect(recordQaProjectCreated(storage, 'Save failed; nothing was changed.')).toBe(false)
+    expect(readFirstValueStats(storage).counts.project_created).toBe(0)
+    expect(recordQaProjectCreated(storage, '')).toBe(true)
+    expect(readFirstValueStats(storage).counts.project_created).toBe(1)
   })
 
   test('storage failure never throws', () => {

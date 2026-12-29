@@ -45,7 +45,7 @@ export const FIRST_VALUE_STEPS: readonly FirstValueStep[] = [
   {
     id: 'cli',
     title: '4 · Cek bukti lewat CLI lokal',
-    detail: 'CLI read-only membaca handoff/result di mesinmu — tanpa akun, tanpa server.',
+    detail: 'Export handoff + result ke satu folder dulu, lalu CLI read-only membacanya di mesinmu — tanpa akun, tanpa server.',
   },
 ]
 
@@ -122,4 +122,18 @@ export function recordFirstValueEvent(
     // Storage full/blocked: measurement is best-effort, journey continues.
   }
   return stats
+}
+
+/**
+ * QA onboarding save contract: '' means the project was saved, any
+ * other string is the error shown to the user. Count creation only
+ * on the success branch so the funnel never credits a failed save.
+ */
+export function recordQaProjectCreated(
+  storage: Pick<Storage, 'getItem' | 'setItem'>,
+  saveResult: string,
+): boolean {
+  if (saveResult !== '') return false
+  recordFirstValueEvent(storage, 'project_created')
+  return true
 }

@@ -7,6 +7,7 @@ import {
   FIRST_VALUE_STEPS,
   VALUE_PROP,
   recordFirstValueEvent,
+  recordQaProjectCreated,
 } from '../first-value'
 import { ChatQaOnboarding } from './ChatQaOnboarding'
 import { saveQaProject } from '../chat-qa'
@@ -150,7 +151,7 @@ export function CreateProjectPage({
                   ? 'Copy gagal di browser ini — teksnya bisa disalin manual dari atas.'
                   : copied === 'example'
                     ? 'Contoh ide tersalin. Tempel di Planning project barumu.'
-                    : 'Perintah CLI tersalin. Jalankan dari folder repo bikinpakeai.'}
+                    : 'Perintah CLI tersalin. Export dulu handoff + result ke folder tujuan, lalu jalankan dari folder repo bikinpakeai dengan path folder itu (atau ganti . dengan path file-nya).'}
               </p>
             )}
             <p className="first-value-privacy">
@@ -166,6 +167,7 @@ export function CreateProjectPage({
             onSave={(qaName, draft) => {
               try {
                 saveQaProject(localStorage, qaName, draft)
+                recordQaProjectCreated(localStorage, '')
                 window.location.assign(window.location.pathname)
                 return ''
               } catch (cause) {
