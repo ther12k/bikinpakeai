@@ -883,6 +883,20 @@ export const strictRecordFor = (
   executionId: stableExecutionId(result),
 })
 
+/** Pending strict binding anchored to an outstanding export: resultId
+ * not yet known, execution identity known. Unlike the unrestricted
+ * wildcard (no identifiable export), this permits a later genuinely
+ * new offline export's anchored transition (Astra PR #55 round 5 P2)
+ * while keeping the outstanding run itself strict. */
+export const pendingStrictRecordFor = (
+  project: string,
+  run: ExportedRunRecord,
+): StrictEvidence => ({
+  project,
+  resultId: null,
+  executionId: exportedExecutionId(run),
+})
+
 export const strictRequired = (
   strict: StrictEvidence,
   project: string,
@@ -966,10 +980,12 @@ export function nextStrictRecord(input: {
     !answersExportedRun(result, outstanding)
   if (!strict || strict.project !== project)
     return expiredHistory
-      ? strictRecordFor(project, null)
+      ? pendingStrictRecordFor(project, outstanding!)
       : strictRecordFor(project, result)
   if (strict.resultId === null && !strict.executionId) {
-    if (expiredHistory) return strict
+    if (expiredHistory) return pendingStrictRecordFor(project, outstanding!)
+    if (!result && outstanding)
+      return pendingStrictRecordFor(project, outstanding)
     return strictRecordFor(project, result)
   }
   // Reconnection with a superseded concrete binding (Astra PR #55
@@ -985,7 +1001,7 @@ export function nextStrictRecord(input: {
     strict.executionId !== exportedExecutionId(outstanding) &&
     !answersExportedRun(result, outstanding)
   )
-    return strictRecordFor(project, null)
+    return pendingStrictRecordFor(project, outstanding)
   if (!result) return strict
   const sameExecution =
     (strict.executionId &&

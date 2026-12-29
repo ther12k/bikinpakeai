@@ -383,6 +383,43 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(preserved?.executionId).toBe(stableExecutionId(v3()))
   })
 
+  test('pending binding anchored to outstanding export permits later new offline export (Astra round5 P2)', () => {
+    const exportA = {
+      ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
+      specDigest: DIGEST, handoffDigest: DIGEST2,
+      baseCommit: 'b'.repeat(40), repositoryId: null,
+    }
+    const runB = v3({
+      run: {
+        runId: 'run-bbbbbbbb', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportB = { ...exportA, runId: 'run-bbbbbbbb', baseCommit: HEAD }
+    // Accept A connected, disconnect, export B offline, reconnect with
+    // A attached (pending anchored to B), disconnect, import B offline:
+    // B stays strict. Then genuinely new C exported+imported offline:
+    // anchored transition permitted, not blocked indefinitely.
+    let strict = strictRecordFor('Demo', v3())
+    strict = nextStrictRecord({
+      strict, project: 'Demo', result: v3(),
+      activeRun: exportB, outstandingRun: exportB,
+    })
+    expect(strict?.resultId).toBeNull()
+    expect(strict?.executionId).toBe(stableExecutionId(runB))
+    expect(strictRequired(strict, 'Demo', runB, exportB)).toBe(true)
+    const runC = v3({
+      run: {
+        runId: 'run-cccccccc', specDigest: DIGEST,
+        handoffDigest: DIGEST2, baseCommit: HEAD, headCommit: HEAD,
+      },
+    })
+    const exportC = { ...exportA, runId: 'run-cccccccc', baseCommit: HEAD }
+    expect(strictRequired(strict, 'Demo', runC, exportC)).toBe(false)
+    // Unanchored claim under pending-B binding stays strict.
+    expect(strictRequired(strict, 'Demo', runC, exportB)).toBe(true)
+  })
+
   test('snapshot validation accepts executionId, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),
