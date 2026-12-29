@@ -1,5 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { ArrowLeft, ArrowRight, Check, FolderPlus, MessagesSquare, Upload } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Copy, FolderPlus, MessagesSquare, Upload } from 'lucide-react'
+import { copyTextToClipboard } from '../clipboard'
+import {
+  CLI_WALKTHROUGH,
+  EXAMPLE_IDEA,
+  FIRST_VALUE_STEPS,
+  VALUE_PROP,
+  recordFirstValueEvent,
+  recordQaProjectCreated,
+} from '../first-value'
 import { ChatQaOnboarding } from './ChatQaOnboarding'
 import { saveQaProject } from '../chat-qa'
 import { clearStoredSessionState, type ProjectTemplate } from '../model'
@@ -45,6 +54,7 @@ export function CreateProjectPage({
   const [touched, setTouched] = useState(false)
   const [importError, setImportError] = useState('')
   const [qaMode, setQaMode] = useState(false)
+  const [copied, setCopied] = useState<'example' | 'cli' | 'failed' | ''>('')
   const importInput = useRef<HTMLInputElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const nameInput = useRef<HTMLInputElement>(null)
@@ -63,7 +73,14 @@ export function CreateProjectPage({
   useEffect(() => {
     document.title = 'Create a project | bikinpakeai'
     heading.current?.focus()
+    recordFirstValueEvent(localStorage, 'viewed')
   }, [])
+
+  const copyJourneyText = async (kind: 'example' | 'cli', text: string) => {
+    const ok = await copyTextToClipboard(text)
+    if (ok) recordFirstValueEvent(localStorage, kind === 'example' ? 'example_copied' : 'cli_copied')
+    setCopied(ok ? kind : 'failed')
+  }
 
   const chooseTemplate = (next: ProjectTemplate) => {
     if (next === template) return
@@ -82,6 +99,7 @@ export function CreateProjectPage({
       nameInput.current?.focus()
       return
     }
+    recordFirstValueEvent(localStorage, 'project_created')
     onCreate(trimmedName, template)
   }
 
@@ -100,9 +118,48 @@ export function CreateProjectPage({
       </header>
       <main className="project-create-main">
         <div className="project-create-intro">
-          <h1 ref={heading} tabIndex={-1}>Create a project</h1>
-          <p>Give your project a name and choose what to start with.</p>
+          <h1 ref={heading} tabIndex={-1}>{VALUE_PROP}</h1>
+          <p>
+            Dari ide sampai bukti implementasi dalam enam tahap: Planning, Tasks,
+            Design, Development, Testing, Deploy. Mulai dari contoh, atau langsung
+            buat project pertamamu di bawah.
+          </p>
         </div>
+        <section className="first-value" aria-label="Cara kerja bikinpakeai">
+          <ol className="first-value-steps">
+            {FIRST_VALUE_STEPS.map((step) => (
+              <li key={step.id}>
+                <strong>{step.title}</strong>
+                <span>{step.detail}</span>
+              </li>
+            ))}
+          </ol>
+          <div className="first-value-copy">
+            <p className="first-value-example">“{EXAMPLE_IDEA}”</p>
+            <div className="first-value-actions">
+              <button type="button" className="secondary-btn" onClick={() => void copyJourneyText('example', EXAMPLE_IDEA)}>
+                <Copy size={14} /> Salin contoh ide
+              </button>
+              <button type="button" className="secondary-btn" onClick={() => void copyJourneyText('cli', CLI_WALKTHROUGH)}>
+                <Copy size={14} /> Salin perintah CLI
+              </button>
+            </div>
+            <pre className="first-value-cli" aria-label="Perintah CLI lokal">{CLI_WALKTHROUGH}</pre>
+            {copied && (
+              <p className="first-value-copied" role="status">
+                {copied === 'failed'
+                  ? 'Copy gagal di browser ini — teksnya bisa disalin manual dari atas.'
+                  : copied === 'example'
+                    ? 'Contoh ide tersalin. Tempel di Planning project barumu.'
+                    : 'Perintah CLI tersalin. Export dulu handoff + result ke folder tujuan, lalu jalankan dari folder repo bikinpakeai dengan path folder itu (atau ganti . dengan path file-nya).'}
+              </p>
+            )}
+            <p className="first-value-privacy">
+              Semua lokal: project dan hitungan langkah tersimpan di browser ini saja,
+              tidak dikirim ke mana pun.
+            </p>
+          </div>
+        </section>
         {qaMode ? (
           <ChatQaOnboarding
             projects={projects}
@@ -110,6 +167,7 @@ export function CreateProjectPage({
             onSave={(qaName, draft) => {
               try {
                 saveQaProject(localStorage, qaName, draft)
+                recordQaProjectCreated(localStorage, '')
                 window.location.assign(window.location.pathname)
                 return ''
               } catch (cause) {
@@ -126,7 +184,7 @@ export function CreateProjectPage({
           <button
             type="button"
             className="primary-btn"
-            onClick={() => setQaMode(true)}
+            onClick={() => { recordFirstValueEvent(localStorage, 'qa_started'); setQaMode(true) }}
           >
             <MessagesSquare size={14} /> Jawab 5 pertanyaan, jadi draft spec
           </button>
