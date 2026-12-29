@@ -908,9 +908,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
       projectName: 'Klinik Gigi',
       ctxId: handoffA.ctxId,
       specDigest: handoffA.run.specDigest,
-      runId: recordA.runId,
-      handoffDigest: recordA.handoffDigest,
-      baseCommit: recordA.baseCommit,
+      exportedRun: recordA,
       ...over,
     })
     const runDelayed = async (current: ResultImportContext | null) => {
@@ -940,7 +938,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(ok.outcome.ok).toBe(true)
     expect(ok.applied).toBe(true)
     // Run B exported during the read: cancelled, apply never runs.
-    const runChanged = await runDelayed(context({ runId: recordB.runId }))
+    const runChanged = await runDelayed(context({ exportedRun: recordB }))
     expect(runChanged.outcome.ok).toBe(false)
     expect(runChanged.applied).toBe(false)
     if (!runChanged.outcome.ok)
@@ -950,6 +948,8 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     // Spec change and project switch (unmounted -> null) also cancel.
     for (const current of [
       context({ ctxId: 'ctx-00000000', specDigest: digestOf({ x: 1 }) }),
+      context({ exportedRun: { ...recordA, ctxId: 'ctx-00000000' } }),
+      context({ exportedRun: { ...recordA, specDigest: digestOf({ x: 1 }) } }),
       context({ projectName: 'Other' }),
       null,
     ]) {
@@ -1021,7 +1021,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
   test('manual ready (attested, not simulated), never imported -> first v3 export holds readiness until matching result', () => {
     // Pre-export manual mode: manual attestation passes; simulation never does.
     const manual = buildTestsDone({
-      imported: null, currentCtxId: 'ctx-x', activeRun: null,
+      imported: null, currentCtxId: 'ctx-x', exportedRun: null,
       implementationComplete: true,
       manualCheckAttestations: {
         build: true, typecheck: true, unit: true, ui: true,
@@ -1036,7 +1036,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     const record = exportedRunRecordOf(handoff)
     expect(isResultExpired(null, handoff.ctxId, record)).toBe(false)
     const held = buildTestsDone({
-      imported: null, currentCtxId: handoff.ctxId, activeRun: record,
+      imported: null, currentCtxId: handoff.ctxId, exportedRun: record,
       implementationComplete: true,
       manualCheckAttestations: {
         build: true, typecheck: true, unit: true, ui: true,
@@ -1066,7 +1066,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     if (!applied.ok) return
     const restored = buildTestsDone({
       imported: applied.value.result, currentCtxId: handoff.ctxId,
-      activeRun: record, implementationComplete: true,
+      exportedRun: record, implementationComplete: true,
     })
     expect(restored).toMatchObject({
       buildDone: true, testsDone: true, awaitingActiveRunResult: false,
@@ -1074,7 +1074,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     // A record for another spec is not an active run: manual rules.
     expect(
       buildTestsDone({
-        imported: null, currentCtxId: 'ctx-other', activeRun: record,
+        imported: null, currentCtxId: 'ctx-other', exportedRun: record,
         implementationComplete: true,
       }).awaitingActiveRunResult,
     ).toBe(false)

@@ -221,7 +221,7 @@ export function useBridgeConnection(
   const importedResult = currentResult(
     storedResult,
     options?.currentCtxId ?? storedResult?.ctxId ?? '',
-    options?.activeRun,
+    options?.exportedRun,
     options?.currentSpecDigest,
     options?.resultScope,
   )
@@ -1091,6 +1091,7 @@ export function useBridgeConnection(
     currentCtxId: options?.currentCtxId,
     currentSpecDigest: options?.currentSpecDigest,
     resultScope: options?.resultScope,
+    exportedRun: options?.exportedRun,
     activeRun: options?.activeRun ?? null,
   })
   return {

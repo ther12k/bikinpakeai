@@ -80,7 +80,9 @@ Rules:
   `handoff-run` at export/copy, including the observed `repositoryId`
   and `baseCommit`), `runId` + `handoffDigest` + echoed `baseCommit`
   must match that exact export — including an explicit null base (a
-  reported sha never satisfies an exported null, or vice versa).
+  reported SHA never satisfies an exported null, or vice versa). The
+  base is copied exactly, including its length and case. Prefix-based
+  comparison is only for independently observed repository commits.
 - Active-run currency (use time, not only import): exporting run B of
   the same spec supersedes an accepted result A immediately. A is displaced
   (single latest-result slot, not archived) and cannot pass Development/Testing, readiness,
@@ -93,6 +95,9 @@ Rules:
   simulation never counts). Testing additionally requires every
   required check — build, typecheck, unit, UI — independently
   established; one reported command establishes only its own check.
+  An export matching only one of `ctxId` or `specDigest` is inconsistent,
+  not absent or from another spec. Evidence stays blocked even without
+  an imported result until a fresh export replaces that record.
 - Companion exports reuse the outstanding run: copy prompt,
   `handoff.md`, and `bikinpakeai-handoff.v3.json` of an unchanged
   spec + `baseCommit` + `repositoryId` carry the identical

@@ -254,11 +254,11 @@ export function DevelopmentWorkspace({
   }
   const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId, currentSpec.specDigest)
   const resultScope = resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length)
-  const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest, resultScope)
+  const accepted = currentResult(importedResult, currentSpec.ctxId, handoffRun, currentSpec.specDigest, resultScope)
   const resultExpired = importedResult !== null && accepted === null
   const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && accepted?.schemaVersion === 3 && accepted.run.runId === execConfirmation.runId)
   const expiryMessage = resultExpiryMessage(
-    importedResult, currentSpec.ctxId, activeRun, currentSpec.specDigest, resultScope,
+    importedResult, currentSpec.ctxId, handoffRun, currentSpec.specDigest, resultScope,
   )
   const badge =
     bridge.label.label === 'Repo matched' && !resultExpired
@@ -508,17 +508,11 @@ export function DevelopmentWorkspace({
     state: typeof latestImport.current,
   ): ResultImportContext => {
     const spec = specIdentityOf(state.specInput)
-    // The stored exported run binds only while it answers the current
-    // spec; after a spec change the ctx/specDigest checks reject stale
-    // results and a fresh export mints the next run.
-    const storedRun = activeExportedRun(state.handoffRun, spec.ctxId, spec.specDigest)
     return {
       projectName: state.project,
       ctxId: spec.ctxId,
       specDigest: spec.specDigest,
-      runId: storedRun?.runId ?? null,
-      handoffDigest: storedRun?.handoffDigest ?? null,
-      ...(storedRun ? { baseCommit: storedRun.baseCommit } : {}),
+      exportedRun: state.handoffRun,
     }
   }
   const importResult = async (file: File) => {
@@ -543,9 +537,7 @@ export function DevelopmentWorkspace({
           // accepting it would let a stale result pass the new plan.
           expectedCtxId: context.ctxId,
           expectedSpecDigest: context.specDigest,
-          expectedRunId: context.runId ?? undefined,
-          expectedHandoffDigest: context.handoffDigest ?? undefined,
-          expectedBaseCommit: context.baseCommit,
+          exportedRun: context.exportedRun,
           projectName: context.projectName,
           boardTaskIds: latestImport.current.boardTasks.map((t) => t.id),
           implementation: latestImport.current.tasks,

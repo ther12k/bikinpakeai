@@ -86,19 +86,27 @@ export const exportedRunRecordOf = (handoff: {
   createdAt: handoff.run.createdAt,
 })
 
-/** The exported run that is still active for the current spec. A record
- * for a different ctx is history from an older spec: it neither binds
- * imports nor expires results for the current spec (the ctx check does
- * that). While a run is active, only a result answering that exact
- * runId is current evidence — an older accepted result for the same
- * spec, or a legacy v1 result, is history (Dot PR #16 P1). */
+/** Match both spec identifiers. A partial match cannot act as either
+ * an active export or unrelated history: it blocks evidence until re-export. */
+export function exportedRunStatus(
+  record: ExportedRunRecord | null | undefined,
+  currentCtxId: string,
+  currentSpecDigest?: string,
+): 'absent' | 'unrelated' | 'inconsistent' | 'active' {
+  if (!record) return 'absent'
+  const ctxMatches = record.ctxId === currentCtxId
+  if (!currentSpecDigest) return ctxMatches ? 'active' : 'unrelated'
+  const digestMatches = record.specDigest === currentSpecDigest
+  if (ctxMatches !== digestMatches) return 'inconsistent'
+  return ctxMatches ? 'active' : 'unrelated'
+}
+
 export const activeExportedRun = (
   record: ExportedRunRecord | null | undefined,
   currentCtxId: string,
   currentSpecDigest?: string,
 ): ExportedRunRecord | null =>
-  record && record.ctxId === currentCtxId &&
-  (!currentSpecDigest || record.specDigest === currentSpecDigest) ? record : null
+  record && exportedRunStatus(record, currentCtxId, currentSpecDigest) === 'active' ? record : null
 
 export const RUN_ID_RE =
   /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -125,14 +133,6 @@ export const commitMatchesHead = (sha: string, head: string) =>
 /** Same commit, allowing one side to be a >=7-char prefix of the other. */
 export const sameCommit = (a: string, b: string) =>
   commitMatchesHead(a, b) || commitMatchesHead(b, a)
-
-/** Explicit-null-aware commit equality: null (unknown / new repo /
- * uncommitted) only equals null — a reported sha never satisfies an
- * exported null base, and vice versa. */
-export const sameNullableCommit = (
-  a: string | null,
-  b: string | null,
-): boolean => (a === null || b === null ? a === b : sameCommit(a, b))
 
 export const runProvenanceOf = (result: {
   schemaVersion: number

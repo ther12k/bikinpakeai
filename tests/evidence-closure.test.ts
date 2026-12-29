@@ -496,7 +496,7 @@ describe('S3b isolated failed-run Deploy hold', () => {
     const { buildDone, testsDone } = buildTestsDone({
       imported: result,
       currentCtxId: handoffA.ctxId,
-      activeRun,
+      exportedRun: activeRun,
       implementationComplete: true,
     })
     const label = evidenceLabel({ result, repo: repo(), pin, activeRun })
@@ -624,7 +624,7 @@ describe('additional agent family + manual workflow', () => {
     const { buildDone, testsDone } = buildTestsDone({
       imported: applied.value.result,
       currentCtxId: handoffA.ctxId,
-      activeRun: recordA,
+      exportedRun: recordA,
       implementationComplete: true,
     })
     expect(

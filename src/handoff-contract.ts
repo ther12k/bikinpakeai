@@ -20,7 +20,6 @@ import {
   isDigest,
   isNullableCommit,
   isRunId,
-  sameNullableCommit,
   type ExportedRunRecord,
   type HandoffRunBinding,
   type ResultRunBinding,
@@ -410,7 +409,7 @@ export function buildHandoffForExport(
     const bindingUnchanged =
       storedRun.ctxId === identity.ctxId &&
       storedRun.specDigest === identity.specDigest &&
-      sameNullableCommit(storedRun.baseCommit, input.baseCommit ?? null) &&
+      storedRun.baseCommit === (input.baseCommit ?? null) &&
       (storedRun.repositoryId ?? null) === (input.repositoryId ?? null)
     if (bindingUnchanged && storedRun.createdAt) {
       const reused = buildHandoff({

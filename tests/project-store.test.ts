@@ -23,7 +23,7 @@ import {
   type StorageLike,
 } from '../src/project-snapshot'
 import { projectKey } from '../src/storage-keys'
-import { activeExportedRun, buildHandoff, exportedRunRecordOf, specIdentityOf, validateHandoff, type HandoffInput, type ResultV3 } from '../src/handoff-contract'
+import { activeExportedRun, buildHandoff, classifyPair, exportedRunRecordOf, specIdentityOf, validateHandoff, type HandoffInput, type ResultV3 } from '../src/handoff-contract'
 import { taskNames } from '../src/components/WorkflowStages'
 import { generatePlanTasks, type BoardTask } from '../src/planning'
 import {
@@ -31,7 +31,8 @@ import {
   implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf,
   type ImportedResult, type TaskSourceRecord,
 } from '../src/result-import'
-import type { ExportedRunRecord } from '../src/run-contract'
+import { exportedRunStatus, type ExportedRunRecord } from '../src/run-contract'
+import { answersExportedRun, evidenceLabel, expectedBindingFromRecord, matchResultToRepo } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 
@@ -162,14 +163,21 @@ test('snapshot v2 round-trip: private keeps env, shareable strips secrets + glob
   expect(restored!.state['notes']).toEqual([{ id: 'n1', text: 'note demo', time: '9:00 AM' }])
 })
 
+const fullBase = 'abcdef0123456789abcdef0123456789abcdef01'
 const restoredResultCases: {
   label: string
   error?: string
   change?: (result: ResultV3) => void
   collision?: boolean
   omitExport?: boolean
+  exportDrift?: 'ctxId' | 'specDigest' | 'both'
+  baseCommit?: string
 }[] = [
   { label: 'exact export and known tasks' },
+  { label: 'no recorded export', omitExport: true },
+  { label: 'recorded export from another spec', exportDrift: 'both' },
+  { label: 'newer export matches only specDigest', exportDrift: 'ctxId', error: 'inconsistent spec identity' },
+  { label: 'newer export matches only ctxId', exportDrift: 'specDigest', error: 'inconsistent spec identity' },
   {
     label: 'unknown implementation task', error: 'unknown task id "impl-99"',
     change: (result) => result.tasks.push({ id: 'impl-99', status: 'done' }),
@@ -186,26 +194,50 @@ const restoredResultCases: {
     label: 'reported base when the active export recorded null', error: 'baseCommit mismatch',
     change: (result) => { result.run.baseCommit = 'a'.repeat(40) },
   },
+  { label: 'exact full base echo', baseCommit: fullBase },
+  { label: 'exact short base echo', baseCommit: fullBase.slice(0, 7) },
+  {
+    label: 'reported base is a prefix', baseCommit: fullBase, error: 'baseCommit mismatch',
+    change: (result) => { result.run.baseCommit = fullBase.slice(0, 7) },
+  },
+  {
+    label: 'reported base is a superstring', baseCommit: fullBase.slice(0, 7), error: 'baseCommit mismatch',
+    change: (result) => { result.run.baseCommit = fullBase },
+  },
+  {
+    label: 'reported base differs only in case', baseCommit: fullBase, error: 'baseCommit mismatch',
+    change: (result) => { result.run.baseCommit = fullBase.toUpperCase() },
+  },
   { label: 'board/checklist ID collision', error: 'duplicate task id "impl-01"', collision: true },
 ]
 
-for (const { label, error, change, collision, omitExport } of restoredResultCases) {
+for (const { label, error, change, collision, omitExport, exportDrift, baseCommit } of restoredResultCases) {
   test(`backup restore and direct import agree on result currency: ${label}`, async () => {
     const { project, template, agent, plan, branch, screens, settings, stack } = approvedIntentInput
     const [generated] = generatePlanTasks(plan, [], project, template)
     const boardTasks = [{ ...generated, id: collision ? 'impl-01' : 'board-1' }]
     const implementationTasks = taskNames.map((name) => ({ name, done: false }))
-    const handoff = buildHandoff({ ...approvedIntentInput, boardTasks, implementationTasks })
+    const handoffInput = { ...approvedIntentInput, boardTasks, implementationTasks, baseCommit }
+    const handoff = buildHandoff(handoffInput)
     expect(validateHandoff(handoff).ok).toBe(!collision)
     const result = resultForHandoff(handoff)
     if (collision) result.tasks = [{ id: 'impl-01', status: 'done' }]
     change?.(result)
-    const exportedRun = omitExport ? null : exportedRunRecordOf(handoff)
+    let exportedRun = omitExport ? null : exportedRunRecordOf(handoff)
+    if (exportDrift) {
+      const newerInput = { ...handoffInput, runId: 'run-00000000-0000-4000-8000-000000000031' }
+      const newerExport = exportedRunRecordOf(buildHandoff(newerInput))
+      const otherSpec = specIdentityOf({ ...newerInput, branch: 'other-spec' })
+      exportedRun = {
+        ...newerExport,
+        ...(exportDrift !== 'specDigest' ? { ctxId: otherSpec.ctxId } : {}),
+        ...(exportDrift !== 'ctxId' ? { specDigest: otherSpec.specDigest } : {}),
+      }
+    }
     const direct = applyResultImport({
       text: JSON.stringify(result), projectName: project,
       expectedCtxId: handoff.ctxId, expectedSpecDigest: handoff.run.specDigest,
-      expectedRunId: exportedRun?.runId, expectedHandoffDigest: exportedRun?.handoffDigest,
-      expectedBaseCommit: exportedRun?.baseCommit,
+      exportedRun,
       boardTaskIds: boardTasks.map(({ id }) => id), implementation: taskNames.map(() => false),
     })
     if (error) expect(direct).toMatchObject({ ok: false, errors: [expect.stringContaining(error)] })
@@ -218,6 +250,21 @@ for (const { label, error, change, collision, omitExport } of restoredResultCase
     const [summary] = await sourceStore.list()
     const backup = await sourceStore.export(summary.projectId, 'private-backup')
     const imported = { ...result, importedAt: handoff.exportedAt }
+    if (baseCommit && exportedRun) {
+      expect(classifyPair({ handoff, result }).status).toBe(error ? 'stale' : 'current')
+      expect(answersExportedRun(imported, exportedRun)).toBe(!error)
+      const head = 'c'.repeat(40)
+      const committed = { ...imported, run: { ...imported.run, headCommit: head.slice(0, 7) }, commit: { sha: head.slice(0, 7) } }
+      const match = matchResultToRepo(committed, {
+        repoName: 'booking', repoId: 'repo-booking', branch, head, dirty: false,
+        changedFiles: [], observedAt: handoff.exportedAt,
+      }, expectedBindingFromRecord(exportedRun), {
+        commit: head, baseKind: 'range', baseCommit: fullBase, files: [],
+        totalFiles: 0, additions: 0, deletions: 0, truncated: false,
+      })
+      expect(match.matched).toBe(!error)
+      if (error) expect(match.reasons).toContainEqual(expect.stringContaining('!= base recorded at export'))
+    }
     const cache = new MemoryStorage()
     const restored = parseSnapshotV2(JSON.stringify({
       ...backup, project: { ...backup.project, template },
@@ -236,6 +283,7 @@ for (const { label, error, change, collision, omitExport } of restoredResultCase
     const embedded = cached<ImportedResult>('imported-result')
     const savedRun = cached<ExportedRunRecord | null>('handoff-run')
     expect(embedded).toEqual(imported)
+    expect(savedRun).toEqual(exportedRun)
     const restoredBoard = cached<BoardTask[]>('task-board')
     const { ctxId, specDigest } = specIdentityOf({
       project, template: restored.project.template,
@@ -245,12 +293,18 @@ for (const { label, error, change, collision, omitExport } of restoredResultCase
     })
     expect(ctxId).toBe(handoff.ctxId)
     expect(specDigest).toBe(handoff.run.specDigest)
+    const exportStatus = exportedRunStatus(savedRun, ctxId, specDigest)
+    expect(exportStatus).toBe(omitExport ? 'absent' : exportDrift === 'both' ? 'unrelated' : exportDrift ? 'inconsistent' : 'active')
     const activeRun = activeExportedRun(savedRun, ctxId, specDigest)
-    expect(activeRun).toEqual(exportedRun)
+    expect(activeRun).toEqual(exportStatus === 'active' ? exportedRun : null)
     const scope = resultScopeOf(project, restoredBoard.map(({ id }) => id), implementationTasks.length)
-    const current = currentResult(embedded, ctxId, activeRun, specDigest, scope)
+    const current = currentResult(embedded, ctxId, savedRun, specDigest, scope)
     expect(current).toEqual(error ? null : embedded)
-    if (error) expect(resultExpiryMessage(embedded, ctxId, activeRun, specDigest, scope)).toContain(error)
+    if (error) expect(resultExpiryMessage(embedded, ctxId, savedRun, specDigest, scope)).toContain(error)
+    expect(evidenceLabel({
+      result: embedded, repo: null, pin: null, currentCtxId: ctxId, currentSpecDigest: specDigest,
+      activeRun, exportedRun: savedRun, resultScope: scope,
+    }).stale).toBe(Boolean(error))
     const taskSources = effectiveTaskSources(
       cached<TaskSourceRecord>('task-sources'), ctxId, resultAttestationKey(current),
       new Set(current?.tasks.filter(({ status }) => status === 'done').map(({ id }) => id)),
@@ -258,13 +312,20 @@ for (const { label, error, change, collision, omitExport } of restoredResultCase
     const implementation = implementationCompletion(cached<boolean[]>('tasks'), taskSources, implementationTasks.length)
     expect(implementation.agentReported).toBe(error ? 0 : implementationTasks.length)
     const evidence = buildTestsDone({
-      imported: embedded, currentCtxId: ctxId, currentSpecDigest: specDigest, scope, activeRun,
+      imported: embedded, currentCtxId: ctxId, currentSpecDigest: specDigest, scope, exportedRun: savedRun,
       implementationComplete: implementation.complete,
     })
     expect(evidence).toMatchObject({ buildDone: !error, testsDone: !error })
     expect(deployReadiness({
       ...evidence, designApproved: true, checks: cached<{ Production: boolean[] }>('preflight').Production,
     }).ready).toBe(!error)
+    if (exportStatus === 'inconsistent') {
+      expect(buildTestsDone({
+        imported: null, currentCtxId: ctxId, currentSpecDigest: specDigest, scope, exportedRun: savedRun,
+        implementationComplete: true, manualCheckAttestations: { build: true, typecheck: true, unit: true, ui: true },
+      })).toMatchObject({ buildDone: false, testsDone: false, awaitingActiveRunResult: true })
+      expect(resultExpiryMessage(null, ctxId, savedRun, specDigest, scope)).toContain('inconsistent spec identity')
+    }
   })
 }
 

@@ -15,7 +15,6 @@ import {
   isNullableCommit,
   isRunId,
   sameCommit,
-  sameNullableCommit,
   type ExportedRunRecord,
   type RunProvenance,
 } from './run-contract'
@@ -438,7 +437,7 @@ export function matchResultToRepo(
     else if (
       result.run &&
       isNullableCommit(result.run.baseCommit) &&
-      !sameNullableCommit(result.run.baseCommit, expected.baseCommit)
+      result.run.baseCommit !== expected.baseCommit
     )
       reasons.push(
         `reported baseCommit ${result.run.baseCommit ?? 'null'} != base recorded at export ${expected.baseCommit ?? 'null'}`,
@@ -733,8 +732,7 @@ export const pinIsCurrent = (
   (!activeRun ||
     (pin.ctxId === activeRun.ctxId &&
       pin.runId === activeRun.runId &&
-      pin.baseCommit !== undefined &&
-      sameNullableCommit(pin.baseCommit, activeRun.baseCommit) &&
+      pin.baseCommit === activeRun.baseCommit &&
       (!activeRun.repositoryId || pin.repoId === activeRun.repositoryId) &&
       (pin.repositoryId === undefined ||
         pin.repositoryId === null ||
@@ -763,12 +761,13 @@ export function evidenceLabel(input: {
   currentCtxId?: string
   currentSpecDigest?: string
   resultScope?: ResultScope
+  exportedRun?: ExportedRunRecord | null
   activeRun?: ExportedRunRecord | null
 }): EvidenceAssessment {
   if (!input.result)
     return { label: 'Simulated', stale: false, binding: null, bindingNote: null }
   const ctxId = input.currentCtxId ?? input.activeRun?.ctxId ?? input.result.ctxId
-  const expired = isResultExpired(input.result, ctxId, input.activeRun, input.currentSpecDigest, input.resultScope)
+  const expired = isResultExpired(input.result, ctxId, input.exportedRun ?? input.activeRun, input.currentSpecDigest, input.resultScope)
   if (
     !expired &&
     input.pin &&
@@ -949,7 +948,7 @@ export const answersExportedRun = (
       result.run.runId === activeRun.runId &&
       result.run.specDigest === activeRun.specDigest &&
       result.run.handoffDigest === activeRun.handoffDigest &&
-      sameNullableCommit(result.run.baseCommit, activeRun.baseCommit),
+      result.run.baseCommit === activeRun.baseCommit,
   )
 
 /**

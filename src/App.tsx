@@ -678,9 +678,9 @@ function Workspace({
   const storedRun = activeExportedRun(handoffRun, currentCtxId, currentSpec.specDigest)
   const boardTaskIds = boardTasks.map(({ id }) => id)
   const resultScope = resultScopeOf(project, boardTaskIds, implementationTaskNames.length)
-  const currentImportedResult = currentResult(importedResult, currentCtxId, storedRun, currentSpec.specDigest, resultScope)
+  const currentImportedResult = currentResult(importedResult, currentCtxId, handoffRun, currentSpec.specDigest, resultScope)
   const resultExpired = importedResult !== null && currentImportedResult === null
-  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, storedRun, currentSpec.specDigest, resultScope)
+  const expiryMessage = resultExpiryMessage(importedResult, currentCtxId, handoffRun, currentSpec.specDigest, resultScope)
   // Active v3 run with no matching result yet holds Build/Testing/
   // readiness: manual checklist + simulation only count when no run
   // is active (Dot PR #16 P2 — resultExpired(null) is false, so expiry
@@ -710,15 +710,15 @@ function Workspace({
     currentCtxId,
     currentSpecDigest: currentSpec.specDigest,
     scope: resultScope,
-    activeRun: storedRun,
+    exportedRun: handoffRun,
     implementationComplete: implCompletion.complete,
     manualCheckAttestations,
   })
   const requiredChecks = stageEvidence.requiredChecks
   const awaitingRunResult = stageEvidence.awaitingActiveRunResult
-  const awaitingMessage = storedRun
+  const awaitingMessage = expiryMessage ?? (storedRun
     ? `Run ${storedRun.runId.slice(0, 12)} is exported but no result answers it yet — import its result in Development. Manual checks and simulation cannot pass this run.`
-    : null
+    : null)
   const buildDone = !staleStages.includes(3) && stageEvidence.buildDone
   const testsDone = !staleStages.includes(4) && stageEvidence.testsDone
   const currentRelease = currentImportedResult ? currentRecordedRelease(releases, {
@@ -791,10 +791,7 @@ function Workspace({
         text,
         expectedCtxId: currentCtxId,
         expectedSpecDigest: currentSpec.specDigest,
-        expectedRunId: storedRun?.runId,
-        expectedHandoffDigest: storedRun?.handoffDigest,
-        // Recorded base (incl. explicit null) must be echoed (P2).
-        expectedBaseCommit: storedRun ? storedRun.baseCommit : undefined,
+        exportedRun: handoffRun,
         projectName: project,
         boardTaskIds,
         implementation: tasks,
@@ -802,7 +799,7 @@ function Workspace({
     onAcceptResult: acceptResult,
     // A new export (new runId/base/repository) revalidates a pending
     // result too, and downgrades the previous result/pin at use time.
-    validationKey: `${currentSpec.specDigest}:${storedRun?.runId ?? ''}:${storedRun?.handoffDigest ?? ''}:${storedRun?.baseCommit ?? ''}:${storedRun?.repositoryId ?? ''}`,
+    validationKey: JSON.stringify([currentCtxId, currentSpec.specDigest, handoffRun]),
     currentCtxId,
     currentSpecDigest: currentSpec.specDigest,
     resultScope,
