@@ -294,7 +294,7 @@ try {
       && alphaText.includes(handoff.ctxId)
       && alphaText.includes(`Agent reported · ${AGENT}`)
       && !alphaText.includes('Evidence: Repo matched')
-      && !alphaText.includes('Locally verified ·')
+      && !alphaText.includes('Selected command locally verified ·')
       && alphaStored?.ctxId === handoff.ctxId
       && alphaStored?.run?.runId === handoff.run.runId
       && alphaStored?.summary === SUMMARY,
@@ -385,7 +385,7 @@ try {
       && !alphaText.includes('Evidence: Repo matched')
       && !alphaText.includes(`Repo matched · ${AGENT}`)
       && !alphaText.includes(`Repo matched · partial binding · ${AGENT}`)
-      && !alphaText.includes('Locally verified ·')
+      && !alphaText.includes('Selected command locally verified ·')
       && reloadedStored?.ctxId === handoff.ctxId
       && reloadedStored?.run?.runId === handoff.run.runId
       && reloadedStored?.summary === SUMMARY
@@ -427,7 +427,7 @@ try {
       && alphaText.includes(handoff.ctxId)
       && alphaText.includes(`Agent reported · ${AGENT}`)
       && !alphaText.includes('Evidence: Repo matched')
-      && !alphaText.includes('Locally verified ·')
+      && !alphaText.includes('Selected command locally verified ·')
       && restoredStored?.ctxId === handoff.ctxId
       && restoredStored?.run?.runId === handoff.run.runId
       && restoredStored?.summary === SUMMARY
