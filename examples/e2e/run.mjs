@@ -863,11 +863,13 @@ try {
   record('Design starter interactions', true, 'Design and Deploy copy isolation, shared canvases, booking, CRUD creation and picker reset, notes, replacement')
   await exercisePartialStarterImport(page)
   record('Partial starter snapshot isolation', true, 'Orphan remains isolated while original and newly appended copies navigate normally')
+  await ctx.close()
 
   bridge.kill()
   await new Promise((resolve) => bridge.once('exit', resolve))
   await startBridge()
-  const pendingPage = await browser.newPage({ viewport: { width: 1440, height: 1000 } })
+  const pendingContext = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const pendingPage = await pendingContext.newPage()
   const openStage = (target, index) => target.locator('.stage-step').nth(index).press('Enter')
   pendingPage.on('pageerror', (error) => pageErrors.push(error.message))
   let heldPolls = 0
@@ -991,7 +993,7 @@ try {
   await openStage(pendingPage, 3)
   await importCompleted({ ...offlineZ, run: stackCopy }, 'result-before-cross-tab-copy.v3.json', 'Before cross-tab copy')
   await pendingPage.getByText(/Yes — preflight gate/).waitFor()
-  const copyTab = await pendingPage.context().newPage()
+  const copyTab = await pendingContext.newPage()
   copyTab.on('pageerror', (error) => pageErrors.push(error.message))
   await copyTab.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
   await openStage(copyTab, 3)
@@ -1046,7 +1048,7 @@ try {
   record('Clipboard binding quota failure keeps earlier result blocked after reload',
     dispatchedBeforeFailure && await pendingPage.locator('.approval-button').isDisabled(),
     'The copy succeeded but its binding could not be saved. The earlier run remains blocked by the durable reservation.')
-  await pendingPage.close()
+  await pendingContext.close()
 
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
