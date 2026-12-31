@@ -187,7 +187,7 @@ export function DevelopmentWorkspace({
   handoffRun: ExportedRunHistory | null
   downloadExport: (run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
   copyExport: (run: ExportedRunRecord, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied'>
-  writeExportedHandoff: (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
+  writeExportedHandoff: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => Promise<boolean> | boolean
   tasks: boolean[]
   taskSources: CompletionSource[]
@@ -207,6 +207,7 @@ export function DevelopmentWorkspace({
   const [importError, setImportError] = useState('')
   const [writePreview, setWritePreview] = useState<{
     run: ExportedRunRecord
+    previewBinding: ExportedRunRecord | null
     repoId: string
     repoName: string
     repoHead: string
@@ -427,6 +428,9 @@ export function DevelopmentWorkspace({
     }
     setWritePreview({
       run: exportedRunRecordOf(handoff),
+      // Use the binding the handoff was built against, not a newer
+      // persisted binding that may not have reached this tab yet.
+      previewBinding: activeRun,
       repoId: bridge.repo.repoId,
       repoName: bridge.repo.repoName,
       repoHead: bridge.repo.head,
@@ -461,7 +465,7 @@ export function DevelopmentWorkspace({
       return
     }
     exportGuard.current.begin(project)
-    const result = await writeExportedHandoff(preview.run, {
+    const result = await writeExportedHandoff(preview.run, preview.previewBinding, {
       markdown: preview.markdown,
       json: preview.json,
       expectedExisting: preview.expectedExisting,

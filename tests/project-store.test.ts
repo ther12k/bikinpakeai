@@ -2,7 +2,6 @@ import { expect, test } from 'bun:test'
 import {
   MemoryBackend,
   ProjectStoreImpl,
-  SNAPSHOT_APP,
   cleanupV1Source,
   importV1CrossStore,
   importV2CrossStore,
@@ -36,7 +35,7 @@ import {
   implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf,
   type ImportedResult, type TaskSourceRecord,
 } from '../src/result-import'
-import { exportedRunStatus, exportSettlesHold, recordExportedRun, type ExportedRunHistory } from '../src/run-contract'
+import { exportedRunStatus, exportGenerationPosition, exportSettlesHold, hasHandoffWriteHold, recordExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from '../src/run-contract'
 import { composeCoherentBackup, persistExportSettlement } from '../src/evidence-commit'
 import { answersExportedRun, evidenceLabel, expectedBindingFromRecord, matchResultToRepo, nextStrictRecord, strictRecordFor, strictRequired, type StrictEvidence } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
@@ -101,6 +100,16 @@ function seedV1(storage: MemoryStorage, name: string, branch = 'main') {
 
 const newStore = (quota?: number) =>
   new ProjectStoreImpl(new MemoryBackend(quota))
+
+class AfterCommitBackend extends MemoryBackend {
+  afterCommit?: () => void
+  override async putMany(...args: Parameters<MemoryBackend['putMany']>) {
+    await super.putMany(...args)
+    const edit = this.afterCommit
+    this.afterCommit = undefined
+    edit?.()
+  }
+}
 
 test('A1: restoring an older backup preserves newer supersession binding; fresh restore keeps backup evidence', () => {
   const incoming = { projectId: 'p', name: 'demo', template: 'blank', schemaVersion: 2 as const, createdAt: '2026-01-01', updatedAt: '2026-01-01', globals: {}, state: { 'handoff-run': { runId: 'run-old', createdAt: '2026-01-01T00:00:00Z' }, 'imported-result': { id: 'old-result' }, 'handoff-ctx': 'ctx-old' } }
@@ -817,12 +826,15 @@ test.each(['no-run', 'wrong-repo', 'older-run', 'successor'] as const)('Astra B4
   storage.setItem(`studio-v1:${projectKey('handoff-write-holds', project)}`, JSON.stringify([hold]))
   markPendingSync(storage, project)
   if (mode !== 'no-run') {
-    backup.state['handoff-run'] = {
+    const delivery = {
       ...exportedRunRecordOf(handoff),
       repositoryId: mode === 'wrong-repo' ? 'repo-other' : hold.repositoryId,
       exportGeneration: mode === 'older-run' ? 1 : 3,
-      settlement: 'repo-write',
+      settlement: 'repo-write' as const,
     }
+    const source = new MemoryStorage()
+    setDeliveredHandoff(source, project, delivery, hold)
+    backup.state['handoff-run'] = JSON.parse(source.getItem(`studio-v1:${projectKey('handoff-run', project)}`)!)
   }
   await importV2CrossStore(storage, store, backup, 'replace')
   expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
@@ -873,6 +885,12 @@ test('Astra C1: restoring an old strict A backup keeps reconnected B protected a
   }
 })
 
+function setDeliveredHandoff(storage: MemoryStorage, project: string, delivery: ExportedRunRecord, hold: HandoffWriteHold) {
+  storage.setItem(`studio-v1:${projectKey('handoff-run', project)}`, JSON.stringify(delivery))
+  storage.setItem(`studio-v1:${projectKey('handoff-write-holds', project)}`, JSON.stringify([hold]))
+  expect(persistExportSettlement({ project, confirmed: delivery, observed: [hold] }, storage)).toBe(true)
+}
+
 test.each(['download-repo-hold', 'repo-write', 'download-clipboard-hold', 'legacy'] as const)(
   'Astra C2: live and restored holds require confirmed transport (%s)', async (mode) => {
     const storage = new MemoryStorage()
@@ -894,10 +912,12 @@ test.each(['download-repo-hold', 'repo-write', 'download-clipboard-hold', 'legac
     if (mode === 'download-clipboard-hold') {
       // Restore an old backup containing the now-settled clipboard hold.
       backup.state['handoff-write-holds'] = [hold]
-      storage.setItem(`studio-v1:${projectKey('handoff-run', project)}`, JSON.stringify(run))
+      setDeliveredHandoff(storage, project, run, hold)
       await syncProjectToStore(storage, project, template, store)
     } else {
-      backup.state['handoff-run'] = run
+      const source = new MemoryStorage()
+      setDeliveredHandoff(source, project, run, hold)
+      backup.state['handoff-run'] = JSON.parse(source.getItem(`studio-v1:${projectKey('handoff-run', project)}`)!)
       storage.setItem(holdKey, JSON.stringify([hold]))
       await syncProjectToStore(storage, project, template, store)
     }
@@ -1185,6 +1205,140 @@ test('Astra D6: a private backup immediately after pending boot recovery include
   const backup = await store.exportRecord(recordFromV1(snapshot, record.projectId), 'private-backup')
   expect(backup.state['stage-v2']).toBe(4)
   expect(backup.globals).toMatchObject({ 'tech-stack': stack, 'environment-vars': env })
+})
+
+test.each([false, true])('Astra E1: independent counters cannot clear a destination hold (receipt=%s)', async (receipt) => {
+  const local = new MemoryStorage()
+  const remote = new MemoryStorage()
+  const store = newStore()
+  const other = newStore()
+  const { project, template } = approvedIntentInput
+  seedV1(local, project)
+  const handoff = buildHandoff({ ...approvedIntentInput, repositoryId: 'target' })
+  const run = { ...exportedRunRecordOf(handoff), exportGeneration: 3, settlement: 'repo-write' as const }
+  const hold = { attemptId: 'run-00000000-0000-4000-8000-000000000041',
+    ctxId: run.ctxId, specDigest: run.specDigest, repositoryId: 'target', exportGeneration: 2 }
+  const runKey = `studio-v1:${projectKey('handoff-run', project)}`
+  const holdsKey = `studio-v1:${projectKey('handoff-write-holds', project)}`
+  const row = await syncProjectToStore(local, project, template, store)
+  // The receipt case starts with the same hold on both sides. In the
+  // other case the independent backup predates the destination hold.
+  if (receipt) {
+    local.setItem(holdsKey, JSON.stringify([hold]))
+    await syncProjectToStore(local, project, template, store)
+  }
+  await importV2CrossStore(remote, other, await store.export(row.projectId, 'private-backup'))
+  if (receipt) setDeliveredHandoff(remote, project, run, hold)
+  else remote.setItem(runKey, JSON.stringify(run))
+  await syncProjectToStore(remote, project, template, other)
+  const backup = await other.export(row.projectId, 'private-backup')
+  if (!receipt) {
+    markPendingSync(local, project)
+    local.setItem(holdsKey, JSON.stringify([hold]))
+  }
+  await importV2CrossStore(local, store, backup, 'replace')
+  const reopened = new MemoryStorage()
+  expect(await reconcileStoreToCache(reopened, store)).toMatchObject({ failed: [] })
+  const holds = JSON.parse(reopened.getItem(holdsKey)!) as HandoffWriteHold[]
+  expect(holds).toEqual(receipt ? [] : [hold])
+  expect(hasHandoffWriteHold(holds, run.ctxId, run.specDigest)).toBe(!receipt)
+})
+
+test.each(['demo', 'other-tab'] as const)('Astra E2: a clear during pending recovery wins even when it matches the old saved bytes (%s)', async (owner) => {
+  const storage = new MemoryStorage()
+  const backend = new AfterCommitBackend()
+  const store = new ProjectStoreImpl(backend)
+  seedV1(storage, 'demo')
+  const env = 'studio-v1:environment-vars'
+  storage.setItem(env, '[]')
+  await syncProjectToStore(storage, 'demo', 'blank', store)
+  if (owner !== 'demo') {
+    seedV1(storage, owner)
+    storage.setItem(env, '[]')
+    await syncProjectToStore(storage, owner, 'blank', store)
+  }
+  // Simulate a pending add based on an older cached revision (stamp
+  // still describes []). The clearing tab journals before writing.
+  markPendingSync(storage, 'demo')
+  storage.setItem(env, '[{"key":"SITE","value":"in-flight"}]')
+  backend.afterCommit = () => {
+    markPendingSync(storage, owner, owner === 'demo' ? undefined : 'environment-vars')
+    storage.setItem(env, '[]')
+  }
+  const first = await reconcileStoreToCache(storage, store)
+  expect(first.failed).toEqual([])
+  expect(storage.getItem(env)).toBe('[]')
+  if (owner === 'demo') expect(readPendingSync(storage, owner)).not.toBeNull()
+  else expect(first.recovered).toContain(owner)
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ recovered: owner === 'demo' ? ['demo'] : [], failed: [] })
+  expect(readPendingSync(storage, owner)).toBeNull()
+  expect(storage.getItem(env)).toBe('[]')
+  const empty = new MemoryStorage()
+  expect(await reconcileStoreToCache(empty, store)).toMatchObject({ failed: [] })
+  expect(empty.getItem(env)).toBe('[]')
+})
+
+test.each([false, true])('Astra E3: a conflict copy preserves project edits and commits pending global clears (intervening edit=%s)', async (intervening) => {
+  const storage = new MemoryStorage()
+  const backend = new AfterCommitBackend()
+  const store = new ProjectStoreImpl(backend)
+  seedV1(storage, 'demo')
+  const env = 'studio-v1:environment-vars'
+  const branchKey = projectKey('branch', 'demo')
+  const branch = `studio-v1:${branchKey}`
+  const record = await syncProjectToStore(storage, 'demo', 'blank', store)
+  markPendingSync(storage, 'demo', branchKey)
+  storage.setItem(branch, '"pending-branch"')
+  markPendingSync(storage, 'demo', 'environment-vars')
+  storage.setItem(env, intervening ? '[{"key":"SITE","value":"in-flight"}]' : '[]')
+  await store.save({ ...record, state: { ...record.state, branch: 'newer-idb' } })
+  if (intervening) {
+    backend.afterCommit = () => {
+      markPendingSync(storage, 'demo', 'environment-vars')
+      storage.setItem(env, '[]')
+      markPendingSync(storage, 'demo', branchKey)
+      storage.setItem(branch, '"latest-branch"')
+    }
+    const first = await reconcileStoreToCache(storage, store)
+    expect(first.conflicts).toEqual([])
+    expect(first.failed.map(({ name }) => name)).toEqual(['demo'])
+    expect(storage.getItem(env)).toBe('[]')
+    expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  }
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ conflicts: ['demo (pending edit)'], failed: [] })
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  expect(await store.list()).toHaveLength(2)
+  const empty = new MemoryStorage()
+  expect(await reconcileStoreToCache(empty, store)).toMatchObject({ failed: [] })
+  expect(empty.getItem(branch)).toBe('"newer-idb"')
+  expect(empty.getItem(`studio-v1:${projectKey('branch', 'demo (pending edit)')}`)).toBe(intervening ? '"latest-branch"' : '"pending-branch"')
+  expect(empty.getItem(env)).toBe('[]')
+})
+
+test.each([true, false])('Astra E4: only an identical newer binding lets the confirmed retry clear older holds (%s)', (same) => {
+  const storage = new MemoryStorage()
+  const { project } = approvedIntentInput
+  const run = exportedRunRecordOf(buildHandoff({ ...approvedIntentInput, repositoryId: 'target' }))
+  const older = { attemptId: 'run-00000000-0000-4000-8000-000000000041',
+    ctxId: run.ctxId, specDigest: run.specDigest, repositoryId: 'target', exportGeneration: 1 }
+  const retry = { ...older, attemptId: 'run-00000000-0000-4000-8000-000000000042', exportGeneration: 2 }
+  const unrelated = { ...older, attemptId: 'run-00000000-0000-4000-8000-000000000043', repositoryId: 'other' }
+  const unobserved = { ...older, attemptId: 'run-00000000-0000-4000-8000-000000000044' }
+  const runKey = `studio-v1:${projectKey('handoff-run', project)}`
+  const holdsKey = `studio-v1:${projectKey('handoff-write-holds', project)}`
+  storage.setItem(holdsKey, JSON.stringify([older, retry, unrelated, unobserved]))
+  const active = same ? run : { ...run, runId: 'run-00000000-0000-4000-8000-000000000031' }
+  const history = recordExportedRun(run, { ...active, exportGeneration: 3, settlement: 'download' })
+  storage.setItem(runKey, JSON.stringify(history))
+  const position = exportGenerationPosition(history, run, 2)
+  expect(position).toBe('superseded')
+  expect(persistExportSettlement({ project, confirmed: { ...run, exportGeneration: 2, settlement: 'repo-write' },
+    observed: [older, retry, unrelated], attemptId: retry.attemptId, superseded: position === 'superseded' }, storage)).toBe(true)
+  expect(JSON.parse(storage.getItem(holdsKey)!)).toEqual(same ? [unrelated, unobserved] : [older, unrelated, unobserved])
+  expect(JSON.parse(storage.getItem(runKey)!)).toMatchObject({
+    runId: active.runId, exportGeneration: 3, settlement: 'download',
+    settledHolds: (same ? [older, retry] : [retry]).map((hold) => ({ ...hold, deliveryGeneration: 2, transport: 'repo-write' })),
+  })
 })
 
 test('already-restored requires template + globals identical too', async () => {

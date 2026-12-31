@@ -1,9 +1,10 @@
 import { expect, test } from 'bun:test'
 import { clearStoredSessionState, commitSharedEvidenceBatch, createStoredSetter, getStoredSessionState, readPersistedValue, readSharedEvidence, resolveStoredValue, setStoredWriteListener } from '../src/model'
 import { pendingSyncKey, projectKey, STORAGE_PREFIX, storedWriteProject, tombstoneKeyFor } from '../src/storage-keys'
-import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent } from '../src/evidence-commit'
+import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startRepositoryWrite } from '../src/evidence-commit'
 import { buildHandoff, exportedRunRecordOf, specIdentityOf } from '../src/handoff-contract'
 import { markPendingSync } from '../src/project-store'
+import { recordExportedRun } from '../src/run-contract'
 import { applyResultImport, mergeTaskSourceToggle, resultAttestationKey } from '../src/result-import'
 import { mergeManualCheckAttestation } from '../src/required-checks'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
@@ -18,6 +19,43 @@ class MemoryStorage {
   setItem(key: string, value: string) { if (key === this.failAt) throw new Error('write failed'); this.values.set(key, value) }
   removeItem(key: string) { this.values.delete(key) }
 }
+
+test.each(['superseded', 'unexported', 'already-superseded', 'companion', 'fresh-successor', 'first-write', 'no-lock', 'failed-reservation'] as const)('Astra E5: queued repository dispatch checks the prepared binding (%s)', async (mode) => {
+  const storage = new MemoryStorage()
+  const { project } = approvedIntentInput
+  const a = buildHandoff({ ...approvedIntentInput, repositoryId: 'target' })
+  const b = buildHandoff({ ...approvedIntentInput, repositoryId: 'target', runId: 'run-00000000-0000-4000-8000-000000000031' })
+  const run = { ...exportedRunRecordOf(a), exportGeneration: 1 }
+  const delivered = { ...exportedRunRecordOf(mode === 'companion' ? a : b), exportGeneration: 2, settlement: 'download' as const }
+  const key = `${STORAGE_PREFIX}${projectKey('handoff-run', project)}`
+  const next = recordExportedRun(mode === 'unexported' ? null : run, delivered)
+  const previewBinding = mode === 'unexported' || mode === 'first-write' ? null : mode === 'already-superseded' ? next : run
+  if (previewBinding) storage.setItem(key, JSON.stringify(previewBinding))
+  let locked = false
+  const events: [string, boolean][] = []
+  const dispatch = await startRepositoryWrite({
+    project, run: mode === 'fresh-successor' ? exportedRunRecordOf(b) : run, previewBinding,
+    reserve: () => { events.push(['reserve', locked]); return mode === 'failed-reservation' ? null : () => {} },
+    write: async () => { events.push(['write', locked]); return { ok: true } },
+  }, async (operation) => {
+    if (mode === 'no-lock') return null
+    await Promise.resolve()
+    // Another tab may export while this click waits for the evidence lock.
+    if (mode === 'superseded' || mode === 'unexported' || mode === 'companion') storage.setItem(key, JSON.stringify(next))
+    locked = true
+    try { return operation() } finally { locked = false }
+  }, storage)
+  if (mode === 'companion' || mode === 'fresh-successor' || mode === 'first-write') {
+    expect(dispatch.ok).toBe(true)
+    if (dispatch.ok) await expect(dispatch.outcome).resolves.toEqual({ ok: true })
+    expect(events).toEqual([['reserve', true], ['write', true]])
+  } else {
+    expect(events).toEqual(mode === 'failed-reservation' ? [['reserve', true]] : [])
+    expect(dispatch).toMatchObject({ ok: false, error: expect.stringContaining(
+      mode === 'no-lock' || mode === 'failed-reservation' ? 'Nothing was sent' : 'preview again',
+    ) })
+  }
+})
 
 test('persisted environment read used by preflight accepts a valid stored environment outside shared-evidence allowlist', () => {
   const storage = new MemoryStorage()

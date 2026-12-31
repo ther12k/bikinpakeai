@@ -97,7 +97,7 @@ import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources,
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, persistExportSettlement, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
+import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, persistExportSettlement, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startRepositoryWrite, type AcceptanceRevision } from './evidence-commit'
 import {
   assertStoredSchemaVersion,
   migrateStoredProject,
@@ -241,7 +241,7 @@ function WorkspaceApp() {
       // never let hydration overwrite it. If the intent write fails,
       // rethrow so the setter aborts the cache write (Dot P2).
       try {
-        markPendingSync(localStorage, name)
+        markPendingSync(localStorage, name, key)
       } catch (error) {
         if (!cancelled)
           setStoreNotice('Could not journal a pending edit (storage may be full). The edit was not saved. Keep this tab open, free space, and retry the edit before exporting a private backup.')
@@ -955,14 +955,21 @@ function Workspace({
     // strict binding must distinguish outstanding from absent.
     exportedRun: handoffRun,
   })
-  const writeExportedHandoff = async (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => {
+  const writeExportedHandoff = async (
+    run: ExportedRunRecord,
+    previewBinding: ExportedRunRecord | null,
+    input: Parameters<BridgeConnection['writeHandoff']>[0],
+  ) => {
     const writeWithHold = async (): Promise<BridgeHandoffWriteOutcome> => {
-      const finish = await withEvidenceLock(project, () => reserveHandoffExport(project, run, input.expectedRepoId))
-      if (!finish)
-        return { ok: false, outcome: 'not-written', error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
-      const outcome = await bridge.writeHandoff(input, run)
+      const dispatch = await startRepositoryWrite({
+        project, run, previewBinding,
+        reserve: () => reserveHandoffExport(project, run, input.expectedRepoId),
+        write: () => bridge.writeHandoff(input, run),
+      }, (operation) => withEvidenceLock(project, operation))
+      if (!dispatch.ok) return { ok: false, outcome: 'not-written', error: dispatch.error }
+      const outcome = await dispatch.outcome
       if (!outcome.ok && outcome.outcome === 'unknown') return outcome
-      const status = await withEvidenceLock(project, () => finish(true, outcome.ok))
+      const status = await withEvidenceLock(project, () => dispatch.finish(true, outcome.ok))
       if (outcome.ok && (!status || status === 'unsaved'))
         return { ok: false, outcome: 'unknown', error: 'Handoff written, but its binding could not be saved. Release stays blocked; check browser storage before retrying.' }
       return outcome

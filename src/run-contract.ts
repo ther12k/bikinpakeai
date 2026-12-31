@@ -89,7 +89,7 @@ export type HandoffWriteHold = Pick<ExportedRunRecord, 'ctxId' | 'specDigest'> &
   attemptId: string
   repositoryId: string | null
   exportGeneration?: number
-  /** New reservations cannot be settled on restore by a bare counter. */
+  /** Compatibility marker from when older holds had a restore fallback. */
   receiptRequired?: true
 }
 
@@ -103,7 +103,7 @@ const supportsHold = (run: ExportedRunRecord, hold: HandoffWriteHold) =>
     ? run.settlement === 'download' || run.settlement === 'clipboard'
     : run.settlement === 'repo-write' && run.repositoryId === hold.repositoryId)
 
-/** Compatibility for numbered backups from before exact receipts existed. */
+/** Order within a live reservation; not settlement proof on restore. */
 export function exportSettlesHold(run: ExportedRunRecord, hold: HandoffWriteHold): boolean {
   return isExportGeneration(hold.exportGeneration) && isExportGeneration(run.exportGeneration) &&
     run.exportGeneration > hold.exportGeneration && supportsHold(run, hold)
@@ -138,8 +138,12 @@ export function recordHoldSettlement(
   const { exportGeneration, settlement } = confirmed
   if (!isExportGeneration(exportGeneration) || !settlement) return history
   const seen = new Set(observed.map(holdIdentity))
+  // A newer companion may own history without changing the execution.
+  // The completed write still covers the older holds it actually saw.
+  const current = selectExportedRun(history, confirmed.ctxId, confirmed.specDigest)
+  const sameRun = current.status === 'active' && sameExportBinding(current.run, confirmed)
   const settledHolds = holds.filter((hold) => seen.has(holdIdentity(hold)) && supportsHold(confirmed, hold) &&
-    (hold.attemptId === attemptId || (!superseded &&
+    (hold.attemptId === attemptId || ((!superseded || sameRun) &&
       (hold.exportGeneration === undefined || exportSettlesHold(confirmed, hold)))))
     .map((hold) => ({ ...hold, deliveryGeneration: exportGeneration, transport: settlement }))
   if (!settledHolds.length) return history
@@ -225,6 +229,10 @@ export function selectExportedRun(
   }
   return { status: 'unrelated', run: null }
 }
+
+export const sameExportBinding = (a: ExportedRunRecord, b: ExportedRunRecord) =>
+  a.ctxId === b.ctxId && a.specDigest === b.specDigest && a.runId === b.runId &&
+  a.handoffDigest === b.handoffDigest && a.baseCommit === b.baseCommit && a.repositoryId === b.repositoryId
 
 export const exportedRunStatus = (
   history: ExportedRunHistory | null | undefined,
