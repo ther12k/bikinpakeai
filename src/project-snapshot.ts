@@ -8,7 +8,7 @@ import { isStarterScreenRef } from './design-starters'
 import { isIsoDateTime, validateResult } from './handoff-contract'
 import {
   isDigest,
-  isExportGeneration,
+  isHandoffWriteHold,
   isExportedRunHistory,
   isNullableCommit,
   isRunId,
@@ -878,12 +878,7 @@ function checkEntry(base: string, key: string, value: unknown): void {
         )
       break
     case 'handoff-write-holds':
-      if (!Array.isArray(value) || !value.every((hold) => isRecord(hold) &&
-        isRunId(hold.attemptId) && typeof hold.ctxId === 'string' && /^ctx-[0-9a-f]{8}$/.test(hold.ctxId) &&
-        isDigest(hold.specDigest) &&
-        (hold.exportGeneration === undefined || isExportGeneration(hold.exportGeneration)) &&
-        (hold.repositoryId === null ? isExportGeneration(hold.exportGeneration) :
-          typeof hold.repositoryId === 'string' && hold.repositoryId.length > 0)) ||
+      if (!Array.isArray(value) || !value.every(isHandoffWriteHold) ||
         new Set(value.map((hold) => hold.attemptId)).size !== value.length)
         fail(`${key} must contain distinct unresolved export attempts with valid spec and transport identities.`)
       break

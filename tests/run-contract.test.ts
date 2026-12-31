@@ -1165,9 +1165,10 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     expect(exportGenerationPosition(history, write, 1)).toBe('historical')
     const historicalWrite = { ...write, exportGeneration: 1 }
     const updated = recordExportedRun(history, historicalWrite, false)
+    const expected = { ...historicalWrite, supersededRunIds: [accepted.runId] }
     expect(updated.runId).toBe(unrelated.runId)
-    expect(updated.priorSpecs).toEqual([historicalWrite])
-    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(historicalWrite)
+    expect(updated.priorSpecs).toEqual([expected])
+    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(expected)
     expect(exportGenerationPosition(updated, write, 1)).toBe('superseded')
     expect(isValidStoredEntry('handoff-run', updated)).toBe(true)
   })

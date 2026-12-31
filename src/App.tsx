@@ -96,8 +96,8 @@ import { parseProjectKey, projectKey, storedWriteProject } from './storage-keys'
 import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
-import { canonicalJson, exportGenerationPosition, exportSettlesHold, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
+import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
+import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, persistExportSettlement, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
 import {
   assertStoredSchemaVersion,
   migrateStoredProject,
@@ -346,11 +346,6 @@ function AppShell({
     if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
     return 'recorded'
   }
-  const clearExportHolds = (owner: string, confirmed: ExportedRunRecord | null, attemptId?: string) =>
-    persistSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [], (holds) => {
-      const remaining = holds.filter((entry) => entry.attemptId !== attemptId && !(confirmed && exportSettlesHold(confirmed, entry)))
-      return remaining.length === holds.length ? holds : remaining
-    })
   const downloadHandoff: DownloadHandoff = async (owner, run, connected, deliver) => Boolean(await withEvidenceLock(owner, () => {
     const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
     const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [])
@@ -362,7 +357,7 @@ function AppShell({
     const confirmed = { ...run, exportGeneration: generation, settlement: 'download' as const }
     const stamped = persistSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null, (old) =>
       old?.runId === run.runId && old.exportGeneration === generation ? { ...old, settlement: confirmed.settlement } : old)
-    if (stamped && holds.value.some((hold) => exportSettlesHold(confirmed, hold))) clearExportHolds(owner, confirmed)
+    if (stamped && holds.value.length) persistExportSettlement({ project: owner, confirmed, observed: holds.value })
     return true
   }))
   const reserveHandoffExport: ReserveHandoffExport = (owner, run, repositoryId) => {
@@ -374,12 +369,17 @@ function AppShell({
     const generation = nextExportGeneration(history.value, holds)
     if (!isExportGeneration(generation)) return null
     const attemptId = generateRunId()
-    const hold = { attemptId, ctxId: run.ctxId, specDigest: run.specDigest, repositoryId, exportGeneration: generation }
-    if (!persistSharedEvidence<HandoffWriteHold[]>(key, [], [...holds, hold])) return null
+    const hold: HandoffWriteHold = { attemptId, ctxId: run.ctxId, specDigest: run.specDigest, repositoryId, exportGeneration: generation, receiptRequired: true }
+    const observed = [...holds, hold]
+    if (!persistSharedEvidence<HandoffWriteHold[]>(key, [], observed)) return null
     return (connected, written) => {
+      if (!written) return persistSharedEvidence<HandoffWriteHold[]>(key, [], (current) =>
+        current.filter((entry) => entry.attemptId !== attemptId)) ? 'recorded' : 'unsaved'
       const confirmed: ExportedRunRecord = { ...run, exportGeneration: generation, settlement: repositoryId === null ? 'clipboard' : 'repo-write' }
-      const status = written ? recordSuccess(owner, confirmed, generation, connected) : 'recorded'
-      if (status === 'unsaved' || !clearExportHolds(owner, written && status === 'recorded' ? confirmed : null, attemptId)) return 'unsaved'
+      const status = recordSuccess(owner, confirmed, generation, connected)
+      if (status === 'unsaved' || !persistExportSettlement({
+        project: owner, confirmed, observed, attemptId, superseded: status === 'superseded',
+      })) return 'unsaved'
       return status
     }
   }

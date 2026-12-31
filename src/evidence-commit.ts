@@ -1,10 +1,34 @@
-import { canonicalJson, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
+import { canonicalJson, holdIdentity, recordHoldSettlement, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
 import { applyImportToPersisted, currentResult, resultAttestationKey, resultRunBindingErrors, resultScopeOf, type AppliedResult, type ImportedResult, type TaskSourceRecord } from './result-import'
 import { specIdentityOf, type ResultV3, type SpecIdentityInput } from './handoff-contract'
-import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialScreens, getStoredSessionState, getUnsavedStoredKeys, persistSharedEvidence, readPersistedValue, type ProjectTemplate } from './model'
+import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialScreens, getStoredSessionState, getUnsavedStoredKeys, persistSharedEvidence, readPersistedValue, readSharedEvidence, type ProjectTemplate } from './model'
 import { acceptanceCriteria, createInitialPlan } from './planning'
 import { SCHEMA_VERSION, SNAPSHOT_APP, SnapshotError, assertStoredSchemaVersion, isProjectKey, storedProjectStateKeys, type ProjectSnapshot, type StorageLike } from './project-snapshot'
 import { projectKey } from './storage-keys'
+
+/** Called under the project evidence lock after confirmed delivery. The
+ * receipt must be readable before removing the hold it settles. If either
+ * write fails, the release gate still sees the unresolved hold. */
+export function persistExportSettlement(input: {
+  project: string
+  confirmed: ExportedRunRecord
+  observed: readonly HandoffWriteHold[]
+  attemptId?: string
+  superseded?: boolean
+}, storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = localStorage): boolean {
+  const { project, confirmed, observed, attemptId, superseded } = input
+  const historyKey = projectKey('handoff-run', project)
+  const holdsKey = projectKey('handoff-write-holds', project)
+  const history = readSharedEvidence<ExportedRunHistory | null>(historyKey, null, storage)
+  const holds = readSharedEvidence<HandoffWriteHold[]>(holdsKey, [], storage)
+  if (!history?.value || !holds) return false
+  const next = recordHoldSettlement(history.value, confirmed, holds.value, observed, attemptId, superseded)
+  if (!persistSharedEvidence(historyKey, null, next, storage)) return false
+  const settled = new Set(next.settledHolds?.map(holdIdentity))
+  const remaining = holds.value.filter((hold) => !settled.has(holdIdentity(hold)))
+  if (attemptId && remaining.some((hold) => hold.attemptId === attemptId)) return false
+  return remaining.length === holds.value.length || persistSharedEvidence(holdsKey, [], remaining, storage)
+}
 
 export function preflightAttestationUpdate(input: {
   renderedEnvironment: string
