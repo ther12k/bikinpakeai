@@ -692,7 +692,7 @@ function Workspace({
     const renderedPlanDigest = canonicalJson(plan)
     const update = () => {
       const persistedEnvironment = readPersistedValue<string>(projectKey('environment', project), 'Production')
-      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), [])
+      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
       if (!persistedEnvironment || !persistedPlan || persistedEnvironment.value !== renderedEnvironment || canonicalJson(persistedPlan.value) !== renderedPlanDigest) return false
       return persistSharedEvidence<unknown>(preflightKey, {}, (old: unknown) => {
         const byEnv = normalizePreflightByEnv(old)
@@ -701,6 +701,7 @@ function Workspace({
           renderedPlan: plan,
           persistedEnvironment: persistedEnvironment.value,
           persistedPlan: persistedPlan.value,
+          defaultCriteria: isSample ? [...acceptanceCriteria] : [],
           currentByEnvironment: byEnv,
           environment: renderedEnvironment,
           index,

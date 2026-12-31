@@ -7,12 +7,19 @@ export function preflightAttestationUpdate(input: {
   renderedPlan: unknown
   persistedEnvironment: string | null
   persistedPlan: unknown | null
+  defaultCriteria?: unknown[]
   currentByEnvironment: Record<string, boolean[]>
   environment: string
   index: number
   checked: boolean
 }): Record<string, boolean[]> | null {
-  if (input.persistedEnvironment !== input.renderedEnvironment || input.persistedPlan === null || canonicalJson(input.persistedPlan) !== canonicalJson(input.renderedPlan)) return null
+  if (input.persistedEnvironment !== input.renderedEnvironment || input.persistedPlan === null) return null
+  const normalizePlan = (value: unknown) => {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
+    const plan = value as Record<string, unknown>
+    return { ...plan, criteria: plan.criteria ?? input.defaultCriteria ?? [] }
+  }
+  if (canonicalJson(normalizePlan(input.persistedPlan)) !== canonicalJson(normalizePlan(input.renderedPlan))) return null
   const checks = [...(input.currentByEnvironment[input.environment] ?? [false, false, false, false, false])]
   checks[input.index] = input.checked
   return { ...input.currentByEnvironment, [input.environment]: checks }

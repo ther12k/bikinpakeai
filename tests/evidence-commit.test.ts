@@ -22,11 +22,13 @@ test('persisted environment read used by preflight accepts a valid stored enviro
   expect(readPersistedValue(projectKey('handoff-ctx', 'demo'), '', storage)?.value).toBe('ctx-12345678')
 })
 
-test('A2 preflight refuses stale plan/environment and toggles only selected scoped index', () => {
-  const base = { renderedEnvironment: 'Staging', renderedPlan: { overview: 'A' }, persistedEnvironment: 'Staging', persistedPlan: { overview: 'B' }, currentByEnvironment: { Staging: [false, true, false], Production: [true, false, true] }, environment: 'Staging', index: 0, checked: true }
+test('A2 preflight refuses stale plan/environment and normalizes defaulted criteria before compare', () => {
+  const rendered = { overview: 'A', requirements: [], flows: [], scope: [], criteria: ['Clinic default'] }
+  const base = { renderedEnvironment: 'Staging', renderedPlan: rendered, persistedEnvironment: 'Staging', persistedPlan: { overview: 'B', requirements: [], flows: [], scope: [] }, defaultCriteria: ['Clinic default'], currentByEnvironment: { Staging: [false, true, false], Production: [true, false, true] }, environment: 'Staging', index: 0, checked: true }
   expect(preflightAttestationUpdate(base)).toBeNull()
-  expect(preflightAttestationUpdate({ ...base, persistedPlan: base.renderedPlan, persistedEnvironment: 'Production' })).toBeNull()
-  expect(preflightAttestationUpdate({ ...base, persistedPlan: base.renderedPlan })).toEqual({ Staging: [true, true, false], Production: [true, false, true] })
+  expect(preflightAttestationUpdate({ ...base, persistedPlan: rendered, persistedEnvironment: 'Production' })).toBeNull()
+  expect(preflightAttestationUpdate({ ...base, persistedPlan: { ...rendered, overview: 'B' } })).toBeNull()
+  expect(preflightAttestationUpdate({ ...base, persistedPlan: { overview: 'A', requirements: [], flows: [], scope: [] } })).toEqual({ Staging: [true, true, false], Production: [true, false, true] })
 })
 
 test('F1 batch rollback restores exact prior raw values and removes absent keys; success commits all', () => {
