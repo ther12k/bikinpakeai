@@ -4,7 +4,8 @@ import { pendingSyncKey, projectKey, STORAGE_PREFIX, storedWriteProject, tombsto
 import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent } from '../src/evidence-commit'
 import { buildHandoff, exportedRunRecordOf, specIdentityOf } from '../src/handoff-contract'
 import { markPendingSync } from '../src/project-store'
-import { applyResultImport, mergeTaskSourceToggle } from '../src/result-import'
+import { applyResultImport, mergeTaskSourceToggle, resultAttestationKey } from '../src/result-import'
+import { mergeManualCheckAttestation } from '../src/required-checks'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 import { generatePlanTasks } from '../src/planning'
 
@@ -231,7 +232,7 @@ test('R15 F5: backup refuses an unreadable persisted field even if not rendered'
 
 test.each(['stack', 'design', 'board'] as const)('Astra A4: task/check attestation guard refuses persisted %s drift without a result', (field) => {
   const { storage, project, template, identity, set, setBase } = seedAcceptanceStorage()
-  expect(readAttestationBinding(identity, null, storage)).toEqual({ ctxId: identity.renderedSpec.ctxId, resultKey: null })
+  expect(readAttestationBinding(identity, null, storage)).toMatchObject({ ctxId: identity.renderedSpec.ctxId, resultKey: null })
   const next = { ...approvedIntentInput }
   if (field === 'stack') {
     next.stack = ['Another framework']
@@ -245,7 +246,32 @@ test.each(['stack', 'design', 'board'] as const)('Astra A4: task/check attestati
   }
   expect(readAttestationBinding(identity, null, storage)).toBeNull()
   const latest = specIdentityOf(next)
-  expect(readAttestationBinding({ ...identity, renderedSpec: latest }, null, storage)).toEqual({ ctxId: latest.ctxId, resultKey: null })
+  expect(readAttestationBinding({ ...identity, renderedSpec: latest }, null, storage)).toMatchObject({ ctxId: latest.ctxId, resultKey: null })
+})
+
+test.each(['task-toggle', 'required-check'] as const)('Astra B5: %s uses effective result after same-spec supersession', (action) => {
+  const { storage, identity, setBase } = seedAcceptanceStorage()
+  const a = buildHandoff(approvedIntentInput)
+  const b = buildHandoff({ ...approvedIntentInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+  const resultA = { ...resultForHandoff(a), importedAt: a.exportedAt }
+  const oldKey = resultAttestationKey(resultA)
+  setBase('imported-result', resultA)
+  setBase('handoff-run', { ...exportedRunRecordOf(a), exportGeneration: 1 })
+  const apply = (key: string | null) => {
+    const binding = readAttestationBinding(identity, key, storage)
+    if (!binding) return null
+    return action === 'task-toggle'
+      ? mergeTaskSourceToggle(null, binding.ctxId, binding.resultKey, 0, true, 1, binding.agentDone)
+      : mergeManualCheckAttestation(null, binding.ctxId, binding.resultKey, 'build', true)
+  }
+  expect(apply(oldKey)).toMatchObject({ ctxId: a.ctxId, resultKey: oldKey })
+  setBase('handoff-run', { ...exportedRunRecordOf(b), exportGeneration: 2 })
+  expect(apply(oldKey)).toBeNull()
+  expect(apply(null)).toEqual(action === 'task-toggle'
+    ? { ctxId: b.ctxId, resultKey: null, sources: ['manual'] }
+    : { ctxId: b.ctxId, resultKey: null, checks: { build: true } })
+  storage.setItem(`${STORAGE_PREFIX}${projectKey('handoff-run', identity.project)}`, '{broken')
+  expect(apply(null)).toBeNull()
 })
 
 test.each([false, true])('Astra A5: acceptance commits persisted review markers with evidence, marker failure=%s', (fail) => {

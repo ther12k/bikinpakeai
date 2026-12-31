@@ -17,6 +17,7 @@ import {
   preserveNewerEvidence,
   serializeSnapshotV2,
   recordToV1Snapshot,
+  syncPendingProjectToStore,
   syncProjectToStore,
   type ProjectRecord,
 } from '../src/project-store'
@@ -240,6 +241,49 @@ test.each(['v1-unmapped', 'v2-idempotent', 'v2-overlap', 'v2-skip', 'v2-replace'
     expect(readPendingSync(storage, project)).toBeNull()
   },
 )
+
+test('Astra B2: concurrent restore settlement and sync allocate one authoritative UUID', async () => {
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const backend = new MemoryBackend()
+  const restoring = new ProjectStoreImpl(backend)
+  const syncing = new ProjectStoreImpl(backend)
+  const backup = collectProjectSnapshot(storage, 'demo', 'blank')
+  markPendingSync(storage, 'demo')
+  const [restored, synced, debounce] = await Promise.all([
+    importV1CrossStore(storage, restoring, backup),
+    syncProjectToStore(storage, 'demo', 'blank', syncing),
+    syncPendingProjectToStore(storage, 'demo', new ProjectStoreImpl(backend)),
+  ])
+  expect(synced.projectId).toBe(restored.projectId)
+  expect(debounce).toBeNull()
+  expect(await syncing.list()).toEqual([expect.objectContaining({ name: 'demo', projectId: restored.projectId })])
+  expect((await syncing.registry()).byName).toEqual({ demo: restored.projectId })
+  markPendingSync(storage, 'demo')
+  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"after-restore"')
+  await syncPendingProjectToStore(storage, 'demo', syncing)
+  expect(await reconcileStoreToCache(storage, restoring)).toMatchObject({ failed: [], conflicts: [] })
+  expect((await restoring.load(restored.projectId))?.state.branch).toBe('after-restore')
+  expect(await restoring.list()).toHaveLength(1)
+})
+
+test('Astra B2: atomic saves reject a competing UUID and retain concurrent distinct registry entries', async () => {
+  const backend = new MemoryBackend()
+  const left = new ProjectStoreImpl(backend)
+  const right = new ProjectStoreImpl(backend)
+  const storage = new MemoryStorage()
+  seedV1(storage, 'demo')
+  const snapshot = collectProjectSnapshot(storage, 'demo', 'blank')
+  const a = recordFromV1(snapshot, '00000000-0000-4000-8000-000000000001')
+  const b = recordFromV1(snapshot, '00000000-0000-4000-8000-000000000002')
+  const other = { ...a, name: 'unrelated', projectId: '00000000-0000-4000-8000-000000000003' }
+  const outcomes = await Promise.allSettled([left.save(a), right.save(b), right.save(other)])
+  expect(outcomes.slice(0, 2).filter((item) => item.status === 'fulfilled')).toHaveLength(1)
+  expect(outcomes[2].status).toBe('fulfilled')
+  const registry = (await right.registry()).byName
+  expect(registry.unrelated).toBe(other.projectId)
+  expect((await right.list()).filter(({ name }) => name === 'demo').map(({ projectId }) => projectId)).toEqual([registry.demo])
+})
 
 test('A1.3 fresh blank and clinic v1 records materialize valid defaults', () => {
   for (const template of ['blank', 'clinic']) {
@@ -731,6 +775,69 @@ test.each([false, true])('Astra A3: automatic repair preserves another projectâ€
   expect(storage.getItem(global)).toBe('[{"key":"SITE","value":"old"}]')
 })
 
+test('Astra B3: restore accepts newer evidence for the identical run and is then idempotent', async () => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  const handoff = buildHandoff(approvedIntentInput)
+  const { project, template } = approvedIntentInput
+  seedV1(storage, project)
+  const set = (base: string, value: unknown) => storage.setItem(`studio-v1:${projectKey(base, project)}`, JSON.stringify(value))
+  set('tasks', [false])
+  set('imported-result', null)
+  set('handoff-run', { ...exportedRunRecordOf(handoff), exportGeneration: 1 })
+  const before = await syncProjectToStore(storage, project, template, store)
+  const backup = await store.export(before.projectId, 'private-backup')
+  const result = { ...resultForHandoff(handoff), importedAt: handoff.exportedAt }
+  backup.state['imported-result'] = result
+  backup.state.tasks = [true]
+  expect((await importV2CrossStore(storage, store, backup)).status).toBe('overlap')
+  expect((await importV2CrossStore(storage, store, backup, 'replace')).status).toBe('imported')
+  expect((await importV2CrossStore(storage, store, backup)).status).toBe('already-restored')
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
+  const cache = recordFromV1(collectProjectSnapshot(storage, project, template), before.projectId)
+  for (const state of [cache.state, (await store.load(before.projectId))!.state]) {
+    expect(state['imported-result']).toEqual(result)
+    expect(state.tasks).toEqual([true])
+  }
+})
+
+test.each(['no-run', 'wrong-repo', 'older-run', 'successor'] as const)('Astra B4: first-export hold is restored independently of history (%s)', async (mode) => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  const { project, template } = approvedIntentInput
+  seedV1(storage, project)
+  const handoff = buildHandoff({ ...approvedIntentInput, repositoryId: 'repo-target' })
+  const hold = {
+    attemptId: 'run-00000000-0000-4000-8000-000000000041',
+    ctxId: handoff.ctxId, specDigest: handoff.run.specDigest, repositoryId: 'repo-target', exportGeneration: 2,
+  }
+  const established = await syncProjectToStore(storage, project, template, store)
+  const backup = await store.export(established.projectId, 'private-backup')
+  storage.setItem(`studio-v1:${projectKey('handoff-write-holds', project)}`, JSON.stringify([hold]))
+  markPendingSync(storage, project)
+  if (mode !== 'no-run') {
+    backup.state['handoff-run'] = {
+      ...exportedRunRecordOf(handoff),
+      repositoryId: mode === 'wrong-repo' ? 'repo-other' : hold.repositoryId,
+      exportGeneration: mode === 'older-run' ? 1 : 3,
+    }
+  }
+  await importV2CrossStore(storage, store, backup, 'replace')
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
+  const record = (await store.load(established.projectId))!
+  const cache = recordFromV1(collectProjectSnapshot(storage, project, template), established.projectId)
+  const expected = mode === 'successor' ? [] : [hold]
+  expect(record.state['handoff-write-holds']).toEqual(expected)
+  expect(cache.state['handoff-write-holds']).toEqual(expected)
+  // Re-importing the pre-attempt backup after a qualifying export must
+  // not bring back the hold, even if a historical copy contains it.
+  if (mode === 'successor') {
+    backup.state['handoff-write-holds'] = [hold]
+    await importV2CrossStore(storage, store, backup, 'replace')
+    expect((await store.load(established.projectId))?.state['handoff-write-holds']).toEqual([])
+  }
+})
+
 test('already-restored requires template + globals identical too', async () => {
   const storage = new MemoryStorage()
   seedV1(storage, 'demo')
@@ -859,7 +966,7 @@ test('IDB rollback failure is reported as partial commit, then boot reconcile re
   const flaky = {
     get: (s: never, k: string) => backend.get(s, k),
     all: (s: never) => backend.all(s),
-    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    putMany: async (...args: Parameters<MemoryBackend['putMany']>) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(...args) },
     deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
   }
   const store = new ProjectStoreImpl(flaky as never)
@@ -881,6 +988,43 @@ test('IDB rollback failure is reported as partial commit, then boot reconcile re
   const report = await reconcileStoreToCache(storage, store)
   expect(report.hydrated).toEqual(['demo'])
   expect(JSON.parse(storage.getItem(`studio-v1:${projectKey('branch', 'demo')}`)!)).toBe('other')
+})
+
+test('Astra B1: partial private import backfills missing globals and retains them after next edit and reopen', async () => {
+  const storage = new MarkerFailStorage()
+  const backend = new MemoryBackend()
+  let failWrites = false
+  const store = new ProjectStoreImpl({
+    get: backend.get.bind(backend),
+    all: backend.all.bind(backend),
+    putMany: (...args) => backend.putMany(...args),
+    deleteMany: (entries) => failWrites ? Promise.reject(new Error('IDB rollback failed')) : backend.deleteMany(entries),
+  })
+  const source = new MemoryStorage()
+  seedV1(source, 'demo')
+  source.setItem('studio-v1:tech-stack', '["Custom stack"]')
+  const record = recordFromV1(collectProjectSnapshot(source, 'demo', 'blank'))
+  const snapshot = await store.exportRecord(record, 'private-backup')
+  storage.failMarker = true
+  storage.onMarkerFail = () => { failWrites = true }
+  await expect(importV2CrossStore(storage, store, snapshot)).rejects.toThrow(/partially committed/)
+  expect(storage.length).toBe(0)
+  expect((await store.load(record.projectId))?.globals).toEqual(record.globals)
+  storage.failMarker = false
+  failWrites = false
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: ['demo'], failed: [] })
+  for (const [key, value] of Object.entries(record.globals))
+    expect(JSON.parse(storage.getItem(`studio-v1:${key}`)!)).toEqual(value)
+  // A cache entry missing again before the next save is not deletion.
+  storage.removeItem('studio-v1:tech-stack')
+  markPendingSync(storage, 'demo')
+  storage.setItem(`studio-v1:${projectKey('stage-v2', 'demo')}`, '4')
+  const synced = await syncProjectToStore(storage, 'demo', 'blank', store)
+  expect(synced.globals).toEqual(record.globals)
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: ['demo'], failed: [] })
+  expect(JSON.parse(storage.getItem('studio-v1:tech-stack')!)).toEqual(['Custom stack'])
+  expect((await store.load(record.projectId))?.globals).toEqual(record.globals)
+  expect((await store.load(record.projectId))?.state['stage-v2']).toBe(4)
 })
 
 test('pending edit inside debounce: reload commits cache -> IDB, hydration does not overwrite', async () => {
@@ -911,7 +1055,7 @@ test('pending edit commit failure keeps cache + intent; next boot recovers', asy
   const flaky = {
     get: (s: never, k: string) => backend.get(s, k),
     all: (s: never) => backend.all(s),
-    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB quota'); return backend.putMany(e) },
+    putMany: async (...args: Parameters<MemoryBackend['putMany']>) => { if (failWrites) throw new Error('IDB quota'); return backend.putMany(...args) },
     deleteMany: (e: never[]) => backend.deleteMany(e),
   }
   const store = new ProjectStoreImpl(flaky as never)
@@ -960,8 +1104,8 @@ test('old pending intent + partial import: boot keeps both versions, IDB import 
   seedV1(storage, 'demo')
   const backend = new class extends MemoryBackend {
     onCommit: (() => void) | undefined
-    override async putMany(entries: Parameters<MemoryBackend['putMany']>[0]) {
-      await super.putMany(entries)
+    override async putMany(...args: Parameters<MemoryBackend['putMany']>) {
+      await super.putMany(...args)
       const hook = this.onCommit
       this.onCommit = undefined
       hook?.()
@@ -971,7 +1115,7 @@ test('old pending intent + partial import: boot keeps both versions, IDB import 
   const flaky = {
     get: (s: never, k: string) => backend.get(s, k),
     all: (s: never) => backend.all(s),
-    putMany: async (e: never[]) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(e) },
+    putMany: async (...args: Parameters<MemoryBackend['putMany']>) => { if (failWrites) throw new Error('IDB write failed'); return backend.putMany(...args) },
     deleteMany: async (e: never[]) => { if (failWrites) throw new Error('IDB delete failed'); return backend.deleteMany(e) },
   }
   const store = new ProjectStoreImpl(flaky as never)
@@ -1024,7 +1168,7 @@ test('intent appearing during in-flight save is kept and rebased, then recovered
     const hooked = {
       get: (s: never, k: string) => backend.get(s, k),
       all: (s: never) => backend.all(s),
-      putMany: async (e: never[]) => { const r = await backend.putMany(e); hook?.(); hook = null; return r },
+      putMany: async (...args: Parameters<MemoryBackend['putMany']>) => { const r = await backend.putMany(...args); hook?.(); hook = null; return r },
       deleteMany: (e: never[]) => backend.deleteMany(e),
     }
     const store = new ProjectStoreImpl(hooked as never)

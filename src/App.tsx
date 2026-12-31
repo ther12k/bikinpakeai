@@ -112,10 +112,9 @@ import {
   importV1CrossStore,
   importV2CrossStore,
   markPendingSync,
-  readPendingSync,
   reconcileStoreToCache,
   serializeSnapshotV2,
-  syncProjectToStore,
+  syncPendingProjectToStore,
   type ExportKind,
 } from './project-store'
 import { ScreenPreview } from './components/ClinicPreview'
@@ -251,14 +250,7 @@ function WorkspaceApp() {
       clearTimeout(timers.get(name))
       timers.set(name, setTimeout(() => {
         timers.delete(name)
-        // A failed batch may have rolled back its entire edit chain.
-        if (!readPendingSync(localStorage, name)) return
-        let template: ProjectTemplate = 'clinic'
-        try {
-          const templates = JSON.parse(localStorage.getItem('studio-v1:project-templates') ?? '{}')
-          template = templates[name] === 'blank' ? 'blank' : 'clinic'
-        } catch { /* default */ }
-        syncProjectToStore(localStorage, name, template).catch(() => {
+        syncPendingProjectToStore(localStorage, name).catch(() => {
           if (!cancelled)
             setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
         })
@@ -903,9 +895,6 @@ function Workspace({
   const toggleTask = (index: number) => {
     const next = !tasks[index]
     const resultKey = resultAttestationKey(currentImportedResult)
-    const agentDone = new Set(
-      (currentImportedResult?.tasks ?? []).filter((t) => t.status === 'done').map((t) => t.id),
-    )
     const update = () => {
       const binding = readAttestationBinding(workspaceIdentity, resultKey, localStorage)
       if (!binding) return false
@@ -913,7 +902,7 @@ function Workspace({
         () => persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
           implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))),
         () => persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
-          mergeTaskSourceToggle(old, binding.ctxId, binding.resultKey, index, next, implementationTaskNames.length, agentDone)),
+          mergeTaskSourceToggle(old, binding.ctxId, binding.resultKey, index, next, implementationTaskNames.length, binding.agentDone)),
       ], [projectKey('tasks', project), projectKey('task-sources', project)])
     }
     void (async () => {

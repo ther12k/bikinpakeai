@@ -1,5 +1,5 @@
 import { canonicalJson, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
-import { applyImportToPersisted, resultAttestationKey, resultRunBindingErrors, type AppliedResult, type ImportedResult, type TaskSourceRecord } from './result-import'
+import { applyImportToPersisted, currentResult, resultAttestationKey, resultRunBindingErrors, resultScopeOf, type AppliedResult, type ImportedResult, type TaskSourceRecord } from './result-import'
 import { specIdentityOf, type ResultV3, type SpecIdentityInput } from './handoff-contract'
 import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialScreens, getStoredSessionState, getUnsavedStoredKeys, persistSharedEvidence, readPersistedValue, type ProjectTemplate } from './model'
 import { acceptanceCriteria, createInitialPlan } from './planning'
@@ -95,8 +95,12 @@ export function readAcceptanceWorkspace(input: WorkspaceIdentityInput, storage: 
 export function readAttestationBinding(input: WorkspaceIdentityInput, resultKey: string | null, storage: Pick<Storage, 'getItem'>) {
   const workspace = readAcceptanceWorkspace(input, storage)
   const result = readPersistedValue<ImportedResult | null>(projectKey('imported-result', input.project), null, storage)
-  if (!workspace || !result || resultAttestationKey(result.value) !== resultKey) return null
-  return { ctxId: workspace.ctxId, resultKey }
+  const history = readPersistedValue<ExportedRunHistory | null>(projectKey('handoff-run', input.project), null, storage)
+  if (!workspace || !result || !history) return null
+  const scope = resultScopeOf(input.project, workspace.boardTasks.map(({ id }) => id), workspace.implementationTasks.length)
+  const effective = currentResult(result.value, workspace.ctxId, history.value, workspace.specDigest, scope)
+  if (resultAttestationKey(effective) !== resultKey) return null
+  return { ctxId: workspace.ctxId, resultKey, agentDone: new Set(effective?.tasks.filter((task) => task.status === 'done').map(({ id }) => id)) }
 }
 
 /** Called while holding the evidence lock, with the validated persisted
