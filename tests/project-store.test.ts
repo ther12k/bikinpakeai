@@ -194,6 +194,53 @@ test('R15 F3: established V1 restore and reopen keep the newer binding and depen
   await checkBothStores()
 })
 
+test.each(['v1-unmapped', 'v2-idempotent', 'v2-overlap', 'v2-skip', 'v2-replace'] as const)(
+  'Astra A1: %s restore leaves the pending successor current through reopen', async (mode) => {
+    const storage = new MemoryStorage()
+    const store = newStore()
+    const { project, template } = approvedIntentInput
+    seedV1(storage, project)
+    storage.setItem('studio-v1:project-templates', JSON.stringify({ [project]: template }))
+    const set = (base: string, value: unknown) => storage.setItem(`studio-v1:${projectKey(base, project)}`, JSON.stringify(value))
+    const a = buildHandoff(approvedIntentInput)
+    const b = buildHandoff({ ...approvedIntentInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+    const resultA = { ...resultForHandoff(a), importedAt: a.exportedAt }
+    set('imported-result', resultA)
+    set('handoff-ctx', a.ctxId)
+    set('handoff-run', { ...exportedRunRecordOf(a), exportGeneration: 1 })
+    const v1 = collectProjectSnapshot(storage, project, template)
+    const prior = mode === 'v1-unmapped' ? null : await syncProjectToStore(storage, project, template, store)
+    const v2 = prior ? await store.export(prior.projectId, 'private-backup') : null
+    expect(currentResult(resultA, a.ctxId, exportedRunRecordOf(a), a.run.specDigest)).toEqual(resultA)
+
+    markPendingSync(storage, project)
+    const successor = { ...exportedRunRecordOf(b), exportGeneration: 2 }
+    set('handoff-run', successor)
+    expect(currentResult(resultA, a.ctxId, successor, a.run.specDigest)).toBeNull()
+    if (mode === 'v1-unmapped') {
+      expect((await store.registry()).byName[project]).toBeUndefined()
+      await importV1CrossStore(storage, store, v1)
+    } else {
+      if (!v2) throw new Error('Expected V2 backup')
+      if (mode === 'v2-overlap' || mode === 'v2-replace') v2.state.notes = []
+      const resolution = mode === 'v2-skip' ? 'skip' : mode === 'v2-replace' ? 'replace' : undefined
+      const outcome = await importV2CrossStore(storage, store, v2, resolution)
+      expect(outcome.status).toBe({ 'v2-overlap': 'overlap', 'v2-skip': 'skipped', 'v2-idempotent': 'already-restored', 'v2-replace': 'imported' }[mode])
+      if (mode === 'v2-skip') expect(readPendingSync(storage, project)).not.toBeNull()
+    }
+    expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [], conflicts: [] })
+    const id = (await store.registry()).byName[project]
+    const record = (await store.load(id))!
+    const cache = recordFromV1(collectProjectSnapshot(storage, project, template), id)
+    for (const state of [record.state, cache.state]) {
+      const history = state['handoff-run'] as ExportedRunHistory
+      expect(history).toEqual(successor)
+      expect(currentResult(state['imported-result'] as ImportedResult, a.ctxId, history, a.run.specDigest)).toBeNull()
+    }
+    expect(readPendingSync(storage, project)).toBeNull()
+  },
+)
+
 test('A1.3 fresh blank and clinic v1 records materialize valid defaults', () => {
   for (const template of ['blank', 'clinic']) {
     const snap = { app: SNAPSHOT_APP, schemaVersion: 1 as const, exportedAt: new Date().toISOString(), project: { name: `fresh-${template}`, template }, state: {} }
@@ -636,6 +683,54 @@ test('boot reconcile: IDB primary overwrites stale cache; quota failure reported
   expect(again.hydrated).toEqual([])
 })
 
+test.each(['matching-marker', 'no-marker', 'pending'] as const)('Astra A2: boot leaves schema 99 and newer cache bytes intact (%s)', async (mode) => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  seedV1(storage, 'demo')
+  const beforeRecord = await syncProjectToStore(storage, 'demo', 'blank', store)
+  if (mode === 'no-marker') storage.removeItem(syncMarkerKey('demo'))
+  if (mode === 'pending') markPendingSync(storage, 'demo')
+  storage.setItem(`studio-v1:${projectKey('schema-version', 'demo')}`, '99')
+  storage.setItem(`studio-v1:${projectKey('notes', 'demo')}`, '[{"id":"future","text":"newer schema","time":"now","newField":true}]')
+  const before = storageDump(storage)
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.hydrated).toEqual([])
+  expect(report.recovered).toEqual([])
+  expect(report.failed).toEqual([{ name: 'demo', reason: expect.stringContaining('unsupported schema version 99') }])
+  expect(storageDump(storage)).toEqual(before)
+  expect(await store.load(beforeRecord.projectId)).toEqual(beforeRecord)
+})
+
+test.each([false, true])('Astra A3: automatic repair preserves another project’s newer globals, conflict=%s', async (conflict) => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  seedV1(storage, 'A')
+  const global = 'studio-v1:environment-vars'
+  storage.setItem(global, '[{"key":"SITE","value":"old"}]')
+  const a = await syncProjectToStore(storage, 'A', 'blank', store)
+  seedV1(storage, 'B')
+  const newer = ' [{"key":"SITE","value":"newer"}] '
+  storage.setItem(global, newer)
+  await syncProjectToStore(storage, 'B', 'blank', store)
+  const branch = `studio-v1:${projectKey('branch', 'A')}`
+  storage.setItem(branch, '"cache-edit"')
+  if (conflict) {
+    markPendingSync(storage, 'A')
+    await store.save({ ...a, updatedAt: new Date(Date.now() + 5000).toISOString() })
+  }
+  const report = await reconcileStoreToCache(storage, store)
+  expect(report.failed).toEqual([])
+  expect(report.hydrated).toEqual(conflict ? [] : ['A'])
+  expect(report.conflicts).toEqual(conflict ? ['A (pending edit)'] : [])
+  expect(storage.getItem(branch)).toBe('"main"')
+  expect(storage.getItem(global)).toBe(newer)
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [], hydrated: [], conflicts: [] })
+  expect(storage.getItem(global)).toBe(newer)
+  // Explicit restore may still intentionally replace included globals.
+  await importV2CrossStore(storage, store, await store.export(a.projectId, 'private-backup'), 'replace')
+  expect(storage.getItem(global)).toBe('[{"key":"SITE","value":"old"}]')
+})
+
 test('already-restored requires template + globals identical too', async () => {
   const storage = new MemoryStorage()
   seedV1(storage, 'demo')
@@ -717,7 +812,6 @@ test('R15 F3: silent cache write mismatch rolls back V1 and refuses V2 already-r
 
   const stale = new DroppedWriteStorage()
   stale.dropBranch = '"main"'
-  markPendingSync(stale, 'demo')
   const staleBefore = storageDump(stale)
   const snapshot = await store.export(prior.projectId, 'private-backup')
   expect((await store.import(snapshot)).status).toBe('already-restored')
@@ -864,7 +958,15 @@ test('sync marker write failure keeps pending intent; boot recovers instead of h
 test('old pending intent + partial import: boot keeps both versions, IDB import not overwritten', async () => {
   const storage = new MarkerFailStorage()
   seedV1(storage, 'demo')
-  const backend = new MemoryBackend()
+  const backend = new class extends MemoryBackend {
+    onCommit: (() => void) | undefined
+    override async putMany(entries: Parameters<MemoryBackend['putMany']>[0]) {
+      await super.putMany(entries)
+      const hook = this.onCommit
+      this.onCommit = undefined
+      hook?.()
+    }
+  }()
   let failWrites = false
   const flaky = {
     get: (s: never, k: string) => backend.get(s, k),
@@ -877,14 +979,15 @@ test('old pending intent + partial import: boot keeps both versions, IDB import 
   await syncProjectToStore(storage, 'demo', 'blank', store)
   const [summary] = await store.list()
   const snap = await store.export(summary.projectId, 'private-backup')
-  // pending edit diverged from the synced revision
-  storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
-  storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
-  markPendingSync(storage, 'demo')
-  // partial import: IDB commits imported record, cache rolls back to pending edit
+  // A pending edit races the restore after preflight. Capture it against
+  // the old marker while the IDB commit lands, then fail the IDB rollback.
+  backend.onCommit = () => {
+    storage.setItem(`studio-v1:${projectKey('branch', 'demo')}`, '"pending-edit"')
+    storage.setItem(`studio-v1:${projectKey('branches', 'demo')}`, '["pending-edit"]')
+    markPendingSync(storage, 'demo')
+    failWrites = true
+  }
   const changed = { ...snap, state: { ...snap.state, branch: 'imported', branches: ['imported'] } }
-  storage.failMarker = true
-  storage.onMarkerFail = () => { failWrites = true }
   await expect(importV2CrossStore(storage, store, changed, 'replace'))
     .rejects.toThrow(/partially committed/)
   expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')
@@ -893,6 +996,7 @@ test('old pending intent + partial import: boot keeps both versions, IDB import 
   storage.failMarker = false
   failWrites = false
   const report = await reconcileStoreToCache(storage, store)
+  expect(report.failed).toEqual([])
   expect(report.conflicts).toEqual(['demo (pending edit)'])
   expect(report.recovered).toEqual([])
   expect((await store.load(summary.projectId))!.state['branch']).toBe('imported')

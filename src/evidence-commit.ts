@@ -1,9 +1,9 @@
 import { canonicalJson, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
-import { resultRunBindingErrors, type ImportedResult } from './result-import'
+import { applyImportToPersisted, resultAttestationKey, resultRunBindingErrors, type AppliedResult, type ImportedResult, type TaskSourceRecord } from './result-import'
 import { specIdentityOf, type ResultV3, type SpecIdentityInput } from './handoff-contract'
-import { createInitialDesignSettings, createInitialScreens, readPersistedValue, type ProjectTemplate } from './model'
+import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialScreens, getStoredSessionState, getUnsavedStoredKeys, persistSharedEvidence, readPersistedValue, type ProjectTemplate } from './model'
 import { acceptanceCriteria, createInitialPlan } from './planning'
-import { SCHEMA_VERSION, SNAPSHOT_APP, SnapshotError, assertStoredSchemaVersion, storedProjectStateKeys, type ProjectSnapshot, type StorageLike } from './project-snapshot'
+import { SCHEMA_VERSION, SNAPSHOT_APP, SnapshotError, assertStoredSchemaVersion, isProjectKey, storedProjectStateKeys, type ProjectSnapshot, type StorageLike } from './project-snapshot'
 import { projectKey } from './storage-keys'
 
 export function preflightAttestationUpdate(input: {
@@ -46,17 +46,18 @@ function readPersistedTemplate(project: string, storage: Pick<Storage, 'getItem'
 }
 
 type SpecIdentity = ReturnType<typeof specIdentityOf>
-
-/** One persisted read for both capture and locked revalidation. Require the
- * identity the operator saw, but retain the full persisted inputs too so
- * changes outside the handoff hashes invalidate a queued preview. */
-export function readAcceptanceWorkspace(input: {
+type WorkspaceIdentityInput = {
   project: string
   renderedSpec: SpecIdentity
   implementationTasks: SpecIdentityInput['implementationTasks']
   defaultAgent: string
   defaultStack: string[]
-}, storage: Pick<Storage, 'getItem'>) {
+}
+
+/** One persisted read for both capture and locked revalidation. Require the
+ * identity the operator saw, but retain the full persisted inputs too so
+ * changes outside the handoff hashes invalidate a queued preview. */
+export function readAcceptanceWorkspace(input: WorkspaceIdentityInput, storage: Pick<Storage, 'getItem'>) {
   const { project, renderedSpec, implementationTasks } = input
   const template = readPersistedTemplate(project, storage)
   if (!template) return null
@@ -89,7 +90,46 @@ export function readAcceptanceWorkspace(input: {
   }
 }
 
-/** Compare exactly the render fields the backup overlays, using the same
+/** Both attestation handlers call this inside the lock, using the identity
+ * from the render where the operator toggled the control. */
+export function readAttestationBinding(input: WorkspaceIdentityInput, resultKey: string | null, storage: Pick<Storage, 'getItem'>) {
+  const workspace = readAcceptanceWorkspace(input, storage)
+  const result = readPersistedValue<ImportedResult | null>(projectKey('imported-result', input.project), null, storage)
+  if (!workspace || !result || resultAttestationKey(result.value) !== resultKey) return null
+  return { ctxId: workspace.ctxId, resultKey }
+}
+
+/** Called while holding the evidence lock, with the validated persisted
+ * revision. Review markers commit or roll back with the accepted evidence. */
+export function commitAcceptedResult(input: {
+  project: string
+  applied: AppliedResult
+  persisted: { tasks: boolean[]; sources: TaskSourceRecord | null; stale: number[] }
+  initialTasks: boolean[]
+  initialSources: TaskSourceRecord
+}, storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): boolean {
+  const { project, applied, persisted, initialTasks, initialSources } = input
+  const merged = applyImportToPersisted({
+    persistedTasks: persisted.tasks,
+    persistedRecord: persisted.sources,
+    result: applied.result,
+    taskStatuses: applied.taskStatuses,
+    count: applied.implementation.length,
+  })
+  const tasks = projectKey('tasks', project)
+  const sources = projectKey('task-sources', project)
+  const result = projectKey('imported-result', project)
+  const stale = projectKey('plan-stage-review', project)
+  const nextStale = persisted.stale.filter((stage) => stage !== 3 && stage !== 4)
+  return commitSharedEvidenceBatch([
+    () => persistSharedEvidence(tasks, initialTasks, merged.tasks, storage),
+    () => persistSharedEvidence(sources, initialSources, merged.record, storage),
+    () => persistSharedEvidence(result, null, applied.result, storage),
+    () => nextStale.length === persisted.stale.length || persistSharedEvidence(stale, [], nextStale, storage),
+  ], [tasks, sources, result, stale], storage)
+}
+
+/** Compare exactly the render fields checked for drift, using the same
  * missing-entry defaults as the workspace. All other fields are read
  * directly from durable storage, never from a component's session cache. */
 export function composeCoherentBackup(
@@ -98,7 +138,17 @@ export function composeCoherentBackup(
   renderedTemplate: ProjectTemplate,
   rendered: ReadonlyArray<readonly [base: string, value: unknown, initial: unknown]>,
   defaults: Readonly<Record<string, unknown>>,
+  kind: 'private-backup' | 'shareable' = 'private-backup',
 ): ProjectSnapshot {
+  if (kind === 'private-backup') {
+    const session = getStoredSessionState()
+    for (const key of getUnsavedStoredKeys()) {
+      if (!isProjectKey(key, project)) continue
+      const persisted = readPersistedValue(key, undefined, storage)
+      if (!persisted || persisted.value === undefined || canonicalJson(persisted.value) !== canonicalJson(session[key]))
+        throw new SnapshotError('This workspace has unsaved edits. Free browser storage space and retry saving the edits before exporting a private backup. Keep this tab open until they are saved.')
+    }
+  }
   const changed = () => new SnapshotError('Workspace changed in another tab. Reload before exporting so the workspace and evidence stay coherent.')
   const template = readPersistedTemplate(project, storage)
   if (!template || template !== renderedTemplate) throw changed()

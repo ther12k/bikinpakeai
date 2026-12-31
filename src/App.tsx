@@ -93,11 +93,11 @@ import {
 import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
 import { writeClipboardText } from './clipboard'
 import { parseProjectKey, projectKey, storedWriteProject } from './storage-keys'
-import { applyImportToPersisted, applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, composeCoherentBackup, normalizePlanIdentity, preflightAttestationUpdate, readAcceptanceWorkspace, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
+import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
 import {
   assertStoredSchemaVersion,
   migrateStoredProject,
@@ -233,7 +233,7 @@ function WorkspaceApp() {
       if (!name) return
       if (phase === 'persist-failed') {
         if (!cancelled)
-          setStoreNotice('An edit could not be written to browser storage (it may be full). Backups only include saved data; free space and retry the edit.')
+          setStoreNotice('An edit could not be written to browser storage (it may be full). Keep this tab open, free space, and retry the edit before exporting a private backup.')
         return
       }
       // Durable pending intent first, synchronously (the setter
@@ -245,7 +245,7 @@ function WorkspaceApp() {
         markPendingSync(localStorage, name)
       } catch (error) {
         if (!cancelled)
-          setStoreNotice('Could not journal a pending edit (storage may be full). The edit was not saved and will not appear in backups; free space and retry.')
+          setStoreNotice('Could not journal a pending edit (storage may be full). The edit was not saved. Keep this tab open, free space, and retry the edit before exporting a private backup.')
         throw error
       }
       clearTimeout(timers.get(name))
@@ -281,7 +281,7 @@ function WorkspaceApp() {
         if (reconciled.conflicts.length)
           notices.push(`Pending edit(s) conflicted with a newer project store version; kept both — pending copy saved as ${reconciled.conflicts.join(', ')}.`)
         if (reconciled.failed.length)
-          notices.push(`Project store could not write the local cache for ${reconciled.failed.map((f) => f.name).join(', ')} (storage may be full); data is safe in IndexedDB and will retry next open.`)
+          notices.push(`Project store could not reconcile: ${reconciled.failed.map(({ name, reason }) => `${name}: ${reason}`).join('; ')}`)
         if (envReview)
           notices.push('Restored environment values are flagged for review before use.')
         if (notices.length) setStoreNotice(notices.join(' '))
@@ -846,11 +846,12 @@ function Workspace({
   })
   const acceptanceRevisions = useRef(new WeakMap<AppliedResult, AcceptanceRevision>())
   const acceptanceDrift = 'Workspace changed in another tab or could not be read. Reload before importing a result.'
+  const workspaceIdentity = {
+    project, renderedSpec: currentSpec, implementationTasks: implementationSpec,
+    defaultAgent: initialAgent, defaultStack: initialStack,
+  }
   const readResultRevision = () => {
-    const workspace = readAcceptanceWorkspace({
-      project, renderedSpec: renderedSpecRef.current, implementationTasks: implementationSpec,
-      defaultAgent: initialAgent, defaultStack: initialStack,
-    }, localStorage)
+    const workspace = readAcceptanceWorkspace({ ...workspaceIdentity, renderedSpec: renderedSpecRef.current }, localStorage)
     const tasks = readPersistedValue(projectKey('tasks', project), initialTasks)
     const sources = readPersistedValue<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)
     const result = readPersistedValue<ImportedResult | null>(projectKey('imported-result', project), null)
@@ -887,23 +888,11 @@ function Workspace({
         persistedHistory: latestRun.value,
       })
       if (!stillCurrent) return false
-      const merged = applyImportToPersisted({
-        persistedTasks: actual.workspace.tasks,
-        persistedRecord: actual.workspace.sources,
-        result: applied.result,
-        taskStatuses: applied.taskStatuses,
-        count: applied.implementation.length,
-      })
-      return persistSharedEvidenceBatch([
-        () => persistSharedEvidence(projectKey('tasks', project), initialTasks, merged.tasks),
-        () => persistSharedEvidence(projectKey('task-sources', project), initialTaskSources, merged.record),
-        () => persistSharedEvidence(projectKey('imported-result', project), null, applied.result),
-      ], [projectKey('tasks', project), projectKey('task-sources', project), projectKey('imported-result', project)])
+      return commitAcceptedResult({ project, applied, persisted: actual.workspace, initialTasks, initialSources: initialTaskSources }, localStorage)
     }
     const saved = await withEvidenceLock(project, update)
     if (!saved) { notify('Imported result could not be saved.'); return false }
     setSimulatedImplCount(0)
-    setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
     return true
   }
   // Cross-tab attestation toggles are locked persisted
@@ -918,35 +907,31 @@ function Workspace({
       (currentImportedResult?.tasks ?? []).filter((t) => t.status === 'done').map((t) => t.id),
     )
     const update = () => {
-      const latest = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
-      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
-      const persistedBranch = readPersistedValue<string>(projectKey('branch', project), 'main')
-      if (!latest || resultAttestationKey(latest.value) !== resultKey || !persistedPlan || !persistedBranch || canonicalJson(normalizePlanIdentity(persistedPlan.value, { criteria: isSample ? [...acceptanceCriteria] : [] })) !== canonicalJson(normalizePlanIdentity(plan, { criteria: isSample ? [...acceptanceCriteria] : [] })) || persistedBranch.value !== branch) return false
+      const binding = readAttestationBinding(workspaceIdentity, resultKey, localStorage)
+      if (!binding) return false
       return persistSharedEvidenceBatch([
-      () => persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
-        implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))),
-      () => persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
-        mergeTaskSourceToggle(old, currentCtxId, resultKey, index, next, implementationTaskNames.length, agentDone)),
+        () => persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
+          implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))),
+        () => persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
+          mergeTaskSourceToggle(old, binding.ctxId, binding.resultKey, index, next, implementationTaskNames.length, agentDone)),
       ], [projectKey('tasks', project), projectKey('task-sources', project)])
     }
     void (async () => {
-      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      const saved = await withEvidenceLock(project, update)
       if (!saved) notify('Task attestation could not be saved.')
     })()
   }
   const attestRequiredCheck = (id: RequiredCheckId, attested: boolean) => {
     const resultKey = resultAttestationKey(currentImportedResult)
     const update = () => {
-      const latest = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
-      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
-      const persistedBranch = readPersistedValue<string>(projectKey('branch', project), 'main')
-      if (!latest || resultAttestationKey(latest.value) !== resultKey || !persistedPlan || !persistedBranch || canonicalJson(normalizePlanIdentity(persistedPlan.value, { criteria: isSample ? [...acceptanceCriteria] : [] })) !== canonicalJson(normalizePlanIdentity(plan, { criteria: isSample ? [...acceptanceCriteria] : [] })) || persistedBranch.value !== branch) return false
+      const binding = readAttestationBinding(workspaceIdentity, resultKey, localStorage)
+      if (!binding) return false
       return persistSharedEvidence<ManualCheckAttestationRecord | null>(
         projectKey('manual-check-attestations', project), null, (old) =>
-          mergeManualCheckAttestation(old, currentCtxId, resultKey, id, attested))
+          mergeManualCheckAttestation(old, binding.ctxId, binding.resultKey, id, attested))
     }
     void (async () => {
-      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+      const saved = await withEvidenceLock(project, update)
       if (!saved) notify('Check attestation could not be saved.')
     })()
   }
@@ -1133,7 +1118,7 @@ function Workspace({
           [preflightKey]: {},
           'coding-agent': initialAgent,
           'tech-stack': initialStack,
-        })
+        }, kind)
         const store = getBrowserStore()
         const registry = await store.registry()
         const record = recordFromV1(snapshot, registry.byName[project])

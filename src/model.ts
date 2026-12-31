@@ -130,9 +130,16 @@ const sessionStore = new Map<string, unknown>()
 const storedSubscribers = new Map<string, Set<() => void>>()
 const sharedStoredRaw = new Map<string, string | null>()
 const unsavedSharedKeys = new Set<string>()
+// Ordinary child settings also keep a session value on write failure.
+// Track failures, not all session values (many are just unedited defaults).
+const unsavedSessionKeys = new Set<string>()
+
+export function getUnsavedStoredKeys(): string[] {
+  return [...new Set([...unsavedSessionKeys, ...unsavedSharedKeys])]
+}
 const sharedEvidenceBases = new Set([
   'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases', 'preflight', 'approved-v2',
-  'tasks', 'task-sources', 'manual-check-attestations',
+  'tasks', 'task-sources', 'manual-check-attestations', 'plan-stage-review',
 ])
 const sharedEvidenceBase = (key: string) => {
   const base = parseProjectKey(key)?.base
@@ -157,6 +164,7 @@ export function clearStoredSessionState(): void {
   sessionStore.clear()
   sharedStoredRaw.clear()
   unsavedSharedKeys.clear()
+  unsavedSessionKeys.clear()
 }
 
 /**
@@ -340,6 +348,7 @@ export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: st
     value: sessionStore.get(key),
     raw: sharedStoredRaw.get(key),
     unsaved: unsavedSharedKeys.has(key),
+    unsavedSession: unsavedSessionKeys.has(key),
   }))
   try {
     for (const key of keys) {
@@ -369,13 +378,15 @@ export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: st
       try { storage.setItem(key, raw) } catch { /* verified below */ }
     }
     const restored = [...before].every(([key, raw]) => matches(key, raw))
-    for (const { key, hasValue, value, raw, unsaved } of sessionBefore) {
+    for (const { key, hasValue, value, raw, unsaved, unsavedSession } of sessionBefore) {
       if (hasValue) sessionStore.set(key, value)
       else sessionStore.delete(key)
       if (restored && raw !== undefined) sharedStoredRaw.set(key, raw)
       else sharedStoredRaw.delete(key)
       if (!restored || unsaved) unsavedSharedKeys.add(key)
       else unsavedSharedKeys.delete(key)
+      if (unsavedSession) unsavedSessionKeys.add(key)
+      else unsavedSessionKeys.delete(key)
     }
     for (const key of keys) storedSubscribers.get(key)?.forEach((notify) => notify())
     return false
@@ -387,14 +398,14 @@ export function persistSharedEvidenceBatch(writes: Array<() => boolean>, keys: s
   return commitSharedEvidenceBatch(writes, keys, localStorage)
 }
 
-export function persistSharedEvidence<T>(key: string, initial: T, update: SetStateAction<T>): boolean {
-  const previous = readSharedEvidence(key, initial)
+export function persistSharedEvidence<T>(key: string, initial: T, update: SetStateAction<T>, storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = localStorage): boolean {
+  const previous = readSharedEvidence(key, initial, storage)
   if (!previous) return false
   const next = typeof update === 'function' ? (update as (value: T) => T)(previous.value) : update
   if (Object.is(previous.value, next)) return true
   return createStoredSetter(key, { current: previous.value }, () => {
     storedSubscribers.get(key)?.forEach((notify) => notify())
-  }, () => localStorage, true)(() => next)
+  }, () => storage, true)(() => next)
 }
 
 export function useStored<T>(key: string, initial: T) {
@@ -474,6 +485,8 @@ export function createStoredSetter<T>(
     if (durableOnly && !persisted) return false
     latest.current = next
     sessionStore.set(key, next)
+    if (persisted) unsavedSessionKeys.delete(key)
+    else unsavedSessionKeys.add(key)
     if (shared) {
       sharedStoredRaw.delete(key)
       if (persisted) unsavedSharedKeys.delete(key)

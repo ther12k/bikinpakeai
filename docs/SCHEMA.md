@@ -154,13 +154,14 @@ If a write fails mid-import (e.g. storage quota), rollback deletes every
 touched key before restoring the old values, verifies each restored
 entry, and reports honestly if restoration is incomplete.
 
-Export composes the snapshot from active in-memory state overlaid on
-persisted entries, because `useStored` swallows storage write failures —
-re-reading storage alone could silently export stale data. Every
-`useStored` key registers its latest value in a shared session store
-(`src/model.ts`), so child-component state (tech-stack, environment-vars,
-coding-agent, chat, diagrams) exports its newest value too. The exact
-file text is validated with the import parser before download, including
+Export reads saved browser state under the workspace evidence lock. It
+refuses when the rendered workspace fields it checks have drifted or when
+persisted data cannot be read. A private backup also refuses if an included
+edit is still only in memory after a failed write, including child and global
+settings such as environment variables. Keep the tab open, free browser
+storage space, and retry the edit before backing up; reloading would discard
+the unsaved session value. The exact file text is validated with the import
+parser before download, including
 the 5 MiB byte limit on the final indented UTF-8 JSON — export never
 reports success for a file that cannot be re-imported.
 The stored schema version is checked before the workspace renders and

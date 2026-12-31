@@ -163,7 +163,7 @@ function canonicalStateKey(key: string, project: string): string | null {
   return isValidBase(base) ? projectKey(base, project) : null
 }
 
-function isProjectKey(key: string, project: string): boolean {
+export function isProjectKey(key: string, project: string): boolean {
   return canonicalStateKey(key, project) !== null
 }
 
