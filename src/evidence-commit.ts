@@ -19,13 +19,9 @@ export function preflightAttestationUpdate(input: {
 export function resultIdentityStillCurrent(input: {
   appliedResult: unknown
   persistedRun: unknown
-  renderedRun: unknown
-  persistedCtx: string
-  renderedExportCtx: string
   isValidForIdentity: (result: unknown, persistedRun: unknown) => boolean
 }): boolean {
-  // handoff-ctx is the last exported ctx marker, not the computed current
-  // spec ctx. Compare persisted/rendered values only within that domain;
-  // validate the applied result separately against current spec/run/scope.
-  return canonicalJson(input.persistedRun) === canonicalJson(input.renderedRun) && input.persistedCtx === input.renderedExportCtx && input.isValidForIdentity(input.appliedResult, input.persistedRun)
+  // Rendered snapshots can lag same-tab durable writes. The authoritative
+  // decision is whether this result still validates against persisted identity.
+  return input.isValidForIdentity(input.appliedResult, input.persistedRun)
 }

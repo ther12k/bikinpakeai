@@ -865,9 +865,6 @@ function Workspace({
       const stillCurrent = resultIdentityStillCurrent({
         appliedResult: applied.result,
         persistedRun: latestRun.value,
-        renderedRun: handoffRun,
-        persistedCtx: latestCtx.value,
-        renderedExportCtx: handoffCtx,
         isValidForIdentity: (result, run) => Boolean(currentResult(
           result as ImportedResult,
           currentCtxId,
