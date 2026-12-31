@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import {
   MemoryBackend,
   ProjectStoreImpl,
+  SNAPSHOT_APP,
   cleanupV1Source,
   importV1CrossStore,
   importV2CrossStore,
@@ -18,6 +19,7 @@ import {
   syncProjectToStore,
   type ProjectRecord,
 } from '../src/project-store'
+import { SNAPSHOT_APP } from '../src/project-snapshot'
 import {
   collectProjectSnapshot,
   serializeProjectSnapshot,
@@ -102,10 +104,45 @@ test('A1: restoring an older backup preserves newer supersession binding; fresh 
   const existing = { ...incoming, updatedAt: '2027-01-01', state: { ...incoming.state, 'handoff-run': { runId: 'run-new', createdAt: '2027-01-01T00:00:00Z' }, 'imported-result': { id: 'new-result' }, 'handoff-ctx': 'ctx-new' } }
   expect(preserveNewerEvidence(existing, incoming).state).toMatchObject({ 'handoff-run': { runId: 'run-new' }, 'imported-result': { id: 'new-result' }, 'handoff-ctx': 'ctx-new' })
   const actuallyNewerBackup = { ...incoming, state: { ...incoming.state, 'handoff-run': { runId: 'run-backup-new', createdAt: '2028-01-01T00:00:00Z' } } }
-  expect(preserveNewerEvidence(existing, actuallyNewerBackup).state['handoff-run']).toEqual({ runId: 'run-backup-new', createdAt: '2028-01-01T00:00:00Z' })
+  expect(preserveNewerEvidence(existing, actuallyNewerBackup).state['handoff-run']).toMatchObject({ runId: 'run-new' })
   const ambiguousBackup = { ...incoming, state: { ...incoming.state, 'handoff-run': { runId: 'run-ambiguous' } } }
   expect(preserveNewerEvidence(existing, ambiguousBackup).state['handoff-run']).toEqual(existing.state['handoff-run'])
   expect(preserveNewerEvidence(null, incoming)).toEqual(incoming)
+})
+
+test('A1 exportRecord is read-only and reconciliation keeps authoritative successor', async () => {
+  const store = newStore()
+  const record = { projectId: '00000000-0000-4000-8000-000000000001', name: 'demo', template: 'blank', schemaVersion: 2 as const, createdAt: '2026-01-01', updatedAt: '2026-01-01', globals: {}, state: { 'stage-v2': 0, 'approved-v2': [], 'product-plan': { overview: '', requirements: [], flows: [], scope: [], criteria: [] }, 'task-board': [], 'task-plan-version': '', 'plan-stage-review': [], screens: [], screen: '', design: { accent: '#7250d5', typography: 'Modern', headline: '' }, branches: ['main'], branch: 'main', 'branch-snapshots': {}, notes: [], tasks: [false], tests: [], 'test-fix': false, environment: 'Production', releases: [], preflight: {}, published: false, 'handoff-run': { runId: 'run-00000000-0000-4000-8000-000000000001', ctxId: 'ctx-1234abcd', specDigest: 'sha256:' + 'a'.repeat(64), handoffDigest: 'sha256:' + 'b'.repeat(64), baseCommit: null, exportGeneration: 1 } } }
+  await store.save(record)
+  const before = await store.load(record.projectId)
+  const exported = await store.exportRecord({ ...record, state: { ...record.state, tasks: [true] } }, 'private-backup')
+  expect(exported.state.tasks).toEqual([true])
+  expect((await store.load(record.projectId))?.state.tasks).toEqual(before?.state.tasks)
+  const successor = { ...record, state: { ...record.state, tasks: [true], 'handoff-run': { runId: 'run-00000000-0000-4000-8000-000000000002', ctxId: 'ctx-1234abcd', specDigest: 'sha256:' + 'a'.repeat(64), handoffDigest: 'sha256:' + 'c'.repeat(64), baseCommit: null, exportGeneration: 2 } } }
+  await store.save(successor)
+  expect((await store.load(record.projectId))?.state['handoff-run']).toMatchObject({ runId: 'run-00000000-0000-4000-8000-000000000002', exportGeneration: 2 })
+})
+
+test('A1.2 restore reconciles per-spec generations; ignores missing/misleading timestamps and V1/name identity', () => {
+  const existing: ProjectRecord = { projectId: 'dest', name: 'demo', template: 'blank', schemaVersion: 2, createdAt: '2020-01-01', updatedAt: '2020-01-01', globals: {}, state: { 'handoff-run': { runId: 'B', ctxId: 'ctx', specDigest: 'spec', exportGeneration: 4, createdAt: '2020-01-01', priorSpecs: [{ runId: 'C', ctxId: 'other', specDigest: 'other', exportGeneration: 2 }] }, 'imported-result': { id: 'result-B' }, tasks: [true] } }
+  const noBinding: ProjectRecord = { ...existing, projectId: 'incoming', state: { tasks: [false], 'handoff-run': null } }
+  const restored = preserveNewerEvidence(existing, noBinding)
+  expect(restored.state['handoff-run']).toMatchObject({ runId: 'B', exportGeneration: 4 })
+  expect(restored.state['imported-result']).toEqual({ id: 'result-B' })
+  expect(restored.state.tasks).toEqual([true])
+  const future = { ...noBinding, state: { ...noBinding.state, 'handoff-run': { runId: 'A', ctxId: 'ctx', specDigest: 'spec', exportGeneration: 1, createdAt: '2999-01-01' } } }
+  expect(preserveNewerEvidence(existing, future).state['handoff-run']).toMatchObject({ runId: 'B' })
+})
+
+test('A1.3 fresh blank and clinic v1 records materialize valid defaults', () => {
+  for (const template of ['blank', 'clinic']) {
+    const snap = { app: SNAPSHOT_APP, schemaVersion: 1 as const, exportedAt: new Date().toISOString(), project: { name: `fresh-${template}`, template }, state: {} }
+    const record = recordFromV1(snap as any, `id-${template}`)
+    expect(record.state.tasks).toBeDefined()
+    expect(record.state.preflight).toEqual({})
+    expect(record.state.environment).toBe('Production')
+    expect(Array.isArray(record.state.releases)).toBe(true)
+  }
 })
 
 test('migration: v1 projects get UUIDs, state + strict pin preserved, v1 retained, idempotent', async () => {

@@ -37,6 +37,7 @@ import {
 import { useStored } from '../model'
 import type { PreviewProbe } from '../preview-probe'
 import { projectKey } from '../storage-keys'
+import { acceptAndNotify } from '../evidence-commit'
 import {
   githubEvidence,
   validateGithubObservation,
@@ -81,7 +82,7 @@ export type BridgeConnection = {
   isConnected: () => boolean
   /** Bridge-detected result awaiting review; never auto-applied. */
   pendingResult: PendingResult | null
-  acceptPendingResult: () => void
+  acceptPendingResult: () => Promise<boolean>
   dismissPendingResult: () => void
   /** Bridge-observed diff of the pending/imported result's run
    * (base..head for v3, single commit for legacy). */
@@ -253,6 +254,8 @@ export function useBridgeConnection(
   }, [project])
   const probeSeq = useRef(0)
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
+  const pendingResultRef = useRef<PendingResult | null>(null)
+  useEffect(() => { pendingResultRef.current = pendingResult }, [pendingResult])
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
   const [commitDiffError, setCommitDiffError] = useState('')
   const [commitDiffErrorFor, setCommitDiffErrorFor] = useState<{
@@ -1106,25 +1109,26 @@ export function useBridgeConnection(
     isConnected: () => Boolean(session.current),
     pendingResult,
     acceptPendingResult: async () => {
-      if (!pendingResult?.applied) return
+      if (!pendingResult?.applied) return false
       // Bound to the currently observed file identity: a removed or
       // replaced result file makes the preview unactionable.
       if (!repo?.resultFile?.exists || resultFileKey(repo.resultFile) !== pendingResult.key) {
         setPendingResult(null)
         fetchedKey.current = ''
-        return
+        return false
       }
       const validate = callbacks.current?.validateResult
-      if (!validate) return
+      if (!validate) return false
       // Fresh validation against current ctx/tasks/checklist: the
       // preview-time application must not overwrite intervening edits.
       const fresh = revalidatePending(pendingResult, validate)
       if (!fresh.ok) {
         setPendingResult({ ...pendingResult, applied: null, errors: fresh.errors })
-        return
+        return false
       }
       const saved = await callbacks.current?.onAcceptResult?.(fresh.value)
-      if (saved) setPendingResult(null)
+      if (saved && pendingResultRef.current?.key === pendingResult.key) setPendingResult(null)
+      return Boolean(saved)
     },
     dismissPendingResult: () => {
       if (pendingResult) dismissed.current.add(pendingResult.key)
@@ -1332,10 +1336,7 @@ export function BridgePanel({
                   <button
                     type="button"
                     className="secondary-btn full-width"
-                    onClick={() => {
-                      bridge.acceptPendingResult()
-                      notify('Accepted bridge-detected result (Agent reported)')
-                    }}
+                    onClick={() => { void acceptAndNotify(bridge.acceptPendingResult, notify) }}
                   >
                     Accept result
                   </button>

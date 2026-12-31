@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
 import { commitSharedEvidenceBatch, readPersistedValue } from '../src/model'
 import { projectKey, STORAGE_PREFIX } from '../src/storage-keys'
-import { preflightAttestationUpdate, resultIdentityStillCurrent } from '../src/evidence-commit'
+import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, preflightAttestationUpdate, resultIdentityStillCurrent } from '../src/evidence-commit'
+import { mergeTaskSourceToggle } from '../src/result-import'
 
 class MemoryStorage {
   values = new Map<string, string>()
@@ -54,6 +55,31 @@ test('F2 accepts result bound to persisted active run despite stale render; refu
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: history })).toBe(true)
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: { ...run('run-newer'), priorSpecs: [] } })).toBe(false)
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active', 'sha256:' + 'c'.repeat(64))), persistedHistory: history })).toBe(false)
+})
+
+test('F1.2 bridge acceptance notifies only after successful promise resolution', async () => {
+  const events: string[] = []
+  let resolve!: (ok: boolean) => void
+  const pending = new Promise<boolean>((done) => { resolve = done })
+  const accepted = acceptAndNotify(() => pending, (message) => events.push(message))
+  expect(events).toEqual([])
+  resolve(false)
+  expect(await accepted).toBe(false)
+  expect(events).toEqual([])
+  expect(await acceptAndNotify(async () => true, (message) => events.push(message))).toBe(true)
+  expect(events).toEqual(['Accepted bridge-detected result (Agent reported)'])
+})
+
+test('F2 queued result revision refuses workspace/result drift after validation', () => {
+  const before = captureAcceptanceRevision({ workspace: { ctx: 'A', run: 'run-A', tasks: [false], sources: { ctxId: 'A' }, stale: [3] }, result: { id: 'old' } })
+  expect(acceptanceRevisionStillCurrent(before, { workspace: { ctx: 'A', run: 'run-A', tasks: [false], sources: { ctxId: 'A' }, stale: [3] }, result: { id: 'old' } })).toBe(true)
+  expect(acceptanceRevisionStillCurrent(before, { workspace: { ctx: 'C', run: 'run-C', tasks: [true], sources: { ctxId: 'C' }, stale: [] }, result: { id: 'C' } })).toBe(false)
+})
+
+test('S1 stale toggle rejects changed result identity and merge preserves matching provenance', () => {
+  const persisted = { ctxId: 'ctx-B', resultKey: 'result-B', sources: ['agent', 'manual'] as const }
+  expect(mergeTaskSourceToggle(persisted as any, 'ctx-B', 'result-B', 0, true, 2, new Set(['impl-0']))).toEqual({ ctxId: 'ctx-B', resultKey: 'result-B', sources: ['manual', 'manual'] })
+  expect(mergeTaskSourceToggle(persisted as any, 'ctx-A', 'result-A', 0, true, 2)).toEqual({ ctxId: 'ctx-A', resultKey: 'result-A', sources: ['manual', null] })
 })
 
 test('S1 toggle task + provenance batch rolls back both records on second-key failure', () => {

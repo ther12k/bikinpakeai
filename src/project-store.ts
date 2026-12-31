@@ -402,6 +402,10 @@ export class ProjectStoreImpl implements ProjectStore {
   ): Promise<ProjectSnapshotV2> {
     const record = await this.load(projectId)
     if (!record) throw new SnapshotError(`Unknown project ${projectId}.`)
+    return this.exportRecord(record, kind)
+  }
+
+  async exportRecord(record: ProjectRecord, kind: ExportKind): Promise<ProjectSnapshotV2> {
     const snapshot: ProjectSnapshotV2 = {
       app: SNAPSHOT_APP,
       schemaVersion: STORE_SCHEMA_VERSION,
@@ -442,7 +446,8 @@ export class ProjectStoreImpl implements ProjectStore {
     const existingByName = summaries.find(
       (s) => s.name === incoming.name && s.projectId !== incoming.projectId,
     )
-    if (existingById) incoming = preserveNewerEvidence(existingById, incoming)
+    const replacementTarget = existingById ?? (existingByName && resolution === 'replace' ? await this.load(existingByName.projectId) : null)
+    if (replacementTarget) incoming = preserveNewerEvidence(replacementTarget, incoming)
     if (
       existingById &&
       JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
@@ -468,7 +473,7 @@ export class ProjectStoreImpl implements ProjectStore {
     if (overlap && resolution === 'replace' && overlap.reason === 'name') {
       // Replace the named project, keeping its UUID identity.
       incoming.projectId = overlap.existing.projectId
-      const prior = await this.load(incoming.projectId)
+      const prior = replacementTarget
       if (prior) incoming.createdAt = prior.createdAt
     }
     incoming.envReviewRequired = hasEnvValues(incoming) || undefined
@@ -487,29 +492,37 @@ export class ProjectStoreImpl implements ProjectStore {
  * have no existing record and retain the snapshot verbatim. */
 export function preserveNewerEvidence(existing: ProjectRecord | null, incoming: ProjectRecord): ProjectRecord {
   if (!existing) return incoming
-  const oldRun = existing.state['handoff-run'] as { runId?: string; createdAt?: string; exportGeneration?: number } | null
-  const newRun = incoming.state['handoff-run'] as { runId?: string; createdAt?: string; exportGeneration?: number } | null
-  if (!oldRun || !newRun || oldRun.runId === newRun.runId) return incoming
-  const oldTime = Date.parse(oldRun.createdAt ?? '')
-  const newTime = Date.parse(newRun.createdAt ?? '')
-  const newer = Number.isFinite(oldTime) && Number.isFinite(newTime)
-    ? oldTime > newTime
-    : (oldRun.exportGeneration ?? 0) > (newRun.exportGeneration ?? 0)
-  // If records differ but ordering cannot be established, preserve the
-  // current binding rather than let an ambiguous historical restore win.
-  const ambiguous = !Number.isFinite(oldTime) || !Number.isFinite(newTime) || oldTime === newTime
-  if (!newer && !ambiguous) return incoming
-  if (!newer && ambiguous) return { ...incoming, state: { ...incoming.state,
-    'handoff-run': existing.state['handoff-run'],
-    'imported-result': existing.state['imported-result'] ?? null,
-    'handoff-ctx': existing.state['handoff-ctx'] ?? '',
-  } }
-  return { ...incoming, state: {
-    ...incoming.state,
-    'handoff-run': existing.state['handoff-run'],
-    'imported-result': existing.state['imported-result'] ?? null,
-    'handoff-ctx': existing.state['handoff-ctx'] ?? '',
-  } }
+  const oldHistory = existing.state['handoff-run'] as ({ runId?: string; ctxId?: string; specDigest?: string; exportGeneration?: number; priorSpecs?: readonly { runId?: string; ctxId?: string; specDigest?: string; exportGeneration?: number }[] } | null)
+  const newHistory = incoming.state['handoff-run'] as typeof oldHistory
+  const key = (run: { ctxId?: string; specDigest?: string } | null | undefined) => `${run?.ctxId ?? ''}:${run?.specDigest ?? ''}`
+  const oldRecords = oldHistory ? [oldHistory, ...(oldHistory.priorSpecs ?? [])] : []
+  const newRecords = newHistory ? [newHistory, ...(newHistory.priorSpecs ?? [])] : []
+  const trusted = new Map(oldRecords.map((run) => [key(run), run]))
+  const incomingByKey = new Map(newRecords.map((run) => [key(run), run]))
+  let changed = false
+  for (const [identity, oldRun] of trusted) {
+    const candidate = incomingByKey.get(identity)
+    const oldGeneration = oldRun.exportGeneration ?? 0
+    const newGeneration = candidate?.exportGeneration ?? 0
+    // Backup timestamps are untrusted input. Only monotonic export
+    // generations establish supersession; without both generations the
+    // already-authoritative record wins for this spec.
+    const oldWins = oldGeneration === 0 || newGeneration === 0 || oldGeneration >= newGeneration
+    if (!candidate || oldWins) {
+      incomingByKey.set(identity, oldRun)
+      changed = true
+    }
+  }
+  if (!changed) return incoming
+  const merged = [...incomingByKey.values()]
+  const latest = newHistory && merged.find((run) => key(run) === key(newHistory))
+  const priorSpecs = merged.filter((run) => run !== latest)
+  const nextHistory = latest ? (priorSpecs.length ? { ...latest, priorSpecs } : latest) : oldHistory
+  const state: Record<string, unknown> = { ...incoming.state, 'handoff-run': nextHistory }
+  // Keep result and dependent completion/attestation records as one coherent evidence set.
+  for (const base of ['imported-result', 'handoff-ctx', 'tasks', 'task-sources', 'manual-check-attestations', 'tests', 'test-fix'])
+    if (base in existing.state) state[base] = existing.state[base]
+  return { ...incoming, state }
 }
 
 const summaryOf = (record: ProjectRecord): ProjectSummary => ({
@@ -698,6 +711,10 @@ export function recordFromV1(
   // must always be a complete project.
   for (const base of REQUIRED_STATE_BASES)
     if (!(base in state)) state[base] = defaultStoredEntry(base)
+  for (const [key, value] of Object.entries(state)) {
+    const base = parseProjectKey(key)?.base
+    if (base && value === null && (REQUIRED_STATE_BASES as readonly string[]).includes(base)) state[key] = defaultStoredEntry(base)
+  }
   const now = new Date().toISOString()
   const record: ProjectRecord = {
     projectId,

@@ -338,11 +338,18 @@ export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: st
     try { committed = write() } catch { committed = false }
     if (committed) continue
     let restored = true
-    for (const [key, raw] of before) {
-      try { raw === null ? storage.removeItem(key) : storage.setItem(key, raw) }
-      catch { restored = false }
+    // Release space first, then restore larger prior entries. This is vital
+    // when the failed batch expanded provenance while shortening tasks.
+    const ordered = [...before].sort(([, a], [, b]) => (a?.length ?? 0) - (b?.length ?? 0))
+    for (const [key] of ordered) {
+      try { storage.removeItem(key) } catch { restored = false }
     }
-    if (!restored) for (const key of keys) unsavedSharedKeys.add(key)
+    for (const [key, raw] of [...ordered].reverse()) {
+      if (raw === null) continue
+      try { storage.setItem(key, raw) } catch { restored = false }
+    }
+    if (restored) for (const key of keys) unsavedSharedKeys.delete(key)
+    else for (const key of keys) unsavedSharedKeys.add(key)
     return false
   }
   return true

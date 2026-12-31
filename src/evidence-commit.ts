@@ -25,6 +25,22 @@ export function preflightAttestationUpdate(input: {
   return { ...input.currentByEnvironment, [input.environment]: checks }
 }
 
+export async function acceptAndNotify(accept: () => Promise<boolean>, notify: (message: string) => void): Promise<boolean> {
+  const accepted = await accept()
+  if (accepted) notify('Accepted bridge-detected result (Agent reported)')
+  return accepted
+}
+
+export type AcceptanceRevision = { workspace: string; result: string }
+
+export function captureAcceptanceRevision(input: { workspace: unknown; result: unknown }): AcceptanceRevision {
+  return { workspace: canonicalJson(input.workspace), result: canonicalJson(input.result) }
+}
+
+export function acceptanceRevisionStillCurrent(expected: AcceptanceRevision, actual: { workspace: unknown; result: unknown }): boolean {
+  return expected.workspace === canonicalJson(actual.workspace) && expected.result === canonicalJson(actual.result)
+}
+
 export function resultIdentityStillCurrent(input: {
   appliedResult: ImportedResult
   persistedHistory: ExportedRunHistory | null
