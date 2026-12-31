@@ -5,7 +5,7 @@ import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevis
 import { buildHandoff, exportedRunRecordOf, specIdentityOf } from '../src/handoff-contract'
 import { markPendingSync } from '../src/project-store'
 import { recordExportedRun } from '../src/run-contract'
-import { applyResultImport, mergeTaskSourceToggle, resultAttestationKey } from '../src/result-import'
+import { applyResultImport, mergeTaskSourceToggle, resultAttestationKey, resultScopeOf } from '../src/result-import'
 import { mergeManualCheckAttestation } from '../src/required-checks'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 import { generatePlanTasks } from '../src/planning'
@@ -35,6 +35,7 @@ test.each(['superseded', 'unexported', 'already-superseded', 'companion', 'fresh
   const events: [string, boolean][] = []
   const dispatch = await startRepositoryWrite({
     project, run: mode === 'fresh-successor' ? exportedRunRecordOf(b) : run, previewBinding,
+    resultScope: resultScopeOf(project, approvedIntentInput.boardTasks.map(({ id }) => id), approvedIntentInput.implementationTasks.length),
     reserve: () => { events.push(['reserve', locked]); return mode === 'failed-reservation' ? null : () => {} },
     write: async () => { events.push(['write', locked]); return { ok: true } },
   }, async (operation) => {
@@ -55,6 +56,31 @@ test.each(['superseded', 'unexported', 'already-superseded', 'companion', 'fresh
       mode === 'no-lock' || mode === 'failed-reservation' ? 'Nothing was sent' : 'preview again',
     ) })
   }
+})
+
+test.each([false, true])('Astra F3: acceptance during the lock wait blocks the accepted run, not a fresh successor (%s)', async (fresh) => {
+  const storage = new MemoryStorage()
+  const { project, boardTasks, implementationTasks } = approvedIntentInput
+  const handoff = buildHandoff({ ...approvedIntentInput, repositoryId: 'target' })
+  const run = exportedRunRecordOf(handoff)
+  storage.setItem(`${STORAGE_PREFIX}${projectKey('handoff-run', project)}`, JSON.stringify(run))
+  let reservations = 0
+  let writes = 0
+  const input = {
+    project, run: fresh ? { ...run, runId: 'run-00000000-0000-4000-8000-000000000031' } : run, previewBinding: run,
+    resultScope: resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length),
+    reserve: () => { reservations++; return () => {} },
+    write: async () => { writes++ },
+  }
+  const dispatch = await startRepositoryWrite(input, async (operation) => {
+    await Promise.resolve()
+    const accepted = { ...resultForHandoff(handoff), importedAt: handoff.exportedAt }
+    storage.setItem(`${STORAGE_PREFIX}${projectKey('imported-result', project)}`, JSON.stringify(accepted))
+    return operation()
+  }, storage)
+  expect([reservations, writes]).toEqual(fresh ? [1, 1] : [0, 0])
+  if (fresh) expect(dispatch.ok).toBe(true)
+  else expect(dispatch).toMatchObject({ ok: false, error: expect.stringContaining('accepted') })
 })
 
 test('persisted environment read used by preflight accepts a valid stored environment outside shared-evidence allowlist', () => {

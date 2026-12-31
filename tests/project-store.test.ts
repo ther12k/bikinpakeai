@@ -1315,6 +1315,63 @@ test.each([false, true])('Astra E3: a conflict copy preserves project edits and 
   expect(empty.getItem(env)).toBe('[]')
 })
 
+test('Astra F1: debounce after an interrupted conflict copy preserves the authoritative row and the latest edit', async () => {
+  const storage = new MemoryStorage()
+  const backend = new AfterCommitBackend()
+  const store = new ProjectStoreImpl(backend)
+  seedV1(storage, 'demo')
+  const key = projectKey('stage-v2', 'demo')
+  const stage = `studio-v1:${key}`
+  const base = await syncProjectToStore(storage, 'demo', 'blank', store)
+  markPendingSync(storage, 'demo', key)
+  storage.setItem(stage, '4')
+  await store.save({ ...base, state: { ...base.state, 'stage-v2': 2 } })
+  backend.afterCommit = () => {
+    markPendingSync(storage, 'demo', key)
+    storage.setItem(stage, '5')
+  }
+  const boot = await reconcileStoreToCache(storage, store)
+  expect(boot.conflicts).toEqual([])
+  expect(boot.failed.map(({ name }) => name)).toEqual(['demo'])
+  const firstCopy = (await store.list()).find(({ name }) => name === 'demo (pending edit)')!
+  expect((await store.load(firstCopy.projectId))?.state['stage-v2']).toBe(4)
+
+  await syncPendingProjectToStore(storage, 'demo', store)
+  expect((await store.load(base.projectId))?.state['stage-v2']).toBe(2)
+  expect((await store.load(firstCopy.projectId))?.state['stage-v2']).toBe(5)
+  expect(await store.list()).toHaveLength(2)
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  expect(storage.getItem(stage)).toBe('2')
+  expect(storage.getItem(`studio-v1:${projectKey('stage-v2', firstCopy.name)}`)).toBe('5')
+})
+
+test('Astra F2: a stage edit during recovery cannot suppress missing globals in the next private backup', async () => {
+  const storage = new MemoryStorage()
+  const backend = new AfterCommitBackend()
+  const store = new ProjectStoreImpl(backend)
+  seedV1(storage, 'demo')
+  const env = [{ key: 'SITE', value: 'https://example.test' }]
+  storage.setItem('studio-v1:environment-vars', JSON.stringify(env))
+  const base = await syncProjectToStore(storage, 'demo', 'blank', store)
+  storage.removeItem('studio-v1:environment-vars')
+  const key = projectKey('stage-v2', 'demo')
+  const edit = (value: number) => {
+    markPendingSync(storage, 'demo', key)
+    storage.setItem(`studio-v1:${key}`, JSON.stringify(value))
+  }
+  edit(4)
+  backend.afterCommit = () => edit(5)
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ recovered: ['demo'], failed: [] })
+  expect(readPendingSync(storage, 'demo')).not.toBeNull()
+  await syncPendingProjectToStore(storage, 'demo', store)
+  expect(readPendingSync(storage, 'demo')).toBeNull()
+  const snapshot = composeCoherentBackup(storage, 'demo', 'blank', [['stage-v2', 5, 0]], {})
+  const backup = await store.exportRecord(recordFromV1(snapshot, base.projectId), 'private-backup')
+  expect(backup.state['stage-v2']).toBe(5)
+  expect((await store.registry()).globals?.['environment-vars'].value).toEqual(env)
+  expect(backup.globals?.['environment-vars']).toEqual(env)
+})
+
 test.each([true, false])('Astra E4: only an identical newer binding lets the confirmed retry clear older holds (%s)', (same) => {
   const storage = new MemoryStorage()
   const { project } = approvedIntentInput
@@ -1524,8 +1581,8 @@ test('Astra B1: partial private import backfills missing globals and retains the
   storage.setItem(`studio-v1:${projectKey('stage-v2', 'demo')}`, '4')
   const synced = await syncProjectToStore(storage, 'demo', 'blank', store)
   expect(synced.globals).toEqual(record.globals)
-  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: ['demo'], failed: [] })
   expect(JSON.parse(storage.getItem('studio-v1:tech-stack')!)).toEqual(['Custom stack'])
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: [], failed: [] })
   expect((await store.load(record.projectId))?.globals).toEqual(record.globals)
   expect((await store.load(record.projectId))?.state['stage-v2']).toBe(4)
 })

@@ -185,8 +185,8 @@ export function DevelopmentWorkspace({
   bridge: BridgeConnection
   handoffCtx: string
   handoffRun: ExportedRunHistory | null
-  downloadExport: (run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
-  copyExport: (run: ExportedRunRecord, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied'>
+  downloadExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, connected: boolean, deliver: () => void) => Promise<boolean>
+  copyExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied' | 'binding-changed'>
   writeExportedHandoff: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => Promise<boolean> | boolean
   tasks: boolean[]
@@ -364,9 +364,11 @@ export function DevelopmentWorkspace({
     if (!handoff) return
     const owner = project
     const generation = exportGuard.current.begin(owner)
-    const outcome = await copyExport(exportedRunRecordOf(handoff), renderHandoffMarkdown(handoff))
+    const outcome = await copyExport(exportedRunRecordOf(handoff), activeRun, renderHandoffMarkdown(handoff))
     if (!mounted.current) return
-    if (outcome === 'not-dispatched') {
+    if (outcome === 'binding-changed') {
+      notify('Handoff not copied: its binding changed, was accepted, or could not be checked. Re-confirm before retrying.')
+    } else if (outcome === 'not-dispatched') {
       notify('Handoff not copied: its export reservation could not be saved. Check browser storage before retrying.')
     } else if (outcome === 'unsaved') {
       notify('Clipboard export could not be confirmed. Do not use this prompt; release stays blocked until a fresh export is recorded.')
@@ -397,7 +399,7 @@ export function DevelopmentWorkspace({
       { type: isJson ? 'application/json' : 'text/markdown' },
     )
     const filename = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
-    const saved = await downloadExport(exportedRunRecordOf(handoff), bridge.isConnected(), () => {
+    const saved = await downloadExport(exportedRunRecordOf(handoff), activeRun, bridge.isConnected(), () => {
       const link = document.createElement('a')
       link.href = URL.createObjectURL(blob)
       link.download = filename
@@ -406,7 +408,7 @@ export function DevelopmentWorkspace({
     })
     if (mounted.current) notify(saved
       ? `Exported ${filename} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`
-      : 'Handoff not downloaded: its run binding could not be saved or was superseded. Export again.')
+      : 'Handoff not downloaded: its binding changed, was accepted, or could not be saved. Re-confirm before retrying.')
   }
   // Explicit handoff write (PR #18): preview first (destination +
   // existing digests), write only on the confirm click. The bridge

@@ -878,13 +878,16 @@ try {
   pendingPage.on('pageerror', (error) => pageErrors.push(error.message))
   let heldPolls = 0
   await pendingPage.route('**/api/repo/state', () => { heldPolls++ })
-  await pendingPage.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
-  await pendingPage.fill('#new-project-name', 'Pending Spec Switch E2E')
-  await pendingPage.evaluate(() => document.querySelector('input[value="blank"]').click())
-  await pendingPage.getByRole('button', { name: /create project/i }).click()
-  await pendingPage.getByRole('button', { name: /generate tasks & continue/i }).click()
-  await pendingPage.getByRole('button', { name: /approve tasks & start design/i }).click()
-  await pendingPage.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
+  const openBlankDevelopment = async (target, name) => {
+    await target.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+    await target.fill('#new-project-name', name)
+    await target.evaluate(() => document.querySelector('input[value="blank"]').click())
+    await target.getByRole('button', { name: /create project/i }).click()
+    await target.getByRole('button', { name: /generate tasks & continue/i }).click()
+    await target.getByRole('button', { name: /approve tasks & start design/i }).click()
+    await target.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
+  }
+  await openBlankDevelopment(pendingPage, 'Pending Spec Switch E2E')
   const pendingX = await downloadHandoff(pendingPage, 'handoff-pending-x.v3.json')
   const frontendX = pendingX.repository.stack.Frontend
   await setFrontend(pendingPage, frontendX === 'Next.js' ? 'Vue' : 'Next.js')
@@ -1054,6 +1057,57 @@ try {
     'The copy succeeded but its binding could not be saved. The earlier run remains blocked by the durable reservation.')
   await pendingContext.close()
 
+  // Queue both exports of A behind the evidence lock, then persist B
+  // with A in its same-spec ancestry before either callback can run.
+  const exportContext = await browser.newContext({ viewport: { width: 1440, height: 1000 } })
+  const queuedPage = await exportContext.newPage()
+  queuedPage.on('pageerror', (error) => pageErrors.push(error.message))
+  await openBlankDevelopment(queuedPage, 'Queued Export E2E')
+  const queuedA = await downloadHandoff(queuedPage, 'handoff-queued-a.v3.json')
+  const supersedingTab = await exportContext.newPage()
+  await supersedingTab.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  const keys = await supersedingTab.evaluate((runId) => {
+    const history = Object.keys(localStorage).find((key) => key.endsWith(':handoff-run') && JSON.parse(localStorage.getItem(key))?.runId === runId)
+    if (!history) throw new Error('Queued run is missing from persisted history')
+    const prefix = history.slice(0, -'handoff-run'.length)
+    return { history, holds: `${prefix}handoff-write-holds`, lock: `${prefix.slice('studio-v1:'.length)}handoff-evidence-lock` }
+  }, queuedA.run.runId)
+  await supersedingTab.evaluate((lock) => {
+    void navigator.locks.request(lock, () => new Promise((resolve) => { window.releaseExportLock = resolve }))
+  }, keys.lock)
+  await supersedingTab.waitForFunction(() => typeof window.releaseExportLock === 'function')
+  await queuedPage.evaluate(({ holds }) => {
+    window.queuedDispatch = { clipboard: 0, downloads: 0, reservations: 0 }
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true, value: { writeText: async () => { window.queuedDispatch.clipboard++ } },
+    })
+    const set = Storage.prototype.setItem
+    Storage.prototype.setItem = function (key, value) {
+      if (key === holds) window.queuedDispatch.reservations++
+      return set.call(this, key, value)
+    }
+    const click = HTMLAnchorElement.prototype.click
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.download === 'bikinpakeai-handoff.v3.json') window.queuedDispatch.downloads++
+      return click.call(this)
+    }
+  }, keys)
+  await queuedPage.getByRole('button', { name: /copy agent prompt/i }).click()
+  await queuedPage.getByRole('button', { name: /download bikinpakeai-handoff/i }).click()
+  await supersedingTab.waitForFunction(async (lock) => (await navigator.locks.query()).pending.filter(({ name }) => name === lock).length === 2, keys.lock)
+  await supersedingTab.evaluate(async ({ history, lock }) => {
+    const prior = JSON.parse(localStorage.getItem(history))
+    localStorage.setItem(history, JSON.stringify({ ...prior, runId: `run-${crypto.randomUUID()}`,
+      exportGeneration: prior.exportGeneration + 1, supersededRunIds: [...(prior.supersededRunIds ?? []), prior.runId] }))
+    window.releaseExportLock()
+    // Wait behind both dispatch callbacks, without relying on toast order.
+    await navigator.locks.request(lock, () => {})
+  }, keys)
+  const queuedDispatch = await queuedPage.evaluate(() => window.queuedDispatch)
+  record('Astra F4: superseded queued export dispatches nothing',
+    Object.values(queuedDispatch).every((count) => count === 0), JSON.stringify(queuedDispatch))
+  await exportContext.close()
+
   record('Mobile overflow zero', mobileOverflows.length > 0 && mobileOverflows.every((o) => o.overflow <= 0), JSON.stringify(mobileOverflows))
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
   record('No console errors', consoleErrors.length === 0, consoleErrors.join('; ') || 'none')
@@ -1098,6 +1152,7 @@ const EXPECTED_EXPORT_RACES = [
   'Delayed clipboard cannot supersede a newer export in another tab',
   'Clipboard reservation quota failure prevents dispatch',
   'Clipboard binding quota failure keeps earlier result blocked after reload',
+  'Astra F4: superseded queued export dispatches nothing',
 ]
 const missing = [...EXPECTED_STAGES, ...EXPECTED_EXPORT_RACES].filter((name) => !stages.some((s) => s.stage === name))
 if (missing.length) console.error('E2E MISSING STAGES: ' + missing.join(', '))

@@ -1,5 +1,5 @@
 import { canonicalJson, holdIdentity, recordHoldSettlement, sameExportBinding, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { applyImportToPersisted, currentResult, resultAttestationKey, resultRunBindingErrors, resultScopeOf, type AppliedResult, type ImportedResult, type TaskSourceRecord } from './result-import'
+import { applyImportToPersisted, currentResult, resultAttestationKey, resultRunBindingErrors, resultScopeOf, type AppliedResult, type ImportedResult, type ResultScope, type TaskSourceRecord } from './result-import'
 import { specIdentityOf, type ResultV3, type SpecIdentityInput } from './handoff-contract'
 import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialScreens, getStoredSessionState, getUnsavedStoredKeys, persistSharedEvidence, readPersistedValue, readSharedEvidence, type ProjectTemplate } from './model'
 import { acceptanceCriteria, createInitialPlan } from './planning'
@@ -30,15 +30,19 @@ export function persistExportSettlement(input: {
   return remaining.length === holds.value.length || persistSharedEvidence(holdsKey, [], remaining, storage)
 }
 
-/** Start repository I/O inside the same lock as the durable reservation. */
-export async function startRepositoryWrite<Finish, Outcome>(input: {
+type HandoffDispatchBinding = {
   project: string
   run: ExportedRunRecord
   previewBinding: ExportedRunRecord | null
-  reserve: () => Finish | null
-  write: () => Promise<Outcome>
-}, withLock: <T>(operation: () => T) => Promise<T | null>, storage?: Pick<Storage, 'getItem'>) {
-  const { project, run, previewBinding } = input
+  resultScope: ResultScope
+}
+type EvidenceLock = <T>(operation: () => T) => Promise<T | null>
+
+/** Revalidate persisted consent before any reservation or external I/O. */
+export async function startHandoffDispatch<T>(
+  { project, run, previewBinding, resultScope }: HandoffDispatchBinding,
+  start: () => T, withLock: EvidenceLock, storage?: Pick<Storage, 'getItem'>,
+) {
   const dispatch = await withLock(() => {
     const history = readPersistedValue<ExportedRunHistory | null>(projectKey('handoff-run', project), null, storage)
     const current = history && selectExportedRun(history.value, run.ctxId, run.specDigest)
@@ -49,12 +53,28 @@ export async function startRepositoryWrite<Finish, Outcome>(input: {
     // identical companion may advance the generation without going stale.
     if (!current || current.status === 'inconsistent' || active?.supersededRunIds?.includes(run.runId) ||
       (!sameAsPreview && !sameAsWrite) || (active?.runId === run.runId && !sameAsWrite))
-      return { ok: false as const, error: 'The handoff binding changed or was superseded — preview again before writing. Nothing was sent.' }
+      return { ok: false as const, error: 'The handoff binding changed or was superseded — preview again before dispatch. Nothing was sent.' }
+    const result = readPersistedValue<ImportedResult | null>(projectKey('imported-result', project), null, storage)
+    if (!result) return { ok: false as const, error: 'Cannot read accepted handoff evidence. Nothing was sent.' }
+    const accepted = currentResult(result.value, run.ctxId, history.value, run.specDigest, resultScope)
+    if (accepted?.schemaVersion === 3 && accepted.run.runId === run.runId)
+      return { ok: false as const, error: 'This run already has an accepted result — confirm a fresh run. Nothing was sent.' }
+    return { ok: true as const, value: start() }
+  })
+  return dispatch ?? { ok: false as const, error: 'Cannot lock the handoff binding. Nothing was sent.' }
+}
+
+/** Start repository I/O inside the same lock as the durable reservation. */
+export async function startRepositoryWrite<Finish, Outcome>(input: HandoffDispatchBinding & {
+  reserve: () => Finish | null
+  write: () => Promise<Outcome>
+}, withLock: EvidenceLock, storage?: Pick<Storage, 'getItem'>) {
+  const dispatch = await startHandoffDispatch(input, () => {
     const finish = input.reserve()
     if (finish === null) return { ok: false as const, error: 'Cannot write handoff: the release hold could not be saved to browser storage. Nothing was sent.' }
     return { ok: true as const, finish, outcome: input.write() }
-  })
-  return dispatch ?? { ok: false as const, error: 'Cannot lock the handoff binding. Nothing was sent.' }
+  }, withLock, storage)
+  return dispatch.ok ? dispatch.value : dispatch
 }
 
 export function preflightAttestationUpdate(input: {

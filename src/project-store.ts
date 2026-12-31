@@ -1616,9 +1616,9 @@ function preserveInterveningGlobals(storage: StorageLike, before: ReturnType<typ
   }
 }
 
-function finishCacheSync(storage: StorageLike, record: ProjectRecord, revisions: GlobalRevisions, pending: PendingSync | null, recoverGlobals = true): void {
-  if (recoverGlobals && (readPendingSync(storage, record.name)?.revision ?? null) === (pending?.revision ?? null))
-    materializeRecoveredGlobals(storage, revisions)
+function finishCacheSync(storage: StorageLike, record: ProjectRecord, revisions: GlobalRevisions, pending: PendingSync | null): void {
+  // Project edits advance the journal, not the revision of unrelated globals.
+  materializeRecoveredGlobals(storage, revisions)
   writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
   // Leave the journal intact on failure; a newer intent is rebased, not cleared.
   writeSyncMarker(storage, record)
@@ -1649,6 +1649,48 @@ function materializeRecord(
     // A conflict copy has already preserved the exact revision being cleared.
     if (recoveredRevision !== null) storage.removeItem(pendingSyncKey(record.name))
   })
+}
+
+async function preservePendingConflict(
+  storage: StorageLike, store: ProjectStoreImpl, record: ProjectRecord,
+  cache: ProjectRecord, pending: PendingSync, revisions: GlobalRevisions,
+): Promise<ProjectRecord> {
+  const globalCache = captureGlobalCache(storage)
+  const recoveredGlobals = globalsToRecover(storage, revisions)
+  const globalWrites = globalWritesOf(cache, recoveredGlobals)
+  // Reuse the copy even if the edit chain advances during a save.
+  const chain = pending.chainId ?? pending.revision
+  const cloneId = conflictCloneId(record.name, chain)
+  const existingClone = await store.load(cloneId) ?? (chain !== pending.revision ?
+    await store.load(conflictCloneId(record.name, pending.revision)) : null)
+  const taken = (await store.list()).map(({ name }) => name)
+  const clone = {
+    ...cache,
+    projectId: existingClone?.projectId ?? cloneId,
+    name: existingClone?.name ?? uniqueName(`${record.name} (pending edit)`, taken),
+    createdAt: existingClone?.createdAt ?? cache.createdAt,
+    state: { ...cache.state },
+    globals: { ...cache.globals, ...recoveredGlobals },
+  }
+  remapEvidenceIdentity(clone)
+  clone.envReviewRequired = hasEnvValues(clone) || undefined
+  // Save shared edits along with the clone; never save over the owner row.
+  assertPendingRevision(storage, record.name, pending.revision)
+  await store.save(clone, globalWrites)
+  revisions = (await store.registry()).globals ?? revisions
+  preserveInterveningGlobals(storage, globalCache)
+  const active = storage.getItem(`${STORAGE_PREFIX}active-project`)
+  assertPendingRevision(storage, record.name, pending.revision)
+  writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
+  try {
+    // Clear the intent only after both versions are in the cache.
+    materializeRecord(storage, clone, 'project-only', revisions)
+    materializeRecord(storage, record, 'project-only', revisions, pending.revision)
+  } finally {
+    if (active !== null && active !== storage.getItem(`${STORAGE_PREFIX}active-project`))
+      try { storage.setItem(`${STORAGE_PREFIX}active-project`, active) } catch { /* keep materialized active */ }
+  }
+  return clone
 }
 
 export type ReconcileReport = {
@@ -1709,59 +1751,10 @@ async function reconcileStoreToCacheUnlocked(storage: StorageLike, store: Projec
           report.recovered.push(record.name)
           continue
         }
-        // Conflict: the intent diverged from a DIFFERENT IDB revision
-        // than the one now stored (e.g. a partial import committed a
-        // newer record and cache rollback restored the old intent).
-        // Committing the cache would silently overwrite that record —
-        // keep both versions instead.
-        if (!sameProject && pendingBaseMismatch(pending, record)) {
-          const globalCache = captureGlobalCache(storage)
-          const recoveredGlobals = globalsToRecover(storage, revisions)
-          const globalWrites = globalWritesOf(cacheRecord, recoveredGlobals)
-          // Reuse the copy even if the edit chain advances during a save.
-          const chain = pending.chainId ?? pending.revision
-          const cloneId = conflictCloneId(record.name, chain)
-          const existingClone = await store.load(cloneId) ?? (chain !== pending.revision ?
-            await store.load(conflictCloneId(record.name, pending.revision)) : null)
-          const taken = [
-            ...(await store.list()).map((x) => x.name),
-            record.name,
-          ]
-          const clone = {
-            ...cacheRecord,
-            projectId: existingClone?.projectId ?? cloneId,
-            state: { ...cacheRecord.state },
-            globals: { ...cacheRecord.globals, ...recoveredGlobals },
-          }
-          clone.name =
-            existingClone?.name ??
-            uniqueName(`${record.name} (pending edit)`, taken)
-          if (existingClone) clone.createdAt = existingClone.createdAt
-          remapEvidenceIdentity(clone)
-          clone.envReviewRequired = hasEnvValues(clone) || undefined
-          // Save the edit's global values to the shared registry even
-          // though its project state goes to a different identity.
-          assertPendingRevision(storage, record.name, pending.revision)
-          await store.save(clone, globalWrites)
-          revisions = (await store.registry()).globals ?? revisions
-          preserveInterveningGlobals(storage, globalCache)
-          assertPendingRevision(storage, record.name, pending.revision)
-          writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
-          // Materialize BOTH records before the shell mounts (Dot
-          // 89): clone first, then the IDB authoritative version
-          // (clears the intent, active project back to the original),
-          // so the project list AppShell reads already contains the
-          // copy the notice announces — no second reload. Neither write
-          // applies historical globals. The deterministic clone is reused
-          // on retry, never duplicated.
-          materializeRecord(storage, clone, 'project-only', revisions)
-          materializeRecord(storage, record, 'project-only', revisions, pending.revision)
-          report.conflicts.push(clone.name)
-          continue
-        }
-        await syncProjectToStoreUnlocked(storage, record.name, template, store, true)
+        const saved = await syncProjectToStoreUnlocked(storage, record.name, template, store)
         revisions = (await store.registry()).globals ?? revisions
-        report.recovered.push(record.name)
+        if (saved.name !== record.name) report.conflicts.push(saved.name)
+        else report.recovered.push(record.name)
       } catch (error) {
         report.failed.push({
           name: record.name,
@@ -1823,15 +1816,20 @@ export function syncPendingProjectToStore(storage: StorageLike, name: string, st
   })
 }
 
-async function syncProjectToStoreUnlocked(storage: StorageLike, name: string, template: ProjectTemplate, store: ProjectStoreImpl, recoverGlobals = false): Promise<ProjectRecord> {
-  // Capture the pending revision this sync covers; edits landing
-  // during the async save write a newer revision and stay pending.
-  const capturedPending = readPendingSync(storage, name)
+async function syncProjectToStoreUnlocked(storage: StorageLike, name: string, template: ProjectTemplate, store: ProjectStoreImpl): Promise<ProjectRecord> {
   const globals = await store.globalRevisions()
   const registry = await store.registry()
   const existing = registry.byName[name]
     ? await store.load(registry.byName[name])
     : null
+  // Capture the revision alongside the snapshot after loading its base.
+  // Edits landing during the async save stay pending.
+  const capturedPending = readPendingSync(storage, name)
+  if (existing && capturedPending && pendingBaseMismatch(capturedPending, existing)) {
+    const cache = recordFromV1(composeProjectSnapshot(storage, name, template, {}), existing.projectId)
+    if (!sameProjectContent(cache, existing))
+      return preservePendingConflict(storage, store, existing, cache, capturedPending, globals)
+  }
   const snapshot = collectProjectSnapshot(storage, name, template)
   const globalCache = captureGlobalCache(storage)
   const record = recordFromV1(
@@ -1851,6 +1849,6 @@ async function syncProjectToStoreUnlocked(storage: StorageLike, name: string, te
   await store.save(record, globalWrites)
   const revisions = (await store.registry()).globals ?? {}
   preserveInterveningGlobals(storage, globalCache)
-  finishCacheSync(storage, record, revisions, capturedPending, recoverGlobals)
+  finishCacheSync(storage, record, revisions, capturedPending)
   return record
 }

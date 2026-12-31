@@ -93,11 +93,11 @@ import {
 import { useBridgeConnection, type BridgeConnection, type BridgeHandoffWriteOutcome } from './components/BridgePanel'
 import { writeClipboardText } from './clipboard'
 import { parseProjectKey, projectKey, storedWriteProject } from './storage-keys'
-import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type TaskSourceRecord } from './result-import'
+import { applyResultImport, buildTestsDone, currentResult, effectiveTaskSources, implementationCompletion, mergeTaskSourceToggle, resultAttestationKey, resultExpiryMessage, resultScopeOf, type AppliedResult, type ImportedResult, type ManualCheckAttestationRecord, type ResultScope, type TaskSourceRecord } from './result-import'
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, persistExportSettlement, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startRepositoryWrite, type AcceptanceRevision } from './evidence-commit'
+import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, persistExportSettlement, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startHandoffDispatch, startRepositoryWrite, type AcceptanceRevision } from './evidence-commit'
 import {
   assertStoredSchemaVersion,
   migrateStoredProject,
@@ -250,7 +250,10 @@ function WorkspaceApp() {
       clearTimeout(timers.get(name))
       timers.set(name, setTimeout(() => {
         timers.delete(name)
-        syncPendingProjectToStore(localStorage, name).catch(() => {
+        syncPendingProjectToStore(localStorage, name).then((saved) => {
+          if (!cancelled && saved && saved.name !== name)
+            setStoreNotice(`Pending edits conflicted with a newer project store version. Both were saved; reload the workspace to open "${saved.name}".`)
+        }).catch(() => {
           if (!cancelled)
             setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
         })
@@ -302,9 +305,9 @@ function WorkspaceApp() {
   return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type DownloadHandoff = (project: string, run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
+type DownloadHandoff = (project: string, run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, resultScope: ResultScope, connected: boolean, deliver: () => void) => Promise<boolean>
 type ExportSettlement = 'recorded' | 'superseded' | 'unsaved'
-type ClipboardExportOutcome = ExportSettlement | 'not-dispatched' | 'denied'
+type ClipboardExportOutcome = ExportSettlement | 'not-dispatched' | 'denied' | 'binding-changed'
 type ReserveHandoffExport = (project: string, run: ExportedRunRecord, repositoryId: string | null) =>
   ((connected: boolean, written: boolean) => ExportSettlement) | null
 
@@ -346,20 +349,23 @@ function AppShell({
     if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
     return 'recorded'
   }
-  const downloadHandoff: DownloadHandoff = async (owner, run, connected, deliver) => Boolean(await withEvidenceLock(owner, () => {
-    const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
-    const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [])
-    if (!history || !holds) return false
-    const generation = nextExportGeneration(history.value, holds.value)
-    if (!isExportGeneration(generation) || recordSuccess(owner, run, generation, connected) !== 'recorded') return false
-    deliver()
-    // Record provenance only after the download has been dispatched.
-    const confirmed = { ...run, exportGeneration: generation, settlement: 'download' as const }
-    const stamped = persistSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null, (old) =>
-      old?.runId === run.runId && old.exportGeneration === generation ? { ...old, settlement: confirmed.settlement } : old)
-    if (stamped && holds.value.length) persistExportSettlement({ project: owner, confirmed, observed: holds.value })
-    return true
-  }))
+  const downloadHandoff: DownloadHandoff = async (owner, run, previewBinding, resultScope, connected, deliver) => {
+    const dispatch = await startHandoffDispatch({ project: owner, run, previewBinding, resultScope }, () => {
+      const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
+      const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [])
+      if (!history || !holds) return false
+      const generation = nextExportGeneration(history.value, holds.value)
+      if (!isExportGeneration(generation) || recordSuccess(owner, run, generation, connected) !== 'recorded') return false
+      deliver()
+      // Record provenance only after the download has been dispatched.
+      const confirmed = { ...run, exportGeneration: generation, settlement: 'download' as const }
+      const stamped = persistSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null, (old) =>
+        old?.runId === run.runId && old.exportGeneration === generation ? { ...old, settlement: confirmed.settlement } : old)
+      if (stamped && holds.value.length) persistExportSettlement({ project: owner, confirmed, observed: holds.value })
+      return true
+    }, (operation) => withEvidenceLock(owner, operation))
+    return dispatch.ok && dispatch.value
+  }
   const reserveHandoffExport: ReserveHandoffExport = (owner, run, repositoryId) => {
     const key = writeHoldsKey(owner)
     const persisted = readSharedEvidence<HandoffWriteHold[]>(key, [])
@@ -962,7 +968,7 @@ function Workspace({
   ) => {
     const writeWithHold = async (): Promise<BridgeHandoffWriteOutcome> => {
       const dispatch = await startRepositoryWrite({
-        project, run, previewBinding,
+        project, run, previewBinding, resultScope,
         reserve: () => reserveHandoffExport(project, run, input.expectedRepoId),
         write: () => bridge.writeHandoff(input, run),
       }, (operation) => withEvidenceLock(project, operation))
@@ -978,18 +984,20 @@ function Workspace({
       (lock) => lock ? writeWithHold() : { ok: false as const, outcome: 'not-written' as const, error: 'A repository handoff write is already in progress for this project. Nothing was sent.' },
     ) ?? writeWithHold()
   }
-  const copyHandoff = async (run: ExportedRunRecord, text: string): Promise<ClipboardExportOutcome> => {
-    const dispatch = await withEvidenceLock(project, () => {
+  const copyHandoff = async (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, text: string): Promise<ClipboardExportOutcome> => {
+    const dispatch = await startHandoffDispatch({ project, run, previewBinding, resultScope }, () => {
       const finish = reserveHandoffExport(project, run, null)
       if (!finish) return null
       const connected = bridge.isConnected()
       return { finish, connected, copied: writeClipboardText(text) }
-    })
-    if (!dispatch) return 'not-dispatched'
-    const outcome = await dispatch.copied
+    }, (operation) => withEvidenceLock(project, operation))
+    if (!dispatch.ok) return 'binding-changed'
+    if (!dispatch.value) return 'not-dispatched'
+    const { finish, connected, copied } = dispatch.value
+    const outcome = await copied
     if (outcome === 'unknown') return 'unsaved'
     const written = outcome === 'written'
-    const settled = await withEvidenceLock(project, () => dispatch.finish(dispatch.connected || bridge.isConnected(), written))
+    const settled = await withEvidenceLock(project, () => finish(connected || bridge.isConnected(), written))
     if (!settled || settled === 'unsaved') return 'unsaved'
     return written ? settled : 'denied'
   }
@@ -1997,7 +2005,7 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              downloadExport={(run, connected, deliver) => downloadHandoff(project, run, connected, deliver)}
+              downloadExport={(run, previewBinding, connected, deliver) => downloadHandoff(project, run, previewBinding, resultScope, connected, deliver)}
               copyExport={copyHandoff}
               writeExportedHandoff={writeExportedHandoff}
               onImportResult={acceptResult}
