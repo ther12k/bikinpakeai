@@ -691,7 +691,7 @@ function Workspace({
     const renderedEnvironment = environment
     const renderedPlanDigest = canonicalJson(plan)
     const update = () => {
-      const persistedEnvironment = readSharedEvidence<string>(projectKey('environment', project), 'Production')
+      const persistedEnvironment = readPersistedValue<string>(projectKey('environment', project), 'Production')
       const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), [])
       if (!persistedEnvironment || !persistedPlan || persistedEnvironment.value !== renderedEnvironment || canonicalJson(persistedPlan.value) !== renderedPlanDigest) return false
       return persistSharedEvidence<unknown>(preflightKey, {}, (old: unknown) => {
@@ -858,10 +858,8 @@ function Workspace({
     // by this tab's stale rendered state.
     const update = () => {
       const latestRun = readSharedEvidence<ExportedRunHistory | null>(projectKey('handoff-run', project), null)
-      const latestResult = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
-      const latestCtx = readSharedEvidence<string>(projectKey('handoff-ctx', project), '')
       const latestTasks = readSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks)
-      if (!latestRun || !latestResult || !latestCtx || !latestTasks) return false
+      if (!latestRun || !latestTasks) return false
       const stillCurrent = resultIdentityStillCurrent({
         appliedResult: applied.result,
         persistedHistory: latestRun.value,

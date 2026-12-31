@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
-import { commitSharedEvidenceBatch } from '../src/model'
-import { STORAGE_PREFIX } from '../src/storage-keys'
+import { commitSharedEvidenceBatch, readPersistedValue } from '../src/model'
+import { projectKey, STORAGE_PREFIX } from '../src/storage-keys'
 import { preflightAttestationUpdate, resultIdentityStillCurrent } from '../src/evidence-commit'
 
 class MemoryStorage {
@@ -10,6 +10,17 @@ class MemoryStorage {
   setItem(key: string, value: string) { if (key === this.failAt) throw new Error('write failed'); this.values.set(key, value) }
   removeItem(key: string) { this.values.delete(key) }
 }
+
+test('persisted environment read used by preflight accepts a valid stored environment outside shared-evidence allowlist', () => {
+  const storage = new MemoryStorage()
+  const environmentKey = `${STORAGE_PREFIX}${projectKey('environment', 'demo')}`
+  storage.values.set(environmentKey, JSON.stringify('Staging'))
+  expect(readPersistedValue(projectKey('environment', 'demo'), 'Production', storage)?.value).toBe('Staging')
+  // handoff-ctx is likewise an ordinary persisted value, not shared evidence.
+  const ctxKey = `${STORAGE_PREFIX}${projectKey('handoff-ctx', 'demo')}`
+  storage.values.set(ctxKey, JSON.stringify('ctx-12345678'))
+  expect(readPersistedValue(projectKey('handoff-ctx', 'demo'), '', storage)?.value).toBe('ctx-12345678')
+})
 
 test('A2 preflight refuses stale plan/environment and toggles only selected scoped index', () => {
   const base = { renderedEnvironment: 'Staging', renderedPlan: { overview: 'A' }, persistedEnvironment: 'Staging', persistedPlan: { overview: 'B' }, currentByEnvironment: { Staging: [false, true, false], Production: [true, false, true] }, environment: 'Staging', index: 0, checked: true }
