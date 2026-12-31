@@ -32,22 +32,15 @@ test('F1 batch rollback restores exact prior raw values and removes absent keys;
   expect(storage.getItem(b)).toBe('also')
 })
 
-test('F2 accepts a valid result against persisted run despite stale rendered snapshot; refuses superseded run', () => {
-  const validForPersisted = (appliedResult: unknown, persistedRun: unknown) =>
-    (appliedResult as { runId: string }).runId === (persistedRun as { runId: string }).runId
-  const accepted = resultIdentityStillCurrent({
-    appliedResult: { runId: 'run-active' },
-    persistedRun: { runId: 'run-active' },
-    isValidForIdentity: validForPersisted,
-  })
-  // Rendered run can be null/older after same-tab export; persisted identity wins.
-  expect(accepted).toBe(true)
-  const superseded = resultIdentityStillCurrent({
-    appliedResult: { runId: 'run-active' },
-    persistedRun: { runId: 'run-newer' },
-    isValidForIdentity: validForPersisted,
-  })
-  expect(superseded).toBe(false)
+test('F2 accepts result bound to persisted active run despite stale render; refuses supersession and binding mismatch', () => {
+  const run = (runId: string, handoffDigest = 'sha256:' + 'a'.repeat(64)) => ({ ctxId: 'ctx-result', runId, specDigest: 'sha256:' + 'b'.repeat(64), handoffDigest, baseCommit: null })
+  const result = (binding: ReturnType<typeof run>) => ({ schemaVersion: 3 as const, ctxId: 'ctx-result', project: { name: 'demo' }, run: binding }) as any
+  const history = { ...run('run-active'), priorSpecs: [] }
+  // Rendered run may still be null or stale immediately after export; helper
+  // only consults persisted run history and the already-validated result.
+  expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: history })).toBe(true)
+  expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: { ...run('run-newer'), priorSpecs: [] } })).toBe(false)
+  expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active', 'sha256:' + 'c'.repeat(64))), persistedHistory: history })).toBe(false)
 })
 
 test('S1 toggle task + provenance batch rolls back both records on second-key failure', () => {

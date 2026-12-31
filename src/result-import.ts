@@ -75,7 +75,7 @@ function resultScopeErrors(result: Result, scope: ResultScope): string[] {
 
 type ExpectedRunBinding = Partial<Pick<ExportedRunRecord, 'specDigest' | 'runId' | 'handoffDigest' | 'baseCommit'>>
 
-function resultRunBindingErrors(run: ResultV3['run'], expected: ExpectedRunBinding): string[] {
+export function resultRunBindingErrors(run: ResultV3['run'], expected: ExpectedRunBinding): string[] {
   const errors: string[] = []
   if (expected.specDigest && run.specDigest !== expected.specDigest)
     errors.push(`specDigest mismatch: result answers spec ${run.specDigest}, current spec is ${expected.specDigest}. Export a fresh handoff and run the agent against it.`)

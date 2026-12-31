@@ -1,4 +1,6 @@
-import { canonicalJson } from './run-contract'
+import { canonicalJson, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
+import { resultRunBindingErrors, type ImportedResult } from './result-import'
+import type { ResultV3 } from './handoff-contract'
 
 export function preflightAttestationUpdate(input: {
   renderedEnvironment: string
@@ -17,11 +19,13 @@ export function preflightAttestationUpdate(input: {
 }
 
 export function resultIdentityStillCurrent(input: {
-  appliedResult: unknown
-  persistedRun: unknown
-  isValidForIdentity: (result: unknown, persistedRun: unknown) => boolean
+  appliedResult: ImportedResult
+  persistedHistory: ExportedRunHistory | null
 }): boolean {
-  // Rendered snapshots can lag same-tab durable writes. The authoritative
-  // decision is whether this result still validates against persisted identity.
-  return input.isValidForIdentity(input.appliedResult, input.persistedRun)
+  if (input.appliedResult.schemaVersion !== 3) return input.persistedHistory === null
+  const applied = input.appliedResult as ImportedResult & { run: ResultV3['run'] }
+  const selected = selectExportedRun(input.persistedHistory, applied.ctxId, applied.run.specDigest)
+  if (selected.status !== 'active') return false
+  const persisted = selected.run as ExportedRunRecord
+  return applied.run.runId === persisted.runId && resultRunBindingErrors(applied.run, persisted).length === 0
 }

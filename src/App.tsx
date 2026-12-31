@@ -864,14 +864,7 @@ function Workspace({
       if (!latestRun || !latestResult || !latestCtx || !latestTasks) return false
       const stillCurrent = resultIdentityStillCurrent({
         appliedResult: applied.result,
-        persistedRun: latestRun.value,
-        isValidForIdentity: (result, run) => Boolean(currentResult(
-          result as ImportedResult,
-          currentCtxId,
-          run as ExportedRunHistory | null,
-          currentSpec.specDigest,
-          resultScope,
-        )),
+        persistedHistory: latestRun.value,
       })
       if (!stillCurrent) return false
       const persistedTasks = latestTasks
