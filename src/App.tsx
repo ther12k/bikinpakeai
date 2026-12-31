@@ -886,10 +886,14 @@ function Workspace({
         sources: readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)?.value,
         stale: readPersistedValue<number[]>(projectKey('plan-stage-review', project), [])?.value,
       }, result: latestResult.value })) return false
+      // `selectExportedRun` validates the exact active spec binding across
+      // latest + priorSpecs. Do not require the match to be top-level: a
+      // second valid spec export may promote another run while this one
+      // remains active in history.
       const stillCurrent = resultIdentityStillCurrent({
         appliedResult: applied.result,
         persistedHistory: latestRun.value,
-      }) && (applied.result.schemaVersion !== 3 || latestRun.value?.runId === applied.result.run.runId && latestRun.value.specDigest === applied.result.run.specDigest)
+      })
       if (!stillCurrent) return false
       const persistedTasks = latestTasks
       const persistedRecord = readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)

@@ -53,6 +53,9 @@ test('F2 accepts result bound to persisted active run despite stale render; refu
   // Rendered run may still be null or stale immediately after export; helper
   // only consults persisted run history and the already-validated result.
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: history })).toBe(true)
+  // Fixture B history may be promoted by another spec export; the exact
+  // run remains valid in priorSpecs and must still attach.
+  expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: { ...{ ...run('run-other'), ctxId: 'ctx-other', specDigest: 'sha256:' + 'd'.repeat(64) }, priorSpecs: [run('run-active')] } })).toBe(true)
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active')), persistedHistory: { ...run('run-newer'), priorSpecs: [] } })).toBe(false)
   expect(resultIdentityStillCurrent({ appliedResult: result(run('run-active', 'sha256:' + 'c'.repeat(64))), persistedHistory: history })).toBe(false)
 })
