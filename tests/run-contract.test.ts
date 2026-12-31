@@ -14,9 +14,14 @@ import {
 import {
   canonicalJson,
   digestOf,
+  exportGenerationPosition,
   generateRunId,
+  hasHandoffWriteHold,
   isRunId,
+  nextExportGeneration,
+  recordExportedRun,
   sha256Hex,
+  type ExportedRunHistory,
 } from '../src/run-contract'
 import {
   applyResultImport,
@@ -59,7 +64,7 @@ const input: HandoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
-  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'] },
+  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'], requirements: [], flows: [], scope: [] },
   boardTasks: [
     {
       id: 'task-1', number: 1, title: 'Build booking flow',
@@ -184,7 +189,7 @@ describe('handoff v3 run binding', () => {
     expect(a.run.handoffDigest).not.toBe(b.run.handoffDigest)
     const changed = buildHandoff({
       ...input,
-      plan: { overview: 'Different scope.', criteria: [] },
+      plan: { ...input.plan, overview: 'Different scope.', criteria: [] },
     })
     expect(changed.ctxId).not.toBe(a.ctxId)
     expect(changed.run.specDigest).not.toBe(a.run.specDigest)
@@ -357,21 +362,22 @@ describe('import run binding', () => {
     expect(applyResultImport(specOnly).ok).toBe(true)
   })
 
-  test('legacy v1 imports as legacy provenance, never upgraded', () => {
+  test('legacy v1 stays readable but cannot answer the intent-bound spec', () => {
     const legacyText = readFileSync(
       new URL('../examples/bikinpakeai-result.v1.json', import.meta.url),
       'utf8',
     )
-    const applied = applyResultImport({
+    const historical = {
       text: legacyText,
       expectedCtxId: 'ctx-09511932',
-      expectedSpecDigest: handoff.run.specDigest,
-      expectedRunId: handoff.run.runId,
-      expectedHandoffDigest: handoff.run.handoffDigest,
       projectName: 'Klinik Gigi',
       boardTaskIds: ['task-1', 'task-2'],
       implementation: [true, false, false],
+    }
+    expect(applyResultImport({ ...historical, expectedSpecDigest: handoff.run.specDigest })).toMatchObject({
+      ok: false, errors: [expect.stringContaining('does not bind approved intent')],
     })
+    const applied = applyResultImport(historical)
     expect(applied.ok).toBe(true)
     if (!applied.ok) return
     expect(applied.value.provenance).toBe('legacy-v1')
@@ -549,16 +555,23 @@ describe('snapshot handoff-run + pin binding', () => {
   })
 
   test('valid handoff-run round-trips; malformed rejected', () => {
+    const prior = exportedRunRecordOf(buildHandoff({ ...input, branch: 'previous', runId: OTHER_RUN_ID }))
+    const history = { ...runRecord, priorSpecs: [prior] }
     const parsed = parseProjectSnapshot(
-      snapshotText({ ...completeState('X'), 'handoff-run-X': runRecord }),
+      snapshotText({ ...completeState('X'), 'handoff-run-X': history }),
     )
-    expect(parsed.state[projectKey('handoff-run', 'X')]).toEqual(runRecord)
+    expect(parsed.state[projectKey('handoff-run', 'X')]).toEqual(history)
     expect(isValidStoredEntry('handoff-run', runRecord)).toBe(true)
     expect(isValidStoredEntry('handoff-run', null)).toBe(true)
     for (const bad of [
       { ...runRecord, runId: 'run-nope' },
       { ...runRecord, specDigest: 'sha256:xyz' },
       { ...runRecord, baseCommit: 'not-a-sha!' },
+      { ...history, priorSpecs: 'not-an-array' },
+      { ...history, priorSpecs: [{ ...prior, handoffDigest: '' }] },
+      { ...history, priorSpecs: [runRecord] },
+      { ...history, priorSpecs: [prior, prior] },
+      { ...history, priorSpecs: [{ ...prior, priorSpecs: [] }] },
       { ctxId: handoff.ctxId },
       'run-11111111',
     ]) {
@@ -758,7 +771,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
   test('record for another spec is not the active run', () => {
     const otherSpec = buildHandoff({
       ...input,
-      plan: { overview: 'Other scope.', criteria: [] },
+      plan: { ...input.plan, overview: 'Other scope.', criteria: [] },
     })
     expect(activeExportedRun(recordA, otherSpec.ctxId)).toBeNull()
     const applied = importFor(handoffA)
@@ -895,7 +908,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(
       specIdentityOf({
         ...input,
-        plan: { overview: 'Different.', criteria: [] },
+        plan: { ...input.plan, overview: 'Different.', criteria: [] },
       }).ctxId,
     ).not.toBe(identity.ctxId)
     // Bare export records explicit null repository, not a missing field.
@@ -907,9 +920,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
       projectName: 'Klinik Gigi',
       ctxId: handoffA.ctxId,
       specDigest: handoffA.run.specDigest,
-      runId: recordA.runId,
-      handoffDigest: recordA.handoffDigest,
-      baseCommit: recordA.baseCommit,
+      exportedRun: recordA,
       ...over,
     })
     const runDelayed = async (current: ResultImportContext | null) => {
@@ -939,7 +950,7 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     expect(ok.outcome.ok).toBe(true)
     expect(ok.applied).toBe(true)
     // Run B exported during the read: cancelled, apply never runs.
-    const runChanged = await runDelayed(context({ runId: recordB.runId }))
+    const runChanged = await runDelayed(context({ exportedRun: recordB }))
     expect(runChanged.outcome.ok).toBe(false)
     expect(runChanged.applied).toBe(false)
     if (!runChanged.outcome.ok)
@@ -949,6 +960,8 @@ describe('active run currency (Dot PR #16 P1/P2/P3)', () => {
     // Spec change and project switch (unmounted -> null) also cancel.
     for (const current of [
       context({ ctxId: 'ctx-00000000', specDigest: digestOf({ x: 1 }) }),
+      context({ exportedRun: { ...recordA, ctxId: 'ctx-00000000' } }),
+      context({ exportedRun: { ...recordA, specDigest: digestOf({ x: 1 }) } }),
       context({ projectName: 'Other' }),
       null,
     ]) {
@@ -1020,7 +1033,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
   test('manual ready (attested, not simulated), never imported -> first v3 export holds readiness until matching result', () => {
     // Pre-export manual mode: manual attestation passes; simulation never does.
     const manual = buildTestsDone({
-      imported: null, currentCtxId: 'ctx-x', activeRun: null,
+      imported: null, currentCtxId: 'ctx-x', exportedRun: null,
       implementationComplete: true,
       manualCheckAttestations: {
         build: true, typecheck: true, unit: true, ui: true,
@@ -1035,7 +1048,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     const record = exportedRunRecordOf(handoff)
     expect(isResultExpired(null, handoff.ctxId, record)).toBe(false)
     const held = buildTestsDone({
-      imported: null, currentCtxId: handoff.ctxId, activeRun: record,
+      imported: null, currentCtxId: handoff.ctxId, exportedRun: record,
       implementationComplete: true,
       manualCheckAttestations: {
         build: true, typecheck: true, unit: true, ui: true,
@@ -1065,7 +1078,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     if (!applied.ok) return
     const restored = buildTestsDone({
       imported: applied.value.result, currentCtxId: handoff.ctxId,
-      activeRun: record, implementationComplete: true,
+      exportedRun: record, implementationComplete: true,
     })
     expect(restored).toMatchObject({
       buildDone: true, testsDone: true, awaitingActiveRunResult: false,
@@ -1073,7 +1086,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     // A record for another spec is not an active run: manual rules.
     expect(
       buildTestsDone({
-        imported: null, currentCtxId: 'ctx-other', activeRun: record,
+        imported: null, currentCtxId: 'ctx-other', exportedRun: record,
         implementationComplete: true,
       }).awaitingActiveRunResult,
     ).toBe(false)
@@ -1081,7 +1094,14 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
 
   test('delayed copy finishing after a newer export does not overwrite its record', async () => {
     const guard = new ExportOrderGuard()
-    const records: string[] = []
+    const runA = exportedRunRecordOf(buildHandoff(bareInput))
+    const runB = { ...runA, runId: generateRunId() }
+    const copyOrder = nextExportGeneration(null, [])
+    const hold = { attemptId: generateRunId(), ctxId: runA.ctxId, specDigest: runA.specDigest, repositoryId: null, exportGeneration: copyOrder }
+    const generationB = nextExportGeneration(null, JSON.parse(JSON.stringify([hold])))
+    expect(generationB).toBeGreaterThan(copyOrder)
+    let history: ExportedRunHistory | null = null
+    let position: ReturnType<typeof exportGenerationPosition> | undefined
     let releaseCopy!: () => void
     const clipboardGate = new Promise<void>((resolve) => {
       releaseCopy = resolve
@@ -1090,24 +1110,67 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
     const generationA = guard.begin('Project A')
     let staleA = false
     const copyA = copyAgentPrompt({
-      text: 'prompt A', ctxId: 'ctx-a', run: 'run-a',
-      onExportHandoff: (_ctx, run) => records.push(run as string),
+      text: 'prompt A', ctxId: runA.ctxId, run: runA,
+      onExportHandoff: () => { position = exportGenerationPosition(history, runA, copyOrder) },
       clipboard: { writeText: () => clipboardGate },
       isCurrent: () => guard.isCurrent(generationA, 'Project A'),
       onStale: () => { staleA = true },
     })
     // A newer export (download) begins generation 2 and records run B.
     guard.begin('Project A')
-    records.push('run-b')
+    expect(exportGenerationPosition(history, runB, generationB)).toBe('latest')
+    history = JSON.parse(JSON.stringify(recordExportedRun(history, { ...runB, exportGeneration: generationB })))
     releaseCopy()
     expect(await copyA).toBe(true) // clipboard write itself succeeded
     expect(staleA).toBe(true)
-    expect(records).toEqual(['run-b']) // A never overwrote B
+    expect(position).toBe('superseded')
     // Owner mismatch / invalidation are stale too.
     const generationC = guard.begin('Project A')
     expect(guard.isCurrent(generationC, 'Project B')).toBe(false)
     guard.invalidate()
     expect(guard.isCurrent(generationC, 'Project A')).toBe(false)
+  })
+
+  test('unconfirmed repository writes are stored and hold only matching or contradictory spec identities', () => {
+    const exported = exportedRunRecordOf(buildHandoff(bareInput))
+    const other = exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' }))
+    const hold = { attemptId: generateRunId(), ctxId: exported.ctxId, specDigest: exported.specDigest, repositoryId: 'repo-1' }
+    expect(isValidStoredEntry('handoff-write-holds', [hold])).toBe(true)
+    expect(isValidStoredEntry('handoff-write-holds', [hold, hold])).toBe(false)
+    expect(hasHandoffWriteHold([hold], exported.ctxId, exported.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], exported.ctxId, other.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], other.ctxId, exported.specDigest)).toBe(true)
+    expect(hasHandoffWriteHold([hold], other.ctxId, other.specDigest)).toBe(false)
+  })
+
+  test('delayed successful write cannot overwrite a newer export of the same spec', () => {
+    const write = exportedRunRecordOf(buildHandoff(bareInput))
+    const download = { ...write, runId: generateRunId(), exportGeneration: 2 }
+    expect(exportGenerationPosition(download, write, 1)).toBe('superseded')
+  })
+
+  test('newer attempts without success and activity in other projects do not discard successful writes', () => {
+    const write = exportedRunRecordOf(buildHandoff(bareInput))
+    const hold = { attemptId: generateRunId(), ctxId: write.ctxId, specDigest: write.specDigest, repositoryId: null, exportGeneration: 2 }
+    expect(nextExportGeneration(null, [hold])).toBe(3)
+    expect(nextExportGeneration(null, [])).toBe(1)
+    expect(exportGenerationPosition(null, write, 1)).toBe('latest')
+  })
+
+  test('delayed successful write supersedes its own spec in history without displacing a newer spec', () => {
+    const accepted = exportedRunRecordOf(buildHandoff(bareInput))
+    const write = { ...accepted, runId: generateRunId() }
+    const unrelated = { ...exportedRunRecordOf(buildHandoff({ ...bareInput, branch: 'other-branch' })), exportGeneration: 2 }
+    const history = recordExportedRun(accepted, unrelated)
+    expect(exportGenerationPosition(history, write, 1)).toBe('historical')
+    const historicalWrite = { ...write, exportGeneration: 1 }
+    const updated = recordExportedRun(history, historicalWrite, false)
+    const expected = { ...historicalWrite, supersededRunIds: [accepted.runId] }
+    expect(updated.runId).toBe(unrelated.runId)
+    expect(updated.priorSpecs).toEqual([expected])
+    expect(activeExportedRun(updated, write.ctxId, write.specDigest)).toEqual(expected)
+    expect(exportGenerationPosition(updated, write, 1)).toBe('superseded')
+    expect(isValidStoredEntry('handoff-run', updated)).toBe(true)
   })
 
   test('companion exports reuse the outstanding run; changed binding or accepted result mints', () => {
@@ -1154,7 +1217,7 @@ describe('PR #16 Dot 88 / Gemini 86 fix loop', () => {
       { ...bareInput, repositoryId: null, baseCommit: null },
       {
         ...bareInput, repositoryId: 'repo-1',
-        plan: { overview: 'Other scope.', criteria: [] },
+        plan: { ...input.plan, overview: 'Other scope.', criteria: [] },
       },
       // Non-spec content drift (agent) changes the handoff digest:
       // mint rather than rebind the same runId to different content.

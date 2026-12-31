@@ -85,7 +85,7 @@ try {
   const page = await ctx.newPage()
   page.on('pageerror', (e) => { pageErrors.push(e.message); console.log('PAGEERROR', e.message) })
 
-  const storedResult = (project) => page.evaluate((name) => {
+  const storedResult = (project, target = page) => target.evaluate((name) => {
     const key = `studio-v1:p:${name.length}:${name}:imported-result`
     const raw = localStorage.getItem(key)
     return raw === null ? null : JSON.parse(raw)
@@ -186,20 +186,20 @@ try {
     }
   }
 
-  async function createProject(name) {
-    const input = page.locator('#new-project-name')
+  async function createProject(name, target = page) {
+    const input = target.locator('#new-project-name')
     // Boot hydrates the project store before either surface mounts.
-    await page.locator('#new-project-name, button.project-select').first()
+    await target.locator('#new-project-name, button.project-select').first()
       .waitFor({ state: 'visible', timeout: 30000 })
     if (!(await input.isVisible().catch(() => false))) {
-      await page.getByRole('button', { name: 'Switch project' }).click()
-      await page.getByRole('button', { name: 'Create project', exact: true }).click()
+      await target.getByRole('button', { name: 'Switch project' }).click()
+      await target.getByRole('button', { name: 'Create project', exact: true }).click()
     }
     await input.waitFor({ timeout: 15000 })
     await input.fill(name)
-    await page.evaluate(() => document.querySelector('input[value="blank"]').click())
-    await page.getByRole('button', { name: /create project/i }).click()
-    await page.locator('button.project-select').getByText(name, { exact: true }).waitFor({ timeout: 15000 })
+    await target.evaluate(() => document.querySelector('input[value="blank"]').click())
+    await target.getByRole('button', { name: /create project/i }).click()
+    await target.locator('button.project-select').getByText(name, { exact: true }).waitFor({ timeout: 15000 })
   }
 
   async function switchProject(name) {
@@ -209,13 +209,18 @@ try {
     await page.waitForTimeout(500)
   }
 
-  async function advanceToDevelopment() {
-    await page.getByRole('button', { name: /generate tasks & continue/i }).click()
-    await page.getByRole('button', { name: /approve tasks & start design/i }).waitFor({ timeout: 30000 })
-    await page.getByRole('button', { name: /approve tasks & start design/i }).click()
-    await page.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
-    await page.getByLabel('Import run result JSON file').waitFor({ state: 'attached', timeout: 15000 })
-    await page.waitForTimeout(500)
+  async function advanceToDevelopment(target = page) {
+    await target.getByRole('button', { name: /generate tasks & continue|review task board/i }).click()
+    await target.getByRole('button', { name: /approve tasks & start design/i }).click({ timeout: 30000 })
+    await target.getByRole('button', { name: /approve design & continue|continue without screens/i }).click()
+    await target.getByLabel('Import run result JSON file').waitFor({ state: 'attached', timeout: 15000 })
+    await target.waitForTimeout(500)
+  }
+
+  async function editOverview(target, overview) {
+    await target.locator('[data-planning-trigger="map-overview"]').click()
+    await target.getByLabel('Product overview', { exact: true }).fill(overview)
+    await target.getByRole('button', { name: 'Save changes' }).click()
   }
 
   async function importResultFile(filePath) {
@@ -228,6 +233,7 @@ try {
   // Project A: export a real handoff through the Manual UI. The
   // downloaded identity (ctx/run/digests) is the oracle below.
   await createProject(PROJECT_A)
+  await editOverview(page, 'A manual execution workspace for the release team.')
   await advanceToDevelopment()
   await page.getByLabel('Your execution model').fill('manual-binding-model')
   await page.getByRole('button', { name: /confirm design/i }).click()
@@ -258,10 +264,11 @@ try {
     agent: { name: AGENT },
     status: 'completed',
     summary: SUMMARY,
-    tasks: [{ id: 'impl-01', status: 'done' }],
+    tasks: [...handoff.tasks, ...handoff.implementation].map(({ id }) => ({ id, status: 'done' })),
     changedFiles: [{ path: 'src/manual-binding.txt', change: 'added' }],
     commit: { sha: HEAD, branch: 'manual-binding' },
-    verification: [{ command: 'manual-binding-check', status: 'passed' }],
+    verification: ['bun run build', 'bunx tsc --noEmit', 'bun test tests/', 'bun run e2e']
+      .map((command) => ({ command, status: 'passed' })),
     artifacts: [],
     notes: ['Manual binding e2e fixture; not a live-provider run.'],
   }
@@ -442,6 +449,97 @@ try {
       + `idbProjectId=${alphaAfterEviction?.projectId} idbError=${idbAfterEviction.error ?? 'none'}`)
   if (!skipShots) await page.screenshot({ path: path.join(outputDir, '04-alpha-after-cache-eviction.png'), fullPage: true })
 
+  const completion = (target) => target.locator('.step-connector').evaluateAll((connectors) =>
+    connectors.slice(3, 5).map((item) => item.classList.contains('complete')))
+  const exportRun = async (name, target = page) => {
+    await target.getByLabel('Your execution model').fill('manual-binding-model')
+    await target.getByRole('button', { name: /confirm design/i }).click()
+    const [file] = await Promise.all([
+      target.waitForEvent('download'),
+      target.getByRole('button', { name: /download bikinpakeai-handoff/i }).click(),
+    ])
+    const filePath = path.join(outputDir, name)
+    await file.saveAs(filePath)
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  }
+  const setFrontend = async (frontend) => {
+    await page.getByRole('button', { name: 'Manage stack' }).click()
+    await page.getByLabel('Frontend', { exact: true }).selectOption(frontend)
+    await page.getByRole('button', { name: 'Save stack' }).click()
+  }
+  const initialStages = await completion(page)
+  const successor = await exportRun('handoff-successor.v3.json')
+  const runningStages = await completion(page)
+  record('Same-spec export B supersedes A', initialStages.length === 2 && initialStages.every(Boolean)
+    && runningStages.length === 2 && !runningStages.some(Boolean)
+    && successor.run.runId !== handoff.run.runId && successor.run.specDigest === handoff.run.specDigest,
+  `stages ${initialStages} -> ${runningStages}; B=${successor.run.runId}`)
+
+  await setFrontend('Next.js')
+  const otherStack = await exportRun('handoff-other-stack.v3.json')
+  await setFrontend(handoff.repository.stack.Frontend)
+  const rejectReplay = async (target) => {
+    const stagesBefore = await completion(target)
+    const before = await storedResult(PROJECT_A, target)
+    const history = await target.getByRole('status').filter({ hasText: 'Expired result (history)' }).isVisible()
+    await target.getByLabel('Import run result JSON file').setInputFiles(resultPath)
+    const alert = target.locator('p.import-error[role="alert"]', { hasText: /runId mismatch/ })
+    await alert.waitFor({ timeout: 10000 })
+    const stagesAfter = await completion(target)
+    const after = await storedResult(PROJECT_A, target)
+    return history && stagesBefore.length === 2 && !stagesBefore.some(Boolean)
+      && stagesAfter.length === 2 && !stagesAfter.some(Boolean)
+      && (await alert.innerText()).includes(successor.run.runId)
+      && before?.run.runId === handoff.run.runId && after?.importedAt === before.importedAt
+  }
+  record('Stack round-trip still rejects superseded A', await rejectReplay(page)
+    && otherStack.run.specDigest !== handoff.run.specDigest,
+  `C=${otherStack.run.runId}; replay must still answer B=${successor.run.runId}`)
+
+  await page.getByRole('button', { name: 'Switch project' }).click()
+  page.once('dialog', (dialog) => dialog.accept())
+  const [backup] = await Promise.all([
+    page.waitForEvent('download'), page.getByRole('button', { name: 'Export private backup (v2)' }).click(),
+  ])
+  const backupPath = path.join(outputDir, 'supersession-backup.json')
+  await backup.saveAs(backupPath)
+  const restoreContext = await browser.newContext()
+  const restored = await restoreContext.newPage()
+  restored.on('dialog', (dialog) => dialog.accept())
+  restored.on('pageerror', (error) => pageErrors.push(error.message))
+  await restored.goto(`http://127.0.0.1:${port}/`, { waitUntil: 'domcontentloaded' })
+  await createProject('Restore destination', restored)
+  await restored.getByLabel('Import project JSON file').setInputFiles(backupPath)
+  await restored.locator('button.project-select').getByText(PROJECT_A, { exact: true }).waitFor({ timeout: 15000 })
+  record('Private backup restore preserves B and rejects A', await rejectReplay(restored),
+    `restored ${PROJECT_A}; replay still requires B=${successor.run.runId}`)
+
+  const successorResult = path.join(outputDir, 'result-successor.v3.json')
+  const { runId, specDigest, handoffDigest, baseCommit } = successor.run
+  fs.writeFileSync(successorResult, JSON.stringify({
+    ...result, run: { ...result.run, runId, specDigest, handoffDigest, baseCommit },
+  }))
+  await restored.getByLabel('Import run result JSON file').setInputFiles(successorResult)
+  await restored.getByRole('status').filter({ hasText: 'Agent-reported result attached:' }).waitFor({ timeout: 10000 })
+  const finalStages = await completion(restored)
+  record('Unrelated export C does not block result B', (await storedResult(PROJECT_A, restored))?.run.runId === runId
+    && finalStages.length === 2 && finalStages.every(Boolean), `restored stages: ${finalStages}`)
+
+  const afterB = await exportRun('handoff-after-b.v3.json', restored)
+  await restored.locator('.stage-step').nth(0).click()
+  await editOverview(restored, 'A temporary overview that will not be approved.')
+  await editOverview(restored, handoff.plan.overview)
+  await advanceToDevelopment(restored)
+  await restored.getByLabel('Import run result JSON file').setInputFiles(successorResult)
+  const afterPlanEdit = restored.locator('p.import-error[role="alert"]', { hasText: /runId mismatch/ })
+  await afterPlanEdit.waitFor({ timeout: 10000 })
+  const editedStages = await completion(restored)
+  record('Reverted plan edits do not revive superseded B', afterB.run.specDigest === specDigest && afterB.run.runId !== runId
+    && (await afterPlanEdit.innerText()).includes(afterB.run.runId)
+    && editedStages.length === 2 && !editedStages.some(Boolean) && (await storedResult(PROJECT_A, restored)) === null,
+  `after reapproval, replay of ${runId} must still answer ${afterB.run.runId}`)
+  await restoreContext.close()
+
   record('No page errors', pageErrors.length === 0, pageErrors.join('; ') || 'none')
   fs.writeFileSync(path.join(outputDir, 'report-manual.json'),
     JSON.stringify({
@@ -469,6 +567,11 @@ const EXPECTED = [
   'IndexedDB write-through landed (polled, not slept)',
   'Binding persists across reload, B still clean',
   'Binding restored from IndexedDB after localStorage eviction',
+  'Same-spec export B supersedes A',
+  'Stack round-trip still rejects superseded A',
+  'Private backup restore preserves B and rejects A',
+  'Unrelated export C does not block result B',
+  'Reverted plan edits do not revive superseded B',
   'No page errors',
 ]
 const missing = EXPECTED.filter((name) => !checks.some((c) => c.name === name))

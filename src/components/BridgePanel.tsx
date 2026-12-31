@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { FolderGit2, Link2, Unlink } from 'lucide-react'
 import {
   evidenceLabel,
   matchResultToRepo,
-  bindStrictOnExport,
-  bindStrictOnImport,
+  bindStrictOnContextChange,
   evidenceGateRequired,
   expectedBindingFromPin,
   expectedBindingFromRecord,
@@ -18,8 +17,8 @@ import {
   type RepoState,
   type StrictEvidence,
 } from '../bridge-evidence'
-import { sameCommit, type ExportedRunRecord } from '../run-contract'
-import type { AppliedResult, ImportedResult } from '../result-import'
+import { sameCommit, type ExportedRunHistory, type ExportedRunRecord } from '../run-contract'
+import { currentResult, type AppliedResult, type ImportedResult, type ResultScope } from '../result-import'
 import type { Validation } from '../handoff-contract'
 import {
   compareChangedFiles,
@@ -38,6 +37,7 @@ import {
 import { useStored } from '../model'
 import type { PreviewProbe } from '../preview-probe'
 import { projectKey } from '../storage-keys'
+import { acceptAndNotify } from '../evidence-commit'
 import {
   githubEvidence,
   validateGithubObservation,
@@ -58,6 +58,16 @@ import {
   type DeploymentConnection,
 } from '../deployment-evidence'
 
+export type BridgeHandoffWriteOutcome =
+  | { ok: true }
+  | { ok: false; outcome: 'not-written' | 'unknown'; error: string }
+
+const unconfirmedWrite = (detail?: string): BridgeHandoffWriteOutcome => ({
+  ok: false,
+  outcome: 'unknown',
+  error: `Write outcome unknown${detail ? ` (${detail})` : ''}. Inspect the repository, then confirm a fresh repository write before using release evidence for this spec.`,
+})
+
 export type BridgeConnection = {
   repo: RepoState | null
   pin: EvidencePin | null
@@ -69,12 +79,10 @@ export type BridgeConnection = {
    * across disconnect until explicit manual mode. */
   repoMatchRequired: boolean
   returnToManual: () => void
-  /** Bind strict mode to a just-exported run immediately when
-   * connected (no waiting for the next poll). */
-  bindStrictToExport: (run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
+  isConnected: () => boolean
   /** Bridge-detected result awaiting review; never auto-applied. */
   pendingResult: PendingResult | null
-  acceptPendingResult: () => void
+  acceptPendingResult: () => Promise<boolean>
   dismissPendingResult: () => void
   /** Bridge-observed diff of the pending/imported result's run
    * (base..head for v3, single commit for legacy). */
@@ -111,7 +119,7 @@ export type BridgeConnection = {
     expectedExisting: Record<string, string | null>
     expectedRepoId: string
     expectedHead: string
-  }) => Promise<{ ok: boolean; error?: string }>
+  }, expected: Pick<ExportedRunRecord, 'runId' | 'handoffDigest'>) => Promise<BridgeHandoffWriteOutcome>
   /** Locally verified runner (PR #19): session-only record minted
    * by the bridge; never persisted/imported. verified only while
    * run/head/digest/repo bindings all still hold. */
@@ -197,15 +205,17 @@ function diffIdentityOk(
  * Token is memory-only: never stored, never in snapshots/exports. */
 export function useBridgeConnection(
   project: string,
-  importedResult: ImportedResult | null,
+  storedResult: ImportedResult | null,
   options?: {
     /** Same validation as manual import (ctx/project/task matching). */
     validateResult?: (text: string) => Validation<AppliedResult>
-    onAcceptResult?: (applied: AppliedResult) => void
+    onAcceptResult?: (applied: AppliedResult) => Promise<boolean> | boolean
     /** Changes when the spec changes; pending review revalidates. */
     validationKey?: string
     /** Current spec ctx; expires a result/pin from another spec. */
     currentCtxId?: string
+    currentSpecDigest?: string
+    resultScope?: ResultScope
     /** Active exported run for the current spec. Exporting a newer run
      * downgrades the previous result/pin at use time (Dot PR #16 P1)
      * and binds repo matching to the recorded base/repository (P2). */
@@ -213,9 +223,16 @@ export function useBridgeConnection(
     /** Locally recorded export even when temporarily inactive (spec
      * drift): strict binding must not bind expired history while an
      * export is outstanding. */
-    exportedRun?: ExportedRunRecord | null
+    exportedRun?: ExportedRunHistory | null
   },
 ): BridgeConnection {
+  const importedResult = currentResult(
+    storedResult,
+    options?.currentCtxId ?? storedResult?.ctxId ?? '',
+    options?.exportedRun,
+    options?.currentSpecDigest,
+    options?.resultScope,
+  )
   const [repo, setRepo] = useState<RepoState | null>(null)
   // Strict mode + pin persist per project (PR #10): the release gate
   // must survive reload and the v1->v2 store migration. No token here.
@@ -231,8 +248,14 @@ export function useBridgeConnection(
   const [busy, setBusy] = useState(false)
   const session = useRef<{ baseUrl: string; token: string; gen: number } | null>(null)
   const generation = useRef(0)
+  useLayoutEffect(() => () => {
+    session.current = null
+    generation.current++
+  }, [project])
   const probeSeq = useRef(0)
   const [pendingResult, setPendingResult] = useState<PendingResult | null>(null)
+  const pendingResultRef = useRef<PendingResult | null>(null)
+  useEffect(() => { pendingResultRef.current = pendingResult }, [pendingResult])
   const [commitDiff, setCommitDiff] = useState<BridgeConnection['commitDiff']>(null)
   const [commitDiffError, setCommitDiffError] = useState('')
   const [commitDiffErrorFor, setCommitDiffErrorFor] = useState<{
@@ -312,33 +335,7 @@ export function useBridgeConnection(
     return undefined
   }, [])
 
-  const observe = useCallback(
-    (state: RepoState) => {
-      setRepo(state)
-      // A fresh observation that matches earns (or restores) the pin;
-      // a non-matching observation leaves the old pin stale, which
-      // evidenceLabel reports as a downgrade. Matching is checked
-      // against the active exported run: a superseded result cannot
-      // re-earn a pin, and a different repository/base cannot match.
-      // Entering bridge mode is explicit strict mode for this
-      // project/run, whether or not a match is earned yet.
-      setStrict((strict) =>
-        nextStrictRecord({
-          strict,
-          project,
-          result: importedResult,
-          activeRun: callbacks.current?.activeRun ?? null,
-          outstandingRun: callbacks.current?.exportedRun ?? null,
-        }),
-      )
-      // Pin earning waits for the observed run diff (PR #17 S1b):
-      // repo state alone no longer raises Repo matched, so a result
-      // whose reported changed files mismatch the observed diff can
-      // never be pinned. The pin effect below runs when the diff
-      // for the imported result arrives.
-    },
-    [importedResult, project],
-  )
+  const observe = setRepo
 
   const refresh = useCallback(async (): Promise<RepoState | null> => {
     const active = session.current
@@ -390,7 +387,8 @@ export function useBridgeConnection(
   // unavailable recheck downgrades its stored claim. A newer
   // exported run re-runs this against the new binding, so the old
   // result cannot keep (or re-earn) its pin for the new run.
-  const activeRunId = options?.activeRun?.runId ?? null
+  const activeRun = options?.activeRun ?? null
+  const activeRunId = activeRun?.runId ?? null
   useEffect(() => {
     if (!repo || !importedResult?.commit) return
     const forBase =
@@ -429,20 +427,22 @@ export function useBridgeConnection(
     expectedBindingFor,
   ])
 
-  // Bind strict mode to a newly imported run immediately while the
-  // bridge is active, not at the next observation/fetch.
-  useEffect(() => {
+  // Bind on commit, before a disconnect can follow a spec switch, even
+  // when the newly active export has no result and no poll has run.
+  const connected = Boolean(repo)
+  useLayoutEffect(() => {
+    if (!connected || (!importedResult && !activeRun)) return
     setStrict((strict) =>
-      bindStrictOnImport({
+      bindStrictOnContextChange({
         strict,
-        connected: Boolean(repo),
+        connected,
         project,
         result: importedResult,
-        activeRun: callbacks.current?.activeRun ?? null,
+        activeRun,
         outstandingRun: callbacks.current?.exportedRun ?? null,
       }),
     )
-  }, [repo, project, importedResult])
+  }, [connected, project, importedResult, activeRun, setStrict])
 
   const connect = useCallback(
     async (baseUrl: string, code: string) => {
@@ -486,6 +486,13 @@ export function useBridgeConnection(
         if (!res.ok) throw new Error(body.error ?? `pairing failed (${res.status})`)
         if (gen !== generation.current) return
         session.current = { baseUrl: base, token: body.token, gen }
+        setStrict((strict) => nextStrictRecord({
+          strict,
+          project,
+          result: importedRef.current,
+          activeRun: callbacks.current?.activeRun ?? null,
+          outstandingRun: callbacks.current?.exportedRun ?? null,
+        }))
         observe(body.repo as RepoState)
       } catch (e) {
         if (gen === generation.current)
@@ -494,7 +501,7 @@ export function useBridgeConnection(
         if (gen === generation.current) setBusy(false)
       }
     },
-    [observe, invalidateVercel],
+    [observe, invalidateVercel, project, setStrict],
   )
 
   const disconnect = useCallback(async () => {
@@ -721,9 +728,9 @@ export function useBridgeConnection(
       expectedExisting: Record<string, string | null>
       expectedRepoId: string
       expectedHead: string
-    }): Promise<{ ok: boolean; error?: string }> => {
+    }, expected: Pick<ExportedRunRecord, 'runId' | 'handoffDigest'>): Promise<BridgeHandoffWriteOutcome> => {
       const active = session.current
-      if (!active) return { ok: false, error: 'Connect the bridge before writing the handoff.' }
+      if (!active) return { ok: false, outcome: 'not-written', error: 'Connect the bridge before writing the handoff.' }
       setBusy(true)
       try {
         const res = await fetch(`${active.baseUrl}/api/handoff/write`, {
@@ -737,15 +744,21 @@ export function useBridgeConnection(
           body: JSON.stringify({ confirmed: true, ...input }),
         })
         const body = await res.json().catch(() => null)
-        if (session.current?.gen !== active.gen)
-          return { ok: false, error: 'Bridge session changed during the write — check the repository files before retrying.' }
-        if (!res.ok)
-          return { ok: false, error: body?.error ?? `handoff write failed (${res.status})` }
-        if (body?.repo) observe(body.repo as RepoState)
-        setError('')
+        if (!res.ok) {
+          const error = typeof body?.error === 'string' ? body.error : `HTTP ${res.status}`
+          return body?.outcome === 'not-written'
+            ? { ok: false, outcome: 'not-written', error }
+            : unconfirmedWrite(error)
+        }
+        if (body?.ok !== true || body.runId !== expected.runId || body.handoffDigest !== expected.handoffDigest)
+          return unconfirmedWrite('the bridge did not confirm the requested run and digest')
+        if (session.current?.gen === active.gen) {
+          if (body?.repo) observe(body.repo as RepoState)
+          setError('')
+        }
         return { ok: true }
       } catch {
-        return { ok: false, error: 'Write outcome unknown (network error) — refresh and inspect the repository handoff files before retrying or downloading.' }
+        return unconfirmedWrite('network error')
       } finally {
         if (session.current?.gen === active.gen) setBusy(false)
       }
@@ -1076,10 +1089,13 @@ export function useBridgeConnection(
   )
 
   const label = evidenceLabel({
-    result: importedResult,
+    result: storedResult,
     repo,
     pin,
     currentCtxId: options?.currentCtxId,
+    currentSpecDigest: options?.currentSpecDigest,
+    resultScope: options?.resultScope,
+    exportedRun: options?.exportedRun,
     activeRun: options?.activeRun ?? null,
   })
   return {
@@ -1087,44 +1103,32 @@ export function useBridgeConnection(
     pin,
     label,
     expectedBinding: expectedBindingFor(),
-    repoMatchRequired: evidenceGateRequired({ connected: Boolean(repo), strict, project, result: importedResult, activeRun: options?.activeRun ?? null }),
+    repoMatchRequired: evidenceGateRequired({ connected, strict, project, result: importedResult, activeRun }),
     // Explicit manual mode: the only way the stricter gate relaxes.
     returnToManual: () => { setPin(null); setStrict(null) },
-    bindStrictToExport: (run, connectedAtDispatch = false) => {
-      // Connected at dispatch counts even if the session ended during
-      // an async export completion (clipboard copy).
-      if (!session.current && !connectedAtDispatch) return
-      setStrict((strict) =>
-        bindStrictOnExport({
-          strict,
-          connected: true,
-          project,
-          result: importedRef.current,
-          run,
-        }),
-      )
-    },
+    isConnected: () => Boolean(session.current),
     pendingResult,
-    acceptPendingResult: () => {
-      if (!pendingResult?.applied) return
+    acceptPendingResult: async () => {
+      if (!pendingResult?.applied) return false
       // Bound to the currently observed file identity: a removed or
       // replaced result file makes the preview unactionable.
       if (!repo?.resultFile?.exists || resultFileKey(repo.resultFile) !== pendingResult.key) {
         setPendingResult(null)
         fetchedKey.current = ''
-        return
+        return false
       }
       const validate = callbacks.current?.validateResult
-      if (!validate) return
+      if (!validate) return false
       // Fresh validation against current ctx/tasks/checklist: the
       // preview-time application must not overwrite intervening edits.
       const fresh = revalidatePending(pendingResult, validate)
       if (!fresh.ok) {
         setPendingResult({ ...pendingResult, applied: null, errors: fresh.errors })
-        return
+        return false
       }
-      callbacks.current?.onAcceptResult?.(fresh.value)
-      setPendingResult(null)
+      const saved = await callbacks.current?.onAcceptResult?.(fresh.value)
+      if (saved && pendingResultRef.current?.key === pendingResult.key) setPendingResult(null)
+      return Boolean(saved)
     },
     dismissPendingResult: () => {
       if (pendingResult) dismissed.current.add(pendingResult.key)
@@ -1332,10 +1336,7 @@ export function BridgePanel({
                   <button
                     type="button"
                     className="secondary-btn full-width"
-                    onClick={() => {
-                      bridge.acceptPendingResult()
-                      notify('Accepted bridge-detected result (Agent reported)')
-                    }}
+                    onClick={() => { void acceptAndNotify(bridge.acceptPendingResult, notify) }}
                   >
                     Accept result
                   </button>

@@ -122,11 +122,9 @@ repo observations must agree, diff identity exact incl. explicit
 null base = empty-tree diff). Evidence pins (pinVersion 2) record
 the run binding, repository identity, binding completeness,
 provenance (`run-v3` vs `legacy-v1`), result schema version, and
-path verification; legacy v1 results keep
-matching under the old rules with legacy provenance when no v3 run is
-active — missing identity is never fabricated. The earlier v1.1 sketch below
-is superseded by v3 (there is no contract v2; 2 is the snapshot
-schema):
+path verification. Legacy v1 and pre-intent v3 results are historical;
+missing identity is never fabricated. The earlier v1.1 sketch below is
+superseded by v3 (there is no contract v2; 2 is the snapshot schema):
 
 | Field | In | Purpose |
 | --- | --- | --- |
@@ -137,12 +135,9 @@ schema):
 | `headCommit` | result | Revision containing the reported outcome |
 | `startedAt` / `finishedAt` | result | Ordering and staleness display (ISO 8601, strict) |
 
-Compatibility: v1 files without these fields remain importable and are
-labeled **Agent reported** with identity shown as incomplete. v1.1
-validators reject malformed values for fields that are present.
-A future contract v2 may strengthen `ctxId` beyond the 32-bit FNV
-fingerprint (canonicalized digest); v1 compatibility is preserved and
-`ctxId` is never a security boundary.
+Current compatibility rules are in [HANDOFF-CONTRACT.md](HANDOFF-CONTRACT.md).
+`ctxId` is never a security boundary; v3 also binds the spec with a
+canonical digest.
 
 Also address positional `impl-01` identifiers before supporting
 checklist reordering or long-lived run histories: implementation items
@@ -228,12 +223,14 @@ it ships, do not claim run history.
   re-importing the identical result JSON offline does not relax the
   gate — import timestamps and agent-claimed fields are not part of
   the execution identity, so editing the result cannot relax it
-  either. Only an explicit return to manual mode, or a new run the
-  operator actually exported locally (the result answers that export
-  record exactly), leaves strict mode — a merely different imported
-  claim with no export anchor stays strict, as does losing/resetting
-  the accepted result (plan change) — strict is latched until an
-  allowed transition. Manual preflight attestations
+  either. Switching specs while connected binds an outstanding export
+  for the new spec before the next poll, even without a result. Earlier
+  strict bindings remain strict across spec changes
+  and backup restores until an explicit return to manual mode. A new
+  offline run may qualify in manual mode if its result exactly answers
+  the export the operator made for it. A different claim with no export
+  anchor cannot relax the gate, nor can losing or resetting the accepted
+  result during a plan edit. Manual preflight attestations
   are scoped per environment (Staging never attests Production;
   legacy unscoped attestations count for no environment), and
   Development/Testing stage completion is derived from current

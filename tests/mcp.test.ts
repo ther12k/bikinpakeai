@@ -2,6 +2,9 @@ import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { buildHandoff } from '../src/handoff-contract'
+import { applyResultImport } from '../src/result-import'
+import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 
 async function rpc(root: string, token: string, msgs: unknown[]) {
   const proc = Bun.spawn(['bun', 'mcp/server.ts'], { cwd: join(import.meta.dir, '..'), env: { ...process.env, BIKINPAKEAI_MCP_ROOT: root, BIKINPAKEAI_MCP_TOKEN: token }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
@@ -173,20 +176,66 @@ describe('mcp pair binding (Astra P2)', () => {
   }
   test('stale result never current; matching pair is current', async () => {
     const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
-    const handoff = readFileSync(join(import.meta.dir, '..', 'examples', 'bikinpakeai-handoff.v3.json'), 'utf8')
-    const result = readFileSync(join(import.meta.dir, '..', 'examples', 'bikinpakeai-result.v3.json'), 'utf8')
-    writeFileSync(join(root, 'bikinpakeai-handoff.v3.json'), handoff)
-    writeFileSync(join(root, 'bikinpakeai-result.v3.json'), result)
+    const handoff = buildHandoff(approvedIntentInput)
+    const result = resultForHandoff(handoff)
+    writeFileSync(join(root, 'bikinpakeai-handoff.v3.json'), JSON.stringify(handoff))
+    writeFileSync(join(root, 'bikinpakeai-result.v3.json'), JSON.stringify(result))
     const paired = await call(root, 'evidence_read')
     expect(paired.binding).toBe('current')
-    expect(paired.agentReported).toBe(JSON.parse(result).status)
-    const mutated = JSON.parse(result); mutated.ctxId = 'ctx-stale000'
+    expect(paired.agentReported).toBe(result.status)
+    const mutated = { ...result, ctxId: 'ctx-stale000' }
     writeFileSync(join(root, 'bikinpakeai-result.v3.json'), JSON.stringify(mutated))
     const stale = await call(root, 'evidence_read')
     expect(stale.binding).toBe('stale')
     expect(stale.agentReported).toBe('stale')
-    expect(stale.historicalAgentReported).toBe(JSON.parse(result).status)
+    expect(stale.historicalAgentReported).toBe(result.status)
     expect((await call(root, 'result_read')).currentStatus).toBeNull()
+  })
+  test('matching run with a fabricated task never overlays app, CLI or MCP status', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    const handoff = buildHandoff(approvedIntentInput)
+    const result = resultForHandoff(handoff)
+    result.tasks.push({ id: 'impl-99', status: 'done' })
+    const handoffPath = join(root, 'bikinpakeai-handoff.v3.json')
+    const resultPath = join(root, 'bikinpakeai-result.v3.json')
+    const text = JSON.stringify(result)
+    writeFileSync(handoffPath, JSON.stringify(handoff))
+    writeFileSync(resultPath, text)
+    const error = 'unknown task id "impl-99"'
+
+    expect(applyResultImport({
+      text, expectedCtxId: handoff.ctxId, expectedSpecDigest: handoff.run.specDigest,
+      expectedRunId: handoff.run.runId, expectedHandoffDigest: handoff.run.handoffDigest,
+      expectedBaseCommit: handoff.run.baseCommit, projectName: handoff.project.name,
+      boardTaskIds: [], implementation: [false],
+    })).toMatchObject({ ok: false, errors: [expect.stringContaining(error)] })
+
+    const cli = (...args: string[]) => Bun.spawnSync(['bun', 'cli/cli.ts', ...args], { cwd: join(import.meta.dir, '..') })
+    for (const args of [['status', root], ['task', 'next', root]]) {
+      const rejected = cli(...args)
+      expect(rejected.exitCode).toBe(2)
+      expect(rejected.stderr.toString()).toContain(error)
+    }
+    for (const paths of [[root], [handoffPath, resultPath]]) {
+      const rejected = cli('validate', ...paths)
+      expect(rejected.exitCode).toBe(1)
+      expect(rejected.stdout.toString()).toContain(error)
+    }
+    expect(await call(root, 'result_read')).toMatchObject({
+      valid: true, binding: 'stale', bindingErrors: [expect.stringContaining(error)],
+      currentStatus: null, historicalStatus: 'completed',
+    })
+    expect(await call(root, 'evidence_read')).toMatchObject({ binding: 'stale', agentReported: 'stale' })
+  }, 20000)
+  test('pre-intent v3 files stay readable but cannot establish current MCP evidence', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))
+    for (const name of ['bikinpakeai-handoff.v3.json', 'bikinpakeai-result.v3.json']) {
+      writeFileSync(join(root, name), readFileSync(join(import.meta.dir, '..', 'examples', name)))
+    }
+    expect(await call(root, 'result_read')).toMatchObject({
+      valid: true, binding: 'stale', currentStatus: null, historicalStatus: 'completed',
+      bindingErrors: [expect.stringContaining('does not bind approved intent')],
+    })
   })
   test('invalid result is invalid, not completed', async () => {
     const root = mkdtempSync(join(tmpdir(), 'bpa-mcp-'))

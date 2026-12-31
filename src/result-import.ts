@@ -5,10 +5,13 @@
 // rejected result (ctx mismatch, unknown task id) changes nothing.
 
 import {
+  implTaskId,
   parseResultJson,
+  resultTaskMembershipErrors,
   runProvenanceOf,
   type Result,
   type ResultTaskStatus,
+  type ResultV3,
   type Validation,
 } from './handoff-contract'
 import {
@@ -18,14 +21,18 @@ import {
   type RequiredCheckMatrix,
 } from './required-checks'
 import {
-  sameNullableCommit,
+  activeExportedRun,
+  exportedRunStatus,
+  selectExportedRun,
   shortRunId,
+  type ExportedRunHistory,
   type ExportedRunRecord,
   type RunProvenance,
 } from './run-contract'
 
 export type { RunProvenance }
 export type { ManualCheckAttestationRecord, RequiredCheckId, RequiredCheckMatrix }
+export { implTaskId } from './handoff-contract'
 
 export type ImportedResult = Result & { importedAt: string }
 
@@ -48,8 +55,40 @@ export type AppliedResult = {
   testingRows: TestingRow[]
 }
 
-export const implTaskId = (index: number) =>
-  `impl-${String(index + 1).padStart(2, '0')}`
+export type ResultScope = { projectName: string; taskIds: readonly string[] }
+
+export const resultScopeOf = (
+  projectName: string,
+  boardTaskIds: readonly string[],
+  implementationCount: number,
+): ResultScope => ({
+  projectName,
+  taskIds: [...boardTaskIds, ...Array.from({ length: implementationCount }, (_, index) => implTaskId(index))],
+})
+
+function resultScopeErrors(result: Result, scope: ResultScope): string[] {
+  const errors = resultTaskMembershipErrors(result, scope.taskIds)
+  if (result.project.name !== scope.projectName)
+    errors.unshift(`project mismatch: result is for "${result.project.name}", current project is "${scope.projectName}".`)
+  return errors
+}
+
+type ExpectedRunBinding = Partial<Pick<ExportedRunRecord, 'specDigest' | 'runId' | 'handoffDigest' | 'baseCommit'>>
+
+export function resultRunBindingErrors(run: ResultV3['run'], expected: ExpectedRunBinding): string[] {
+  const errors: string[] = []
+  if (expected.specDigest && run.specDigest !== expected.specDigest)
+    errors.push(`specDigest mismatch: result answers spec ${run.specDigest}, current spec is ${expected.specDigest}. Export a fresh handoff and run the agent against it.`)
+  if (expected.runId && run.runId !== expected.runId)
+    errors.push(`runId mismatch: result answers run ${run.runId}, last exported run is ${expected.runId}. A stale or replayed result cannot satisfy the current run.`)
+  if (expected.handoffDigest && run.handoffDigest !== expected.handoffDigest)
+    errors.push(`handoffDigest mismatch: result answers handoff ${run.handoffDigest}, last exported handoff is ${expected.handoffDigest}.`)
+  if (expected.baseCommit !== undefined && run.baseCommit !== expected.baseCommit)
+    errors.push(`baseCommit mismatch: result echoes base ${run.baseCommit ?? 'null'}, last exported run started from ${expected.baseCommit ?? 'null'}. A result for a different base cannot satisfy the current run.`)
+  return errors
+}
+
+const inconsistentExportMessage = 'The recorded export has an inconsistent spec identity (ctxId and specDigest disagree). Export a fresh handoff and import its result.'
 
 /**
  * Validate + match + apply a result file's text. `expectedCtxId` is the
@@ -60,9 +99,9 @@ export const implTaskId = (index: number) =>
  * whole file rather than silently dropping agent work.
  *
  * Run binding (v3): when `expectedSpecDigest` is given (deterministic
- * from the current spec) a v3 result must echo it. When the last
- * exported run is known (`expectedRunId` + `expectedHandoffDigest` +
- * `expectedBaseCommit`, persisted at export), a v3 result must answer
+ * from the current spec) a v3 result must echo it. When the newest
+ * export for that spec is known (`exportedRun`, or explicit expected binding
+ * fields), a v3 result must answer
  * that exact export — a stale/replayed result from an earlier run of
  * the same spec is rejected, and the echoed base must match the base
  * recorded at export, including an explicit null (a reported sha never
@@ -70,15 +109,14 @@ export const implTaskId = (index: number) =>
  * undefined` means the export record is unknown, so no base check is
  * enforceable; `null` is a known value and is enforced.
  *
- * A legacy v1 result has no binding to check: it stays readable and
- * importable with 'legacy-v1' provenance, never upgraded — but while a
- * v3 run is active it is expired for readiness (see resultExpiry): it
- * cannot satisfy that run merely by carrying a different label.
+ * A legacy v1 result stays readable, but cannot answer a current
+ * intent-bound spec even if its ctxId matches.
  */
 export function applyResultImport(input: {
   text: string
   expectedCtxId: string
   expectedSpecDigest?: string
+  exportedRun?: ExportedRunHistory | null
   expectedRunId?: string
   expectedHandoffDigest?: string
   expectedBaseCommit?: string | null
@@ -87,6 +125,9 @@ export function applyResultImport(input: {
   implementation: boolean[]
   importedAt?: Date
 }): Validation<AppliedResult> {
+  const { status, run: activeRun } = selectExportedRun(input.exportedRun, input.expectedCtxId, input.expectedSpecDigest)
+  if (status === 'inconsistent')
+    return { ok: false, errors: [inconsistentExportMessage] }
   const parsed = parseResultJson(input.text)
   if (!parsed.ok) return parsed
   const result = parsed.value
@@ -96,43 +137,16 @@ export function applyResultImport(input: {
       `ctxId mismatch: result answers ${result.ctxId}, current handoff is ${input.expectedCtxId}. Export a fresh handoff and run the agent against it.`,
     )
   if (result.schemaVersion === 3) {
-    if (
-      input.expectedSpecDigest &&
-      result.run.specDigest !== input.expectedSpecDigest
-    )
-      errors.push(
-        `specDigest mismatch: result answers spec ${result.run.specDigest}, current spec is ${input.expectedSpecDigest}. Export a fresh handoff and run the agent against it.`,
-      )
-    if (input.expectedRunId && result.run.runId !== input.expectedRunId)
-      errors.push(
-        `runId mismatch: result answers run ${result.run.runId}, last exported run is ${input.expectedRunId}. A stale or replayed result cannot satisfy the current run.`,
-      )
-    if (
-      input.expectedHandoffDigest &&
-      result.run.handoffDigest !== input.expectedHandoffDigest
-    )
-      errors.push(
-        `handoffDigest mismatch: result answers handoff ${result.run.handoffDigest}, last exported handoff is ${input.expectedHandoffDigest}.`,
-      )
-    if (
-      input.expectedBaseCommit !== undefined &&
-      !sameNullableCommit(result.run.baseCommit, input.expectedBaseCommit)
-    )
-      errors.push(
-        `baseCommit mismatch: result echoes base ${result.run.baseCommit ?? 'null'}, last exported run started from ${input.expectedBaseCommit ?? 'null'}. A result for a different base cannot satisfy the current run.`,
-      )
+    errors.push(...resultRunBindingErrors(result.run, {
+      specDigest: activeRun?.specDigest ?? input.expectedSpecDigest,
+      runId: activeRun?.runId ?? input.expectedRunId,
+      handoffDigest: activeRun?.handoffDigest ?? input.expectedHandoffDigest,
+      baseCommit: activeRun ? activeRun.baseCommit : input.expectedBaseCommit,
+    }))
+  } else if (input.expectedSpecDigest || activeRun) {
+    errors.push('Legacy v1 result does not bind approved intent. Export a fresh handoff and import its v3 result.')
   }
-  if (result.project.name !== input.projectName)
-    errors.push(
-      `project mismatch: result is for "${result.project.name}", current project is "${input.projectName}".`,
-    )
-  const known = new Set([
-    ...input.boardTaskIds,
-    ...input.implementation.map((_, i) => implTaskId(i)),
-  ])
-  for (const task of result.tasks)
-    if (!known.has(task.id))
-      errors.push(`unknown task id "${task.id}": not in this project's board or implementation checklist.`)
+  errors.push(...resultScopeErrors(result, resultScopeOf(input.projectName, input.boardTaskIds, input.implementation.length)))
   if (errors.length) return { ok: false, errors }
 
   const taskStatuses: Record<string, ResultTaskStatus> = {}
@@ -163,16 +177,13 @@ export function applyResultImport(input: {
   }
 }
 
-/** The active exported run a result must answer to count as current
- * evidence. Callers pass the persisted record only while it matches
- * the current spec ctx (see activeExportedRun); a record for another
- * ctx is ignored here too, defensively. */
-export type ActiveRun = Pick<ExportedRunRecord, 'ctxId' | 'runId'> | null
-
 export type ResultExpiry =
   | 'spec-changed'
   | 'superseded-run'
   | 'legacy-no-run-binding'
+  | 'run-binding-mismatch'
+  | 'result-scope-mismatch'
+  | 'inconsistent-export'
 
 /**
  * Why an accepted result no longer counts as current evidence, or null
@@ -188,28 +199,42 @@ export type ResultExpiry =
  *   readiness until the new run's result is accepted.
  * - legacy-no-run-binding: a legacy v1 result while a v3 run is
  *   active. Readable, but it cannot satisfy the active run.
- * With no active run (nothing exported for this spec, or an old
- * snapshot without a record) a ctx-matching result — v3 or legacy —
- * remains current under the pre-existing rules.
+ * - run-binding-mismatch / result-scope-mismatch: restored evidence
+ *   does not answer the active export or belongs to a different task
+ *   namespace/project. Snapshot shape validation alone cannot prove this.
+ * When the current spec digest is known, a matching ctxId alone is not
+ * enough, including on reload without an active export record.
  */
 export function resultExpiry(
   imported: ImportedResult | null,
   currentCtxId: string,
-  activeRun?: ActiveRun,
+  exportedRun?: ExportedRunHistory | null,
+  currentSpecDigest?: string,
+  scope?: ResultScope,
 ): ResultExpiry | null {
   if (!imported) return null
+  const { status, run } = selectExportedRun(exportedRun, currentCtxId, currentSpecDigest)
+  if (status === 'inconsistent') return 'inconsistent-export'
   if (imported.ctxId !== currentCtxId) return 'spec-changed'
-  if (!activeRun || activeRun.ctxId !== currentCtxId) return null
-  if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
-  if (imported.run.runId !== activeRun.runId) return 'superseded-run'
+  if (currentSpecDigest && imported.schemaVersion !== 3) return 'legacy-no-run-binding'
+  if (currentSpecDigest && imported.schemaVersion === 3 && imported.run.specDigest !== currentSpecDigest)
+    return 'spec-changed'
+  if (status === 'active') {
+    if (imported.schemaVersion !== 3) return 'legacy-no-run-binding'
+    if (imported.run.runId !== run.runId) return 'superseded-run'
+    if (resultRunBindingErrors(imported.run, run).length) return 'run-binding-mismatch'
+  }
+  if (scope && resultScopeErrors(imported, scope).length) return 'result-scope-mismatch'
   return null
 }
 
 export const isResultExpired = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  activeRun?: ActiveRun,
-) => resultExpiry(imported, currentCtxId, activeRun) !== null
+  exportedRun?: ExportedRunHistory | null,
+  currentSpecDigest?: string,
+  scope?: ResultScope,
+) => resultExpiry(imported, currentCtxId, exportedRun, currentSpecDigest, scope) !== null
 
 /** The result that may be used as current evidence right now, or null
  * when the accepted result is expired/superseded history. Readiness,
@@ -217,9 +242,11 @@ export const isResultExpired = (
 export const currentResult = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  activeRun?: ActiveRun,
+  exportedRun?: ExportedRunHistory | null,
+  currentSpecDigest?: string,
+  scope?: ResultScope,
 ): ImportedResult | null =>
-  imported && !isResultExpired(imported, currentCtxId, activeRun)
+  imported && !isResultExpired(imported, currentCtxId, exportedRun, currentSpecDigest, scope)
     ? imported
     : null
 
@@ -228,14 +255,23 @@ export const currentResult = (
 export function resultExpiryMessage(
   imported: ImportedResult | null,
   currentCtxId: string,
-  activeRun?: ActiveRun,
+  exportedRun?: ExportedRunHistory | null,
+  currentSpecDigest?: string,
+  scope?: ResultScope,
 ): string | null {
-  const expiry = resultExpiry(imported, currentCtxId, activeRun)
+  if (exportedRunStatus(exportedRun, currentCtxId, currentSpecDigest) === 'inconsistent')
+    return inconsistentExportMessage
+  const expiry = resultExpiry(imported, currentCtxId, exportedRun, currentSpecDigest, scope)
   if (!imported || !expiry) return null
+  const activeRun = activeExportedRun(exportedRun, currentCtxId, currentSpecDigest)
   if (expiry === 'spec-changed')
     return `Imported result ${imported.ctxId} is expired for the current spec (${currentCtxId}) — it cannot pass Development, Testing, or readiness. Export a fresh handoff and import its result.`
   if (expiry === 'legacy-no-run-binding')
-    return `Legacy v1 result has no run binding and cannot satisfy the active run ${activeRun ? shortRunId(activeRun.runId) : ''} — it is history only and cannot pass Development, Testing, or readiness. Import the v3 result for the active run.`
+    return `Legacy v1 result has no run binding and cannot satisfy ${activeRun ? `the active run ${shortRunId(activeRun.runId)}` : 'the current spec'} — it is history only and cannot pass Development, Testing, or readiness. Import a fresh v3 result.`
+  if (expiry === 'run-binding-mismatch' && imported.schemaVersion === 3 && activeRun)
+    return `Imported result does not match the active handoff and is history only. ${resultRunBindingErrors(imported.run, activeRun).join(' ')}`
+  if (expiry === 'result-scope-mismatch' && scope)
+    return `Imported result does not match this workspace and is history only. ${resultScopeErrors(imported, scope).join(' ')}`
   const answered =
     imported.schemaVersion === 3 ? shortRunId(imported.run.runId) : 'an earlier run'
   return `Result for ${answered} is superseded history: a newer run (${activeRun ? shortRunId(activeRun.runId) : ''}) was exported for the same spec. It cannot pass Development, Testing, or readiness until the new run's result is accepted.`
@@ -263,6 +299,29 @@ export type TaskSourceRecord = {
   ctxId: string
   resultKey: string | null
   sources: CompletionSource[]
+}
+
+/** Cross-tab merge for one implementation-item toggle (Astra PR56
+ *  P1): apply only `index` onto the PERSISTED record — a stale tab
+ *  checking item 2 must not resurrect item 1's manual attestation
+ *  another tab withdrew. A persisted record bound to a different
+ *  spec/result contributes no agent/manual provenance. */
+export function mergeTaskSourceToggle(
+  persisted: TaskSourceRecord | CompletionSource[] | null | undefined,
+  ctxId: string,
+  resultKey: string | null,
+  index: number,
+  checked: boolean,
+  length: number,
+  agentDoneTaskIds?: ReadonlySet<string>,
+): TaskSourceRecord {
+  const base = effectiveTaskSources(persisted, ctxId, resultKey, agentDoneTaskIds)
+  return {
+    ctxId,
+    resultKey,
+    sources: Array.from({ length }, (_, i) =>
+      i === index ? (checked ? 'manual' : null) : (base[i] ?? null)),
+  }
 }
 
 export function effectiveTaskSources(
@@ -364,6 +423,41 @@ export function sourcesAfterImport(
   })
 }
 
+/** Cross-tab result acceptance (Astra PR56 round11 P1): apply only
+ *  the statuses the result reports onto the PERSISTED checklist and
+ *  provenance — a stale tab finishing an import must not resurrect
+ *  an attestation another tab withdrew while it imported. */
+export function applyImportToPersisted(input: {
+  persistedTasks: boolean[]
+  persistedRecord: TaskSourceRecord | CompletionSource[] | null | undefined
+  result: ImportedResult
+  taskStatuses: Record<string, ResultTaskStatus>
+  count: number
+}): { tasks: boolean[]; record: TaskSourceRecord } {
+  const resultKey = resultAttestationKey(input.result)
+  const tasks = Array.from({ length: input.count }, (_, i) => {
+    const status = input.taskStatuses[implTaskId(i)]
+    return status ? status === 'done' : Boolean(input.persistedTasks[i])
+  })
+  return {
+    tasks,
+    record: {
+      ctxId: input.result.ctxId,
+      resultKey,
+      sources: sourcesAfterImport(
+        effectiveTaskSources(
+          input.persistedRecord,
+          input.result.ctxId,
+          resultKey,
+          new Set(input.result.tasks.filter((t) => t.status === 'done').map((t) => t.id)),
+        ),
+        input.taskStatuses,
+        input.count,
+      ),
+    },
+  }
+}
+
 /** Identity a manual check attestation binds to: the exact imported
  *  result (re-import mints a new importedAt, so attestation does not
  *  carry onto a re-imported copy), or null in manual mode. */
@@ -388,7 +482,7 @@ export const resultAttestationKey = (
 export const realTestsPassed = (
   imported: ImportedResult | null,
   currentCtxId: string,
-  activeRun?: ActiveRun,
+  exportedRun?: ExportedRunHistory | null,
   manualAttestations: Partial<Record<RequiredCheckId, boolean>> = {},
 ) =>
   Boolean(imported) &&
@@ -397,7 +491,7 @@ export const realTestsPassed = (
   // cross-field check: completed + blocked/in-progress task is
   // contradictory and never passes Testing.
   (imported!.tasks ?? []).every((t) => t.status === 'done' || t.status === 'skipped') &&
-  !isResultExpired(imported, currentCtxId, activeRun) &&
+  !isResultExpired(imported, currentCtxId, exportedRun) &&
   requiredCheckMatrix(imported!.verification ?? [], manualAttestations)
     .satisfied
 
@@ -414,7 +508,9 @@ export const realTestsPassed = (
 export function buildTestsDone(input: {
   imported: ImportedResult | null
   currentCtxId: string
-  activeRun?: ActiveRun
+  currentSpecDigest?: string
+  scope?: ResultScope
+  exportedRun?: ExportedRunHistory | null
   /** Every implementation item agent-reported or manually attested
    *  (see implementationCompletion); simulated checks excluded. */
   implementationComplete: boolean
@@ -424,27 +520,22 @@ export function buildTestsDone(input: {
 }): {
   buildDone: boolean
   testsDone: boolean
-  /** Active v3 run exported, but no current result answers it yet. */
+  /** No result answers the active run, or the export identity is inconsistent. */
   awaitingActiveRunResult: boolean
   /** Required-check matrix for the current evidence (expired results
    *  contribute no rows: history never establishes a check). */
   requiredChecks: RequiredCheckMatrix
 } {
-  const active =
-    input.activeRun && input.activeRun.ctxId === input.currentCtxId
-      ? input.activeRun
-      : null
-  const current = currentResult(
-    input.imported,
-    input.currentCtxId,
-    input.activeRun,
-  )
-  const awaitingActiveRunResult = Boolean(active) && !current
+  const exportStatus = exportedRunStatus(input.exportedRun, input.currentCtxId, input.currentSpecDigest)
   const expired = isResultExpired(
     input.imported,
     input.currentCtxId,
-    input.activeRun,
+    input.exportedRun,
+    input.currentSpecDigest,
+    input.scope,
   )
+  const current = expired ? null : input.imported
+  const awaitingActiveRunResult = exportStatus === 'inconsistent' || (exportStatus === 'active' && !current)
   // A current result with unfinished (blocked/in-progress) tasks
   // holds Build too, even if every implementation item is attested:
   // the board task the agent left blocked is not done.
@@ -496,7 +587,7 @@ export const runBadge = (imported: ImportedResult | null) =>
  * stale result never reads as the current run's evidence. */
 export const runBindingLabel = (
   imported: ImportedResult,
-  activeRun?: ActiveRun,
+  activeRun?: ExportedRunRecord | null,
 ): string => {
   const expiry = resultExpiry(imported, imported.ctxId, activeRun)
   if (imported.schemaVersion === 3)
@@ -514,11 +605,7 @@ export type ResultImportContext = {
   projectName: string
   ctxId: string
   specDigest: string
-  /** Active exported run at snapshot time; null = none known. */
-  runId: string | null
-  handoffDigest: string | null
-  /** Recorded base of the active run; undefined = no record known. */
-  baseCommit?: string | null
+  exportedRun: ExportedRunRecord | null
 }
 
 export const sameResultImportContext = (
@@ -528,9 +615,11 @@ export const sameResultImportContext = (
   a.projectName === b.projectName &&
   a.ctxId === b.ctxId &&
   a.specDigest === b.specDigest &&
-  a.runId === b.runId &&
-  a.handoffDigest === b.handoffDigest &&
-  a.baseCommit === b.baseCommit
+  a.exportedRun?.ctxId === b.exportedRun?.ctxId &&
+  a.exportedRun?.specDigest === b.exportedRun?.specDigest &&
+  a.exportedRun?.runId === b.exportedRun?.runId &&
+  a.exportedRun?.handoffDigest === b.exportedRun?.handoffDigest &&
+  a.exportedRun?.baseCommit === b.exportedRun?.baseCommit
 
 /**
  * Read a result file, then apply it ONLY if the project/spec/run the

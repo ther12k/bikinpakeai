@@ -8,7 +8,7 @@
 // snapshots (v2, plus v1 import forever) are the portable
 // backup / cross-origin restore path.
 
-import type { ProjectTemplate } from './model'
+import { invalidateStoredCache, type ProjectTemplate } from './model'
 import {
   GLOBAL_KEYS,
   MAX_SNAPSHOT_BYTES,
@@ -17,14 +17,21 @@ import {
   SNAPSHOT_APP,
   SnapshotError,
   applyProjectSnapshot,
+  assertStoredSchemaVersion,
   collectProjectSnapshot,
+  composeProjectSnapshot,
   defaultStoredEntry,
   isValidStoredEntry,
   parseProjectSnapshot,
+  restoredEvidencePin,
   type ProjectSnapshot,
   type StorageLike,
 } from './project-snapshot'
-import { STORAGE_PREFIX, parseProjectKey, projectKey } from './storage-keys'
+import { canonicalJson, digestOf, historyRecords, holdIdentity, mergeSettledHolds, sameExportBinding, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
+import { resultRunBindingErrors, type ImportedResult } from './result-import'
+import type { StrictEvidence } from './bridge-evidence'
+import { STORAGE_PREFIX, parseProjectKey, pendingSyncKey, projectKey } from './storage-keys'
+export { pendingSyncKey } from './storage-keys'
 
 export const STORE_SCHEMA_VERSION = 2
 export type ExportKind = 'private-backup' | 'shareable'
@@ -165,6 +172,8 @@ export type StoreName =
   | 'meta'
 
 export type PutEntry = { store: StoreName; key: string; value: unknown }
+/** Compute entries using the registry read in the same write transaction. */
+export type RegistryWrite = (current: Registry) => PutEntry[]
 
 /**
  * Minimal transactional backend. `putMany` is atomic: either every
@@ -174,7 +183,7 @@ export type PutEntry = { store: StoreName; key: string; value: unknown }
 export interface StoreBackend {
   get(store: StoreName, key: string): Promise<unknown>
   all(store: StoreName): Promise<unknown[]>
-  putMany(entries: PutEntry[]): Promise<void>
+  putMany(entries: PutEntry[], registryWrite?: RegistryWrite): Promise<void>
   deleteMany(entries: { store: StoreName; key: string }[]): Promise<void>
 }
 
@@ -204,8 +213,12 @@ export class MemoryBackend implements StoreBackend {
       .filter(([id]) => id.startsWith(`${store}:`))
       .map(([, value]) => structuredClone(value))
   }
-  async putMany(entries: PutEntry[]) {
+  async putMany(entries: PutEntry[], registryWrite?: RegistryWrite) {
     const next = new Map(this.data)
+    if (registryWrite) {
+      const registry = structuredClone(next.get(this.id('meta', META_REGISTRY))) as Registry | undefined
+      entries = [...entries, ...registryWrite(registry ?? { byName: {} })]
+    }
     for (const entry of entries)
       next.set(this.id(entry.store, entry.key), structuredClone(entry.value))
     const bytes = new TextEncoder().encode(
@@ -258,6 +271,9 @@ export class IndexedDbBackend implements StoreBackend {
         )
       tx.onerror = () => reject(tx.error)
     })
+    // A rejected callback (e.g. registry conflict) may abort before
+    // the normal await below; attach a handler for that rejection too.
+    void done.catch(() => {})
     try {
       const result = await run(tx)
       await done
@@ -283,9 +299,13 @@ export class IndexedDbBackend implements StoreBackend {
       this.request(tx.objectStore(store).getAll()),
     ) as Promise<unknown[]>
   }
-  async putMany(entries: PutEntry[]) {
-    const stores = [...new Set(entries.map((e) => e.store))]
+  async putMany(entries: PutEntry[], registryWrite?: RegistryWrite) {
+    const stores = [...new Set([...entries.map((e) => e.store), ...(registryWrite ? ['meta' as const] : [])])]
     await this.transact(stores, 'readwrite', async (tx) => {
+      if (registryWrite) {
+        const registry: Registry | undefined = await this.request(tx.objectStore('meta').get(META_REGISTRY))
+        entries = [...entries, ...registryWrite(registry ?? { byName: {} })]
+      }
       for (const entry of entries)
         tx.objectStore(entry.store).put(entry.value, entry.key)
     })
@@ -302,11 +322,28 @@ export class IndexedDbBackend implements StoreBackend {
 
 const META_REGISTRY = 'registry'
 
+type GlobalRevision = { revision: number; origin: string; value: unknown }
+type GlobalRevisions = Record<string, GlobalRevision>
+
 type Registry = {
   /** name -> projectId mapping recorded at migration/creation. */
   byName: Record<string, string>
   activeProjectId?: string
   migratedAt?: string
+  globals?: GlobalRevisions
+}
+
+// One origin-wide lock: restores (including cache materialization and
+// rollback) and syncs share one registry, even for different projects.
+// The promise lane provides the same ordering for callers in one realm
+// without Web Locks; the backend still enforces unique names atomically.
+let storeMutationTail: Promise<unknown> = Promise.resolve()
+async function withStoreMutation<T>(operation: () => Promise<T>): Promise<T> {
+  if (globalThis.navigator?.locks)
+    return globalThis.navigator.locks.request(`${STORAGE_PREFIX}project-store-write`, operation)
+  const pending = storeMutationTail.then(operation)
+  storeMutationTail = pending.catch(() => {})
+  return pending
 }
 
 export class ProjectStoreImpl implements ProjectStore {
@@ -359,14 +396,8 @@ export class ProjectStoreImpl implements ProjectStore {
   }
 
   /** Atomic save: identity, workspace, run, and evidence in one write. */
-  async save(project: ProjectRecord): Promise<void> {
+  async save(project: ProjectRecord, globalWrites: Record<string, unknown> = {}): Promise<void> {
     validateRecord(project)
-    const registry = await this.registry()
-    // Rename-replace: drop stale aliases for the same UUID (P3).
-    for (const [name, id] of Object.entries(registry.byName))
-      if (id === project.projectId && name !== project.name)
-        delete registry.byName[name]
-    registry.byName[project.name] = project.projectId
     const entries: PutEntry[] = [
       {
         store: 'projects',
@@ -380,7 +411,6 @@ export class ProjectStoreImpl implements ProjectStore {
         },
       },
       { store: 'workspace', key: project.projectId, value: project },
-      { store: 'meta', key: META_REGISTRY, value: registry },
     ]
     const result = project.state['imported-result']
     if (result)
@@ -393,7 +423,47 @@ export class ProjectStoreImpl implements ProjectStore {
         key: project.projectId,
         value: { strict: strict ?? null, pin: pin ?? null },
       })
-    await this.backend.putMany(entries)
+    await this.backend.putMany(entries, (registry) => {
+      const existingId = Object.prototype.hasOwnProperty.call(registry.byName, project.name) ? registry.byName[project.name] : undefined
+      if (existingId && existingId !== project.projectId)
+        throw new SnapshotError(`Project "${project.name}" already has a different store identity. Retry from the current workspace.`)
+      // Re-read and update in the write transaction: no lost mappings
+      // across concurrent writers, including in browsers without locks.
+      const byName = Object.fromEntries(Object.entries(registry.byName).filter(([, id]) => id !== project.projectId))
+      const next = { ...registry, byName: { ...byName, [project.name]: project.projectId } }
+      for (const [key, value] of Object.entries(globalWrites)) {
+        const prior = registry.globals?.[key]
+        if (prior && canonicalJson(prior.value) === canonicalJson(value)) continue
+        next.globals = { ...next.globals, [key]: { revision: (prior?.revision ?? 0) + 1, origin: project.projectId, value } }
+      }
+      return [{ store: 'meta', key: META_REGISTRY, value: next }]
+    })
+  }
+
+  /** Seed missing per-key revisions from historical records, once. */
+  async globalRevisions(): Promise<GlobalRevisions> {
+    const registry = await this.registry()
+    if (GLOBAL_KEYS.every((key) => registry.globals?.[key])) return registry.globals!
+    const legacy = new Map<string, ProjectRecord>()
+    for (const record of await this.backend.all('workspace') as ProjectRecord[]) {
+      for (const key of GLOBAL_KEYS) {
+        if (registry.globals?.[key] || !Object.prototype.hasOwnProperty.call(record.globals, key)) continue
+        const prior = legacy.get(key)
+        const time = (Date.parse(record.updatedAt) || 0) - (Date.parse(prior?.updatedAt ?? '') || 0)
+        const clearRank = (value: unknown) => Number(value === '' || (Array.isArray(value) && value.length === 0))
+        const cleared = clearRank(record.globals[key]) - clearRank(prior?.globals[key])
+        if (!prior || time > 0 || (time === 0 && (cleared > 0 || (cleared === 0 && record.projectId < prior.projectId)))) legacy.set(key, record)
+      }
+    }
+    if (!legacy.size) return registry.globals ?? {}
+    let revisions: GlobalRevisions = {}
+    await this.backend.putMany([], (current) => {
+      revisions = { ...current.globals }
+      for (const [key, record] of legacy)
+        revisions[key] ??= { revision: 1, origin: record.projectId, value: record.globals[key] }
+      return [{ store: 'meta', key: META_REGISTRY, value: { ...current, globals: revisions } }]
+    })
+    return revisions
   }
 
   async export(
@@ -402,6 +472,10 @@ export class ProjectStoreImpl implements ProjectStore {
   ): Promise<ProjectSnapshotV2> {
     const record = await this.load(projectId)
     if (!record) throw new SnapshotError(`Unknown project ${projectId}.`)
+    return this.exportRecord(record, kind)
+  }
+
+  async exportRecord(record: ProjectRecord, kind: ExportKind): Promise<ProjectSnapshotV2> {
     const snapshot: ProjectSnapshotV2 = {
       app: SNAPSHOT_APP,
       schemaVersion: STORE_SCHEMA_VERSION,
@@ -436,18 +510,20 @@ export class ProjectStoreImpl implements ProjectStore {
     snapshot: ProjectSnapshotV2,
     resolution?: OverlapResolution,
   ): Promise<ImportOutcome> {
-    const incoming = recordFromSnapshot(snapshot)
+    let incoming = recordFromSnapshot(snapshot)
     const existingById = await this.load(incoming.projectId)
     const summaries = await this.list()
     const existingByName = summaries.find(
       (s) => s.name === incoming.name && s.projectId !== incoming.projectId,
     )
+    const replacementTarget = existingById ?? (existingByName && resolution === 'replace' ? await this.load(existingByName.projectId) : null)
+    // A keep-both copy is independent evidence: never blend destination state into it.
+    if (replacementTarget && resolution !== 'keep-both') incoming = preserveNewerEvidence(replacementTarget, incoming)
+    else if (replacementTarget && resolution === 'keep-both') incoming = { ...incoming, projectId: newProjectId() }
     if (
       existingById &&
-      JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
-      JSON.stringify(existingById.globals) === JSON.stringify(incoming.globals) &&
       existingById.name === incoming.name &&
-      existingById.template === incoming.template
+      sameRecordContent(existingById, incoming)
     )
       return { status: 'already-restored', projectId: incoming.projectId }
     const overlap = existingById
@@ -467,17 +543,106 @@ export class ProjectStoreImpl implements ProjectStore {
     if (overlap && resolution === 'replace' && overlap.reason === 'name') {
       // Replace the named project, keeping its UUID identity.
       incoming.projectId = overlap.existing.projectId
-      const prior = await this.load(incoming.projectId)
+      const prior = replacementTarget
       if (prior) incoming.createdAt = prior.createdAt
     }
     incoming.envReviewRequired = hasEnvValues(incoming) || undefined
-    await this.save(incoming)
+    await this.save(incoming, incoming.globals)
     return {
       status: 'imported',
       projectId: incoming.projectId,
       envReviewRequired: Boolean(incoming.envReviewRequired),
     }
   }
+}
+
+/** A snapshot is historical. When replacing an existing project, preserve
+ * a newer export binding (and its dependent accepted result) so restoring an
+ * old backup cannot make superseded evidence current again. Fresh restores
+ * have no existing record and retain the snapshot verbatim. */
+export function preserveNewerEvidence(existing: ProjectRecord | null, incoming: ProjectRecord): ProjectRecord {
+  if (!existing) return incoming
+  const oldHistory = existing.state['handoff-run'] as ExportedRunHistory | null | undefined
+  const newHistory = incoming.state['handoff-run'] as ExportedRunHistory | null | undefined
+  const key = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
+  const oldRecords = historyRecords(oldHistory)
+  const newRecords = historyRecords(newHistory)
+  const incomingByKey = new Map(newRecords.map((run) => [key(run), run]))
+  for (const oldRun of oldRecords) {
+    const identity = key(oldRun)
+    const candidate = incomingByKey.get(identity)
+    // Generations order deliveries in one cache only. A companion export
+    // of an ancestor, or an unordered legacy binding, cannot replace us.
+    if (candidate?.supersededRunIds?.includes(oldRun.runId) &&
+      !oldRun.supersededRunIds?.includes(candidate.runId)) continue
+    // An identical binding can supply missing confirmation for the same
+    // generation, but does not replace the destination's lineage.
+    const confirmed = !oldRun.settlement && candidate?.settlement &&
+      oldRun.exportGeneration === candidate.exportGeneration && sameExportBinding(oldRun, candidate)
+    incomingByKey.set(identity, confirmed ? { ...oldRun, settlement: candidate.settlement } : oldRun)
+  }
+  const merged = [...incomingByKey.values()]
+  const preferred = newHistory ? merged.find((run) => key(run) === key(newHistory))
+    : oldHistory ? merged.find((run) => key(run) === key(oldHistory)) : undefined
+  const latest = preferred ?? merged.at(-1)
+  const state = { ...incoming.state }
+  const settledHolds = mergeSettledHolds(oldHistory, newHistory)
+  if (latest) {
+    const priorSpecs = merged.filter((run) => key(run) !== key(latest))
+    const winningHistory = { ...latest, ...(priorSpecs.length ? { priorSpecs } : {}), ...(settledHolds.length ? { settledHolds } : {}) }
+    state['handoff-run'] = winningHistory
+    const oldResult = existing.state['imported-result'] as ImportedResult | null | undefined
+    const newResult = incoming.state['imported-result'] as ImportedResult | null | undefined
+    const answersMerged = (result: typeof newResult) => {
+      if (result?.schemaVersion !== 3) return false
+      const { status, run } = selectExportedRun(winningHistory, result.ctxId, result.run.specDigest)
+      return status === 'active' && resultRunBindingErrors(result.run, run).length === 0
+    }
+    const incomingBindingDisplaced = !newHistory || !sameExportBinding(latest, newHistory)
+    const incomingResultDisplaced = newResult?.schemaVersion === 3 && !answersMerged(newResult) &&
+      newRecords.some((run) => run.ctxId === newResult.ctxId && resultRunBindingErrors(newResult.run, run).length === 0)
+    // Do not overwrite a result supplied by a backup for the winning
+    // binding. Keep dependent evidence together if the backup lost its
+    // binding or omitted an already accepted result for the winning run.
+    if (!answersMerged(newResult) && (incomingBindingDisplaced || incomingResultDisplaced || answersMerged(oldResult))) {
+      for (const base of ['imported-result', 'handoff-ctx', 'tasks', 'task-sources', 'manual-check-attestations', 'tests', 'test-fix']) {
+        if (base in existing.state) state[base] = existing.state[base]
+        else if (base !== 'tasks' && base !== 'tests' && base !== 'test-fix') delete state[base]
+        else state[base] = defaultStoredEntry(base)
+      }
+    }
+  }
+  // A historical null cannot prove a newer intentional return to manual
+  // mode. Keep strict bindings independently of the chosen result/history.
+  const strict = mergeRestoredStrict(existing, incoming)
+  if (strict) state['evidence-strict'] = strict
+  const oldHolds = (existing.state['handoff-write-holds'] ?? []) as HandoffWriteHold[]
+  const newHolds = (incoming.state['handoff-write-holds'] ?? []) as HandoffWriteHold[]
+  if (oldHolds.length || newHolds.length || 'handoff-write-holds' in state) {
+    // Only a receipt naming the observed hold can settle it on restore.
+    // Neither export counters nor absence from the other copy prove order.
+    const exact = new Set(settledHolds.map(holdIdentity))
+    const pending = new Map([...newHolds, ...oldHolds].map((hold) => [hold.attemptId, hold]))
+    state['handoff-write-holds'] = [...pending.values()].filter((hold) => !exact.has(holdIdentity(hold)))
+  }
+  return { ...incoming, state }
+}
+
+function mergeRestoredStrict(existing: ProjectRecord, incoming: ProjectRecord): StrictEvidence {
+  const local = existing.state['evidence-strict'] as StrictEvidence | undefined
+  const backup = incoming.state['evidence-strict'] as StrictEvidence | undefined
+  const bindings = [local?.project === existing.name ? local : null, backup?.project === incoming.name ? backup : null]
+    .filter((binding): binding is NonNullable<StrictEvidence> => Boolean(binding))
+  // A wildcard always blocks. A missing executionId blocks any V3;
+  // explicit null only binds a legacy result and is not equivalent.
+  const primary = bindings.find((binding) => binding.resultId === null && !binding.executionId) ??
+    bindings.find((binding) => binding.executionId === undefined) ??
+    bindings.find((binding) => binding.executionId === null) ?? bindings[0]
+  if (!primary) return null
+  const prior = new Set(bindings.flatMap(({ executionId, priorExecutionIds }) => [...(priorExecutionIds ?? []), ...(executionId ? [executionId] : [])]))
+  if (primary.executionId) prior.delete(primary.executionId)
+  if (!prior.size) return { ...primary, project: incoming.name }
+  return { ...primary, project: incoming.name, priorExecutionIds: [...prior] }
 }
 
 const summaryOf = (record: ProjectRecord): ProjectSummary => ({
@@ -666,6 +831,10 @@ export function recordFromV1(
   // must always be a complete project.
   for (const base of REQUIRED_STATE_BASES)
     if (!(base in state)) state[base] = defaultStoredEntry(base)
+  for (const [key, value] of Object.entries(state)) {
+    const base = parseProjectKey(key)?.base
+    if (base && value === null && (REQUIRED_STATE_BASES as readonly string[]).includes(base)) state[key] = defaultStoredEntry(base)
+  }
   const now = new Date().toISOString()
   const record: ProjectRecord = {
     projectId,
@@ -721,10 +890,11 @@ function readJson(storage: StorageLike, key: string): unknown {
  * and non-destructive: v1 source data is retained until the user
  * explicitly cleans it up. A failed project leaves v1 fully usable.
  */
-export async function migrateV1Projects(
-  storage: StorageLike,
-  store: ProjectStoreImpl,
-): Promise<MigrationReport> {
+export function migrateV1Projects(storage: StorageLike, store: ProjectStoreImpl): Promise<MigrationReport> {
+  return withStoreMutation(() => migrateV1ProjectsUnlocked(storage, store))
+}
+
+async function migrateV1ProjectsUnlocked(storage: StorageLike, store: ProjectStoreImpl): Promise<MigrationReport> {
   const report: MigrationReport = { migrated: [], quarantined: [], alreadyMigrated: [] }
   const projects = readJson(storage, 'projects')
   const names = Array.isArray(projects)
@@ -856,9 +1026,6 @@ export async function cleanupV1Source(
 export const syncMarkerKey = (name: string) =>
   `${STORAGE_PREFIX}store-sync:${name}`
 
-export const pendingSyncKey = (name: string) =>
-  `${STORAGE_PREFIX}store-pending:${name}`
-
 type SyncMarker = { projectId: string; updatedAt: string; digest?: string }
 type PendingSync = {
   revision: string
@@ -932,7 +1099,7 @@ let pendingCounter = 0
  * seen yet. Called on every persisted edit BEFORE the write-through
  * debounce, so the intent survives a reload/crash inside the window.
  */
-export function markPendingSync(storage: StorageLike, name: string): PendingSync {
+export function markPendingSync(storage: StorageLike, name: string, editedKey?: string): PendingSync {
   const existing = readPendingSync(storage, name)
   const marker = readSyncMarker(storage, name)
   const revision = `${Date.now()}-${++pendingCounter}-${Math.random().toString(36).slice(2, 8)}`
@@ -952,6 +1119,10 @@ export function markPendingSync(storage: StorageLike, name: string): PendingSync
     since: existing?.since ?? new Date().toISOString(),
   }
   storage.setItem(pendingSyncKey(name), JSON.stringify(pending))
+  // User intent makes even bytes equal to an older saved value a new
+  // edit. Invalidate the shared stamp before the setter writes the value.
+  if (editedKey && (GLOBAL_KEYS as readonly string[]).includes(editedKey))
+    storage.removeItem(globalRevisionKey(editedKey))
   return pending
 }
 
@@ -1173,20 +1344,87 @@ function importFailure(
   )
 }
 
+function cachedTemplate(storage: StorageLike, name: string, fallback: ProjectTemplate): ProjectTemplate {
+  const template = (readJson(storage, 'project-templates') as Record<string, unknown> | null)?.[name]
+  return template === 'blank' || template === 'clinic' ? template : fallback
+}
+
+function pendingBaseMismatch(pending: PendingSync, record: ProjectRecord): boolean {
+  return (pending.baseProjectId != null && pending.baseProjectId !== record.projectId) ||
+    (pending.baseUpdatedAt != null && pending.baseUpdatedAt !== record.updatedAt) ||
+    (pending.baseDigest != null && pending.baseDigest !== recordDigest(record)) ||
+    (pending.baseProjectId == null && pending.baseUpdatedAt == null && record.updatedAt > pending.since)
+}
+
+function sameRecordContent(a: ProjectRecord, b: ProjectRecord): boolean {
+  return sameProjectContent(a, b) && canonicalJson(a.globals) === canonicalJson(b.globals)
+}
+
+function sameProjectContent(a: ProjectRecord, b: ProjectRecord): boolean {
+  return a.template === b.template && canonicalJson(a.state) === canonicalJson(b.state)
+}
+
+function assertPendingRevision(storage: StorageLike, name: string, expected: string | null = null): void {
+  if ((readPendingSync(storage, name)?.revision ?? null) !== expected)
+    throw new SnapshotError(`Pending edits changed for "${name}". Reopen the workspace to recover them, then retry.`)
+}
+
+/** Settle a same-lineage cache successor before an import reads its target.
+ * A genuine conflict is left intact for boot recovery rather than using
+ * either half as the import's baseline. Also handles cache-only projects. */
+async function settleBeforeRestore(storage: StorageLike, store: ProjectStoreImpl, name: string, fallback: ProjectTemplate): Promise<void> {
+  assertStoredSchemaVersion(storage, name)
+  const pending = readPendingSync(storage, name)
+  if (!pending) return
+  const projectId = (await store.registry()).byName[name]
+  const prior = projectId ? await store.load(projectId) : null
+  assertPendingRevision(storage, name, pending.revision)
+  const template = cachedTemplate(storage, name, prior?.template ?? fallback)
+  if (prior && pendingBaseMismatch(pending, prior)) {
+    const cache = recordFromV1(composeProjectSnapshot(storage, name, template, {}), prior.projectId)
+    if (!sameProjectContent(cache, prior))
+      throw new SnapshotError(`Pending edits for "${name}" conflict with the project store. Reopen the workspace to recover them before restoring.`)
+    const revisions = await store.globalRevisions()
+    assertPendingRevision(storage, name, pending.revision)
+    if (hasPendingGlobalWrites(storage, cache, revisions)) await syncProjectToStoreUnlocked(storage, name, template, store)
+    else finishCacheSync(storage, prior, revisions, pending)
+  } else {
+    await syncProjectToStoreUnlocked(storage, name, template, store)
+  }
+  assertPendingRevision(storage, name)
+}
+
 /**
  * Import a v2 snapshot into BOTH stores atomically-or-rolled-back.
  * Returns the same outcomes as store.import; on a cache failure both
  * sides are restored and verified, or the partial commit is reported
  * as such (never as a rollback).
  */
-export async function importV2CrossStore(
+export function importV2CrossStore(
   storage: StorageLike,
   store: ProjectStoreImpl,
   snapshot: ProjectSnapshotV2,
   resolution?: OverlapResolution,
 ): Promise<ImportOutcome> {
-  if (resolution === 'skip') return store.import(snapshot, 'skip')
-  // Capture prior record(s) + registry before the IDB commit.
+  return withStoreMutation(() => importV2Unlocked(storage, store, snapshot, resolution))
+}
+
+async function importV2Unlocked(storage: StorageLike, store: ProjectStoreImpl, snapshot: ProjectSnapshotV2, resolution?: OverlapResolution): Promise<ImportOutcome> {
+  const { name, template, projectId } = snapshot.project
+  if (resolution === 'skip') {
+    const registry = await store.registry()
+    const existing = await store.load(projectId)
+    return { status: 'skipped', projectId: existing?.projectId ?? registry.byName[name] ?? projectId }
+  }
+  const existing = await store.load(projectId)
+  // Cross-store replacement cannot leave the old name restorable by boot
+  // migration. Refuse before touching either namespace; keep-both is safe.
+  if (resolution === 'replace' && existing && existing.name !== name)
+    throw new SnapshotError(`Cannot replace "${existing.name}" with a differently named backup. Restore it as a separate copy instead.`)
+  const affected = new Map([[name, template]])
+  if (existing && existing.name !== name) affected.set(existing.name, existing.template)
+  for (const [target, fallback] of affected) await settleBeforeRestore(storage, store, target, fallback)
+  // Capture prior record(s) + registry AFTER settling pending successors.
   const summaries = await store.list()
   const priorById = await store.load(snapshot.project.projectId)
   const priorByNameSummary = summaries.find(
@@ -1202,39 +1440,49 @@ export async function importV2CrossStore(
   const outcome = await store.import(snapshot, resolution)
   if (outcome.status === 'overlap' || outcome.status === 'skipped')
     return outcome
-  const record = await store.load(outcome.projectId)
-  if (outcome.status === 'already-restored') {
-    // The record was already committed before this call (a previous
-    // attempt may have failed materialization). Reconcile the cache;
-    // a failure here must NOT roll back a pre-existing record.
-    if (record) materializeRecord(storage, record)
-    return outcome
-  }
+  let refreshGlobals = false
   try {
-    if (record) materializeRecord(storage, record)
+    const record = await store.load(outcome.projectId)
+    if (!record) throw new SnapshotError('Restored record could not be read from the project store.')
+    let revisions = (await store.registry()).globals ?? {}
+    for (const target of affected.keys()) assertPendingRevision(storage, target)
+    // An idempotent explicit restore can still have differing workspace
+    // globals (another project may have changed them since the first restore).
+    if (outcome.status === 'already-restored' && Object.entries(record.globals).some(([key, value]) =>
+      !revisions[key] || canonicalJson(revisions[key].value) !== canonicalJson(value))) {
+      await store.save(record, record.globals)
+      refreshGlobals = true
+    }
+    if (refreshGlobals) revisions = (await store.registry()).globals ?? {}
+    for (const target of affected.keys()) assertPendingRevision(storage, target)
+    materializeRecord(storage, record, 'restore-globals', revisions)
   } catch (error) {
+    // Only roll back an idempotent restore if this call changed globals.
+    if (outcome.status === 'already-restored' && !refreshGlobals) throw error
     throw importFailure(error, await rollbackStore(store, outcome.projectId, prior))
   }
   return outcome
 }
 
 /** Import a v1 snapshot into both stores, same rollback contract. */
-export async function importV1CrossStore(
-  storage: StorageLike,
-  store: ProjectStoreImpl,
-  snapshot: ProjectSnapshot,
-): Promise<ProjectRecord> {
+export function importV1CrossStore(storage: StorageLike, store: ProjectStoreImpl, snapshot: ProjectSnapshot): Promise<ProjectRecord> {
+  return withStoreMutation(() => importV1Unlocked(storage, store, snapshot))
+}
+
+async function importV1Unlocked(storage: StorageLike, store: ProjectStoreImpl, snapshot: ProjectSnapshot): Promise<ProjectRecord> {
+  const { name, template } = snapshot.project
+  await settleBeforeRestore(storage, store, name, template)
   const registry = await store.registry()
-  const priorId = registry.byName[snapshot.project.name]
+  const priorId = registry.byName[name]
   const priorRecord = priorId ? await store.load(priorId) : null
-  const record = recordFromV1(snapshot, priorId)
-  await store.save(record) // IDB first; failure leaves cache untouched
+  let record = recordFromV1(snapshot, priorId)
+  if (priorRecord) record = preserveNewerEvidence(priorRecord, record)
+  // A restored pin is historical in both stores, not a fresh bridge observation.
+  if ('evidence-pin' in record.state)
+    record.state['evidence-pin'] = restoredEvidencePin(record.state['evidence-pin'])
+  await store.save(record, record.globals) // IDB first; failure leaves cache untouched
   try {
-    withCacheRollback(storage, () => {
-      applyProjectSnapshot(storage, snapshot)
-      writeSyncMarker(storage, record)
-      storage.removeItem(pendingSyncKey(record.name))
-    })
+    materializeRecord(storage, record, 'restore-globals', (await store.registry()).globals ?? {})
   } catch (error) {
     throw importFailure(
       error,
@@ -1247,14 +1495,215 @@ export async function importV1CrossStore(
   return record
 }
 
-function materializeRecord(storage: StorageLike, record: ProjectRecord): void {
+function cacheMatchesRecord(
+  storage: StorageLike,
+  snapshot: ProjectSnapshot,
+  justMaterialized: boolean,
+): boolean {
+  const { name, template } = snapshot.project
+  const names = JSON.parse(storage.getItem(`${STORAGE_PREFIX}projects`) ?? '[]')
+  const templates = JSON.parse(storage.getItem(`${STORAGE_PREFIX}project-templates`) ?? '{}')
+  if (!Array.isArray(names) || !names.includes(name) || templates?.[name] !== template) return false
+
+  const actual = composeProjectSnapshot(storage, name, template, {}).state
+  const expected = { ...snapshot.state }
+  const pin = projectKey('evidence-pin', name)
+  if (Object.prototype.hasOwnProperty.call(expected, pin)) expected[pin] = restoredEvidencePin(expected[pin])
+  // Globals are shared across projects; omitted globals are intentionally
+  // retained on restore, and another project may change them after sync.
+  for (const key of GLOBAL_KEYS) {
+    if (justMaterialized && Object.prototype.hasOwnProperty.call(expected, key)) continue
+    delete expected[key]
+    delete actual[key]
+  }
+  if (justMaterialized) {
+    // Collection may mask a dropped write via legacy fallback or a
+    // synthesized default. Verify canonical entries without either.
+    for (const [key, value] of Object.entries(expected)) {
+      const raw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+      if (raw === null || canonicalJson(JSON.parse(raw)) !== canonicalJson(value)) return false
+    }
+    return canonicalJson(actual) === canonicalJson(expected)
+  }
+  // Write-through records may include synthesized required defaults that
+  // were never materialized. Compare effective content on reopen and
+  // accept either a live pin or its intentionally downgraded restore.
+  for (const base of REQUIRED_STATE_BASES) {
+    const key = projectKey(base, name)
+    if (!(key in actual)) actual[key] = defaultStoredEntry(base)
+    if (!(key in expected)) expected[key] = defaultStoredEntry(base)
+  }
+  if (pin in snapshot.state && canonicalJson(actual[pin]) === canonicalJson(snapshot.state[pin]))
+    expected[pin] = snapshot.state[pin]
+  return canonicalJson(actual) === canonicalJson(expected)
+}
+
+const globalRevisionKey = (key: string) => `${STORAGE_PREFIX}store-global:${key}`
+
+function readCachedGlobalRevision(storage: StorageLike, key: string): { revision: number; origin: string; digest: string } | null {
+  const raw = storage.getItem(globalRevisionKey(key))
+  if (!raw) return null
+  try { return JSON.parse(raw) } catch { return null }
+}
+
+function writeGlobalRevisions(storage: StorageLike, revisions: GlobalRevisions, keys: string[]): void {
+  for (const key of keys) {
+    const revision = revisions[key]
+    if (!revision) continue
+    const { value, ...stamp } = revision
+    const raw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+    // Do not stamp over an edit that landed while IndexedDB was saving.
+    let matches = false
+    try { matches = raw !== null && canonicalJson(JSON.parse(raw)) === canonicalJson(value) } catch { /* not saved */ }
+    if (matches) storage.setItem(globalRevisionKey(key), JSON.stringify({ ...stamp, digest: digestOf(value) }))
+  }
+}
+
+function globalsToRecover(storage: StorageLike, revisions: GlobalRevisions): Record<string, unknown> {
+  const recover: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(revisions)) {
+    const raw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+    const prior = readCachedGlobalRevision(storage, key)
+    if (raw === null) {
+      recover[key] = entry.value
+      continue
+    }
+    if (!prior || prior.revision >= entry.revision) continue
+    // Invalid/changed bytes do not prove this is the older saved value.
+    try { if (prior.digest === digestOf(JSON.parse(raw))) recover[key] = entry.value } catch { /* leave present value alone */ }
+  }
+  return recover
+}
+
+/** A project row contains historical copies of globals. Only the workspace
+ * revisions can tell whether the cache has a global edit left to commit. */
+function hasPendingGlobalWrites(storage: StorageLike, cache: ProjectRecord, revisions: GlobalRevisions): boolean {
+  return Object.entries(globalWritesOf(cache, globalsToRecover(storage, revisions))).some(([key, value]) =>
+    !revisions[key] || canonicalJson(revisions[key].value) !== canonicalJson(value))
+}
+
+function globalWritesOf(cache: ProjectRecord, recovered: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(cache.globals).filter(([key]) => !(key in recovered)))
+}
+
+function materializeRecoveredGlobals(storage: StorageLike, revisions: GlobalRevisions): void {
+  // Re-evaluate against the latest registry and cache, rather than restore
+  // values captured before the async save over a newer cache edit.
+  for (const [key, value] of Object.entries(globalsToRecover(storage, revisions))) {
+    const storageKey = `${STORAGE_PREFIX}${key}`
+    const raw = JSON.stringify(value)
+    storage.setItem(storageKey, raw)
+    if (storage.getItem(storageKey) !== raw)
+      throw new SnapshotError(`Recovered workspace setting "${key}" could not be saved locally.`)
+  }
+}
+
+function captureGlobalCache(storage: StorageLike) {
+  return GLOBAL_KEYS.map((key) => ({
+    key,
+    raw: storage.getItem(`${STORAGE_PREFIX}${key}`),
+    stamp: storage.getItem(globalRevisionKey(key)),
+  }))
+}
+
+function preserveInterveningGlobals(storage: StorageLike, before: ReturnType<typeof captureGlobalCache>): void {
+  for (const { key, raw, stamp } of before) {
+    // Old journals don't identify the edited key. If bytes changed while
+    // saving, their old stamp cannot be used to hydrate over the edit.
+    if (stamp !== null && storage.getItem(globalRevisionKey(key)) === stamp &&
+      storage.getItem(`${STORAGE_PREFIX}${key}`) !== raw)
+      storage.removeItem(globalRevisionKey(key))
+  }
+}
+
+function finishCacheSync(storage: StorageLike, record: ProjectRecord, revisions: GlobalRevisions, pending: PendingSync | null): void {
+  // Project edits advance the journal, not the revision of unrelated globals.
+  materializeRecoveredGlobals(storage, revisions)
+  writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
+  // Leave the journal intact on failure; a newer intent is rebased, not cleared.
+  writeSyncMarker(storage, record)
+  settlePendingSync(storage, record, pending?.revision ?? null, pending?.chainId)
+}
+
+function materializeRecord(
+  storage: StorageLike,
+  record: ProjectRecord,
+  mode: 'restore-globals' | 'project-only',
+  revisions: GlobalRevisions,
+  recoveredRevision: string | null = null,
+): void {
+  assertStoredSchemaVersion(storage, record.name)
+  assertPendingRevision(storage, record.name, recoveredRevision)
   withCacheRollback(storage, () => {
-    applyProjectSnapshot(storage, recordToV1Snapshot(record))
+    const snapshot = recordToV1Snapshot(record)
+    if (mode === 'project-only') {
+      // Recover from the workspace revision, never a per-project copy.
+      for (const key of GLOBAL_KEYS) delete snapshot.state[key]
+      Object.assign(snapshot.state, globalsToRecover(storage, revisions))
+    }
+    applyProjectSnapshot(storage, snapshot)
+    if (!cacheMatchesRecord(storage, snapshot, true))
+      throw new SnapshotError(`Local cache read-back did not match the project store for "${record.name}".`)
+    writeGlobalRevisions(storage, revisions, GLOBAL_KEYS.filter((key) => key in snapshot.state))
     writeSyncMarker(storage, record)
-    // Cache now equals the record; any pending edit intent for this
-    // project is superseded by the materialization.
-    storage.removeItem(pendingSyncKey(record.name))
+    // A conflict copy has already preserved the exact revision being cleared.
+    if (recoveredRevision !== null) storage.removeItem(pendingSyncKey(record.name))
   })
+}
+
+async function preservePendingConflict(
+  storage: StorageLike, store: ProjectStoreImpl, record: ProjectRecord,
+  cache: ProjectRecord, pending: PendingSync, revisions: GlobalRevisions,
+): Promise<ProjectRecord> {
+  const globalCache = captureGlobalCache(storage)
+  const recoveredGlobals = globalsToRecover(storage, revisions)
+  const globalWrites = globalWritesOf(cache, recoveredGlobals)
+  // Reuse the copy even if the edit chain advances during a save.
+  const chain = pending.chainId ?? pending.revision
+  const cloneId = conflictCloneId(record.name, chain)
+  const existingClone = await store.load(cloneId) ?? (chain !== pending.revision ?
+    await store.load(conflictCloneId(record.name, pending.revision)) : null)
+  const taken = (await store.list()).map(({ name }) => name)
+  const clone = {
+    ...cache,
+    projectId: existingClone?.projectId ?? cloneId,
+    name: existingClone?.name ?? uniqueName(`${record.name} (pending edit)`, taken),
+    createdAt: existingClone?.createdAt ?? cache.createdAt,
+    state: { ...cache.state },
+    globals: { ...cache.globals, ...recoveredGlobals },
+  }
+  remapEvidenceIdentity(clone)
+  clone.envReviewRequired = hasEnvValues(clone) || undefined
+  // Save shared edits along with the clone; never save over the owner row.
+  assertPendingRevision(storage, record.name, pending.revision)
+  await store.save(clone, globalWrites)
+  revisions = (await store.registry()).globals ?? revisions
+  preserveInterveningGlobals(storage, globalCache)
+  const active = storage.getItem(`${STORAGE_PREFIX}active-project`)
+  assertPendingRevision(storage, record.name, pending.revision)
+  writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
+  const refreshedGlobals = new Set(Object.keys(globalsToRecover(storage, revisions)))
+  const materialized = new Set<string>()
+  try {
+    // Clear the intent only after both versions are in the cache.
+    materializeRecord(storage, clone, 'project-only', revisions)
+    materialized.add(clone.name)
+    materializeRecord(storage, record, 'project-only', revisions, pending.revision)
+    materialized.add(record.name)
+  } finally {
+    if (active !== null && active !== storage.getItem(`${STORAGE_PREFIX}active-project`))
+      try { storage.setItem(`${STORAGE_PREFIX}active-project`, active) } catch { /* keep materialized active */ }
+    if (materialized.size) {
+      // The cache and journal are already on the new base. Fence stored
+      // setters before yielding, including globals used by sibling views.
+      invalidateStoredCache((key) => {
+        const project = parseProjectKey(key)?.project
+        return project !== undefined ? materialized.has(project) :
+          refreshedGlobals.has(key) || key === 'projects' || key === 'project-templates' || key === 'active-project'
+      })
+    }
+  }
+  return clone
 }
 
 export type ReconcileReport = {
@@ -1273,13 +1722,14 @@ export type ReconcileReport = {
  * IDB, never hydrate over it; failure keeps cache + intent for the
  * next boot. Otherwise IndexedDB is primary: any record the cache
  * does not reflect (missing project, stale/absent sync marker, name
- * divergence) is materialized; failures are reported and retried next
- * boot because the marker stays unset.
+ * divergence) is materialized without replacing shared globals. An
+ * unsupported or unreadable cache is reported, not overwritten.
  */
-export async function reconcileStoreToCache(
-  storage: StorageLike,
-  store: ProjectStoreImpl,
-): Promise<ReconcileReport> {
+export function reconcileStoreToCache(storage: StorageLike, store: ProjectStoreImpl): Promise<ReconcileReport> {
+  return withStoreMutation(() => reconcileStoreToCacheUnlocked(storage, store))
+}
+
+async function reconcileStoreToCacheUnlocked(storage: StorageLike, store: ProjectStoreImpl): Promise<ReconcileReport> {
   const report: ReconcileReport = {
     hydrated: [],
     recovered: [],
@@ -1288,87 +1738,36 @@ export async function reconcileStoreToCache(
     envReview: false,
   }
   const activeBefore = storage.getItem(`${STORAGE_PREFIX}active-project`)
+  let revisions = await store.globalRevisions()
   for (const summary of await store.list()) {
     const record = await store.load(summary.projectId)
     if (!record) continue
     if (record.envReviewRequired) report.envReview = true
+    try {
+      assertStoredSchemaVersion(storage, record.name)
+    } catch (error) {
+      report.failed.push({ name: record.name, reason: error instanceof Error ? error.message : 'Cache schema could not be read.' })
+      continue
+    }
     const pending = readPendingSync(storage, record.name)
     if (pending) {
       try {
-        const templates = (() => {
-          try {
-            return JSON.parse(
-              storage.getItem(`${STORAGE_PREFIX}project-templates`) ?? '{}',
-            )
-          } catch { return {} }
-        })()
-        const template =
-          templates[record.name] === 'blank' || templates[record.name] === 'clinic'
-            ? templates[record.name]
-            : record.template
+        const template = cachedTemplate(storage, record.name, record.template)
         const cacheRecord = recordFromV1(
-          collectProjectSnapshot(storage, record.name, template),
+          composeProjectSnapshot(storage, record.name, template, {}),
           record.projectId,
         )
-        const sameContent =
-          cacheRecord.template === record.template &&
-          JSON.stringify(cacheRecord.state) === JSON.stringify(record.state) &&
-          JSON.stringify(cacheRecord.globals) === JSON.stringify(record.globals)
-        if (sameContent) {
-          // Sync landed but bookkeeping did not; just settle it.
-          writeSyncMarker(storage, record)
-          settlePendingSync(storage, record, pending.revision, pending.chainId)
+        const sameProject = sameProjectContent(cacheRecord, record)
+        if (sameProject && !hasPendingGlobalWrites(storage, cacheRecord, revisions)) {
+          // Both the project and any actual global edits are committed.
+          finishCacheSync(storage, record, revisions, pending)
           report.recovered.push(record.name)
           continue
         }
-        // Conflict: the intent diverged from a DIFFERENT IDB revision
-        // than the one now stored (e.g. a partial import committed a
-        // newer record and cache rollback restored the old intent).
-        // Committing the cache would silently overwrite that record —
-        // keep both versions instead.
-        // != null: intents written by older builds lack newer fields.
-        const baseMismatch =
-          (pending.baseProjectId != null &&
-            pending.baseProjectId !== record.projectId) ||
-          (pending.baseUpdatedAt != null &&
-            pending.baseUpdatedAt !== record.updatedAt) ||
-          (pending.baseDigest != null &&
-            pending.baseDigest !== recordDigest(record)) ||
-          (pending.baseProjectId == null &&
-            pending.baseUpdatedAt == null &&
-            record.updatedAt > pending.since)
-        if (baseMismatch) {
-          const cloneId = conflictCloneId(record.name, pending.revision)
-          const existingClone = await store.load(cloneId)
-          const taken = [
-            ...(await store.list()).map((x) => x.name),
-            record.name,
-          ]
-          const clone = recordFromV1(
-            collectProjectSnapshot(storage, record.name, template),
-            cloneId,
-          )
-          clone.name =
-            existingClone?.name ??
-            uniqueName(`${record.name} (pending edit)`, taken)
-          if (existingClone) clone.createdAt = existingClone.createdAt
-          remapEvidenceIdentity(clone)
-          clone.envReviewRequired = hasEnvValues(clone) || undefined
-          await store.save(clone)
-          // Materialize BOTH records before the shell mounts (Dot
-          // 89): clone first, then the IDB authoritative version
-          // (clears the intent, active project back to the original),
-          // so the project list AppShell reads already contains the
-          // copy the notice announces — no second reload. Failure
-          // rolls that cache transaction back; the deterministic
-          // clone is reused on retry, never duplicated.
-          materializeRecord(storage, clone)
-          materializeRecord(storage, record)
-          report.conflicts.push(clone.name)
-          continue
-        }
-        await syncProjectToStore(storage, record.name, template, store)
-        report.recovered.push(record.name)
+        const saved = await syncProjectToStoreUnlocked(storage, record.name, template, store)
+        revisions = (await store.registry()).globals ?? revisions
+        if (saved.name !== record.name) report.conflicts.push(saved.name)
+        else report.recovered.push(record.name)
       } catch (error) {
         report.failed.push({
           name: record.name,
@@ -1377,22 +1776,15 @@ export async function reconcileStoreToCache(
       }
       continue
     }
-    const marker = readSyncMarker(storage, record.name)
-    const cacheNames = (() => {
-      try {
-        const raw = storage.getItem(`${STORAGE_PREFIX}projects`)
-        const parsed = raw ? JSON.parse(raw) : []
-        return Array.isArray(parsed) ? parsed : []
-      } catch { return [] }
-    })()
-    const current =
-      cacheNames.includes(record.name) &&
-      marker?.projectId === record.projectId &&
-      marker?.updatedAt === record.updatedAt &&
-      (marker?.digest === undefined || marker.digest === recordDigest(record))
-    if (current) continue
     try {
-      materializeRecord(storage, record)
+      const marker = readSyncMarker(storage, record.name)
+      // Older restores could write a current marker over unreconciled state.
+      // A failed read is not permission to replace the cache.
+      const missingGlobals = Object.keys(globalsToRecover(storage, revisions)).length > 0
+      if (!missingGlobals && marker?.projectId === record.projectId && marker.updatedAt === record.updatedAt &&
+        (marker.digest === undefined || marker.digest === recordDigest(record)) &&
+        cacheMatchesRecord(storage, recordToV1Snapshot(record), false)) continue
+      materializeRecord(storage, record, 'project-only', revisions)
       report.hydrated.push(record.name)
     } catch (error) {
       report.failed.push({
@@ -1419,34 +1811,57 @@ export function getBrowserStore(): ProjectStoreImpl {
  * (write-through). Identity comes from the recorded name->UUID
  * mapping; a brand-new project gets its UUID here.
  */
-export async function syncProjectToStore(
+export function syncProjectToStore(
   storage: StorageLike,
   name: string,
   template: ProjectTemplate,
   store: ProjectStoreImpl = getBrowserStore(),
 ): Promise<ProjectRecord> {
-  // Capture the pending revision this sync covers; edits landing
-  // during the async save write a newer revision and stay pending.
-  const capturedPending = readPendingSync(storage, name)
-  const pendingRevision = capturedPending?.revision ?? null
+  return withStoreMutation(() => syncProjectToStoreUnlocked(storage, name, template, store))
+}
+
+export function syncPendingProjectToStore(storage: StorageLike, name: string, store = getBrowserStore()): Promise<ProjectRecord | null> {
+  return withStoreMutation(() => {
+    // A debounce callback can wait behind a restore or another sync.
+    // Re-read both the intent and template only after acquiring the lock.
+    if (!readPendingSync(storage, name)) return Promise.resolve(null)
+    return syncProjectToStoreUnlocked(storage, name, cachedTemplate(storage, name, 'clinic'), store)
+  })
+}
+
+async function syncProjectToStoreUnlocked(storage: StorageLike, name: string, template: ProjectTemplate, store: ProjectStoreImpl): Promise<ProjectRecord> {
+  const globals = await store.globalRevisions()
   const registry = await store.registry()
-  const snapshot = collectProjectSnapshot(storage, name, template)
   const existing = registry.byName[name]
     ? await store.load(registry.byName[name])
     : null
+  // Capture the revision alongside the snapshot after loading its base.
+  // Edits landing during the async save stay pending.
+  const capturedPending = readPendingSync(storage, name)
+  if (existing && capturedPending && pendingBaseMismatch(capturedPending, existing)) {
+    const cache = recordFromV1(composeProjectSnapshot(storage, name, template, {}), existing.projectId)
+    if (!sameProjectContent(cache, existing))
+      return preservePendingConflict(storage, store, existing, cache, capturedPending, globals)
+  }
+  const snapshot = collectProjectSnapshot(storage, name, template)
+  const globalCache = captureGlobalCache(storage)
   const record = recordFromV1(
     snapshot,
     existing?.projectId ?? registry.byName[name] ?? newProjectId(),
   )
+  const recoveredGlobals = globalsToRecover(storage, globals)
+  const globalWrites = globalWritesOf(record, recoveredGlobals)
   if (existing) {
     record.createdAt = existing.createdAt
+    // An absent/unreadable cache entry is not a global deletion. Settings
+    // explicitly cleared by the UI are persisted values (e.g. an empty list).
+    record.globals = { ...existing.globals, ...record.globals }
     record.envReviewRequired = existing.envReviewRequired
   }
-  await store.save(record)
-  // Bookkeeping last, and never silently: if the marker cannot be
-  // written the pending intent stays, so boot commits cache -> IDB
-  // again instead of hydrating over the edit.
-  writeSyncMarker(storage, record)
-  settlePendingSync(storage, record, pendingRevision, capturedPending?.chainId)
+  Object.assign(record.globals, recoveredGlobals)
+  await store.save(record, globalWrites)
+  const revisions = (await store.registry()).globals ?? {}
+  preserveInterveningGlobals(storage, globalCache)
+  finishCacheSync(storage, record, revisions, capturedPending)
   return record
 }

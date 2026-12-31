@@ -97,7 +97,9 @@ entry clears it. Markers are never exported.
 | `tests` | Testing | `(boolean \| null)[]` simulated test-case results (display only, never readiness evidence) |
 | `test-fix` | Testing | whether the suggested fix was applied |
 | `environment` | Deploy | selected environment name |
-| `preflight` | Deploy | `boolean[5]`; indexes 0/1 are derived, never trusted |
+| `preflight` | Deploy | Environment → `boolean[5]`; indexes 0/1 are derived, never trusted. Unscoped legacy arrays do not attest any environment. |
+| `handoff-run` | Development | Latest successful binding overall and per spec; optional local export generations order completions across tabs. Older bindings without a generation remain readable. |
+| `handoff-write-holds` | Development / Deploy | Unconfirmed repository writes or clipboard copies. Persisted before dispatch with the originating spec and export generation (`repositoryId: null` for clipboard). They block release until settled or superseded by a qualifying export. |
 | `releases` | Deploy | `{ version, env, date }[]` |
 | `published` | Deploy | whether a release was recorded |
 | `appointments` | preview | clinic sample bookings |
@@ -152,13 +154,14 @@ If a write fails mid-import (e.g. storage quota), rollback deletes every
 touched key before restoring the old values, verifies each restored
 entry, and reports honestly if restoration is incomplete.
 
-Export composes the snapshot from active in-memory state overlaid on
-persisted entries, because `useStored` swallows storage write failures —
-re-reading storage alone could silently export stale data. Every
-`useStored` key registers its latest value in a shared session store
-(`src/model.ts`), so child-component state (tech-stack, environment-vars,
-coding-agent, chat, diagrams) exports its newest value too. The exact
-file text is validated with the import parser before download, including
+Export reads saved browser state under the workspace evidence lock. It
+refuses when the rendered workspace fields it checks have drifted or when
+persisted data cannot be read. A private backup also refuses if an included
+edit is still only in memory after a failed write, including child and global
+settings such as environment variables. Keep the tab open, free browser
+storage space, and retry the edit before backing up; reloading would discard
+the unsaved session value. The exact file text is validated with the import
+parser before download, including
 the 5 MiB byte limit on the final indented UTF-8 JSON — export never
 reports success for a file that cannot be re-imported.
 The stored schema version is checked before the workspace renders and

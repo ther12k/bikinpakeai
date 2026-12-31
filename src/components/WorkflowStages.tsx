@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -38,6 +38,7 @@ import {
 import {
   initialScreens,
   nowTime,
+  readStoredValue,
   useStored,
   type DesignSettings,
   type ProjectTemplate,
@@ -55,12 +56,11 @@ import {
   HANDOFF_FILENAME,
   HANDOFF_MARKDOWN_FILENAME,
   RESULT_FILENAME,
-  RESULT_FILENAME_V1,
   type ExportedRunRecord,
 } from '../handoff-contract'
-import { shortRunId } from '../run-contract'
+import { selectExportedRun, shortRunId, type ExportedRunHistory } from '../run-contract'
 import type { BoardTask, ProjectPlan } from '../planning'
-import { copyAgentPrompt, ExportOrderGuard } from '../clipboard'
+import { ExportOrderGuard } from '../clipboard'
 import { projectKey } from '../storage-keys'
 import {
   applyResultImport,
@@ -69,8 +69,8 @@ import {
   implTaskId,
   establishedTaskDone,
   implementationCompletion,
-  isResultExpired,
   resultExpiryMessage,
+  resultScopeOf,
   runBadge,
   runBindingLabel,
   type AppliedResult,
@@ -105,9 +105,9 @@ import {
 import type { VercelObservationBundle } from '../vercel-observation'
 import { STACK_OFFERS, STACK_OFFERS_VERIFIED_AT } from '../stack-offers'
 import {
-  confirmExecution, dispatchConfirmed, isExecutionConfirmed, newRunId, normalizeSteps,
+  confirmExecution, isExecutionConfirmed, newRunId, normalizeSteps,
   resolvePlanTasksModel, EXECUTION_STEPS,
-  type ExecutionConfirmation, type ExecutionRequest, type ExecutionStep,
+  type ExecutionConfirmation, type ExecutionDispatchConsent, type ExecutionRequest, type ExecutionStep,
 } from '../routing'
 
 export type { Release }
@@ -172,7 +172,9 @@ export function DevelopmentWorkspace({
   setAgent,
   stack,
   setStack,
-  onExportHandoff,
+  downloadExport,
+  copyExport,
+  writeExportedHandoff,
   onImportResult,
 }: Common & {
   agent: string
@@ -182,11 +184,11 @@ export function DevelopmentWorkspace({
   importedResult: ImportedResult | null
   bridge: BridgeConnection
   handoffCtx: string
-  /** Last exported run binding; a v3 result must answer this exact
-   * export when it matches the current spec ctx. */
-  handoffRun: ExportedRunRecord | null
-  onExportHandoff: (ctxId: string, run: ExportedRunRecord, connectedAtDispatch?: boolean) => void
-  onImportResult: (applied: AppliedResult) => void
+  handoffRun: ExportedRunHistory | null
+  downloadExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, connected: boolean, deliver: () => void) => Promise<boolean>
+  copyExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied' | 'binding-changed'>
+  writeExportedHandoff: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
+  onImportResult: (applied: AppliedResult) => Promise<boolean> | boolean
   tasks: boolean[]
   taskSources: CompletionSource[]
   onToggleTask: (index: number) => void
@@ -195,7 +197,7 @@ export function DevelopmentWorkspace({
   run: () => void
   branch: string
   boardTasks: BoardTask[]
-  plan: Pick<ProjectPlan, 'overview' | 'criteria'>
+  plan: ProjectPlan
   screens: Screen[]
   settings: DesignSettings
 }) {
@@ -204,9 +206,8 @@ export function DevelopmentWorkspace({
   const [stackOpen, setStackOpen] = useState(false)
   const [importError, setImportError] = useState('')
   const [writePreview, setWritePreview] = useState<{
-    ctxId: string
-    runId: string
-    handoffDigest: string
+    run: ExportedRunRecord
+    previewBinding: ExportedRunRecord | null
     repoId: string
     repoName: string
     repoHead: string
@@ -252,11 +253,13 @@ export function DevelopmentWorkspace({
       ? 'Luna worker usage may cost money; no deploy is authorized.'
       : 'Your own harness/model costs and permissions apply; no deploy is authorized.',
   }
-  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId)
-  const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId)
-  const resultExpired = isResultExpired(importedResult, currentSpec.ctxId, activeRun)
+  const activeRun = activeExportedRun(handoffRun, currentSpec.ctxId, currentSpec.specDigest)
+  const resultScope = resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length)
+  const accepted = currentResult(importedResult, currentSpec.ctxId, handoffRun, currentSpec.specDigest, resultScope)
+  const resultExpired = importedResult !== null && accepted === null
+  const execConfirmed = isExecutionConfirmed(execConfirmation, execRequest) && !(execConfirmation && accepted?.schemaVersion === 3 && accepted.run.runId === execConfirmation.runId)
   const expiryMessage = resultExpiryMessage(
-    importedResult, currentSpec.ctxId, activeRun,
+    importedResult, currentSpec.ctxId, handoffRun, currentSpec.specDigest, resultScope,
   )
   const badge =
     bridge.label.label === 'Repo matched' && !resultExpired
@@ -271,7 +274,7 @@ export function DevelopmentWorkspace({
           }
         : runBadge(importedResult)
   const taskStatuses = Object.fromEntries(
-    (importedResult?.tasks ?? []).map((t) => [t.id, t.status]),
+    (accepted?.tasks ?? []).map((t) => [t.id, t.status]),
   )
   const artifactContent = template === 'clinic' ? clinicArtifactContent : {
     'frontend/': 'Application screens\n\nSee the Design workspace for the current screen list.',
@@ -285,9 +288,20 @@ export function DevelopmentWorkspace({
   // project/spec/run AFTER the await against current values instead
   // of the closure snapshot (Dot PR #16 P2). Unmount (project/stage
   // switch) invalidates pending completions entirely.
-  const latestImport = useRef({ project, specInput, handoffRun, boardTasks, tasks })
-  latestImport.current = { project, specInput, handoffRun, boardTasks, tasks }
+  const latestImport = useRef({ project, specInput, boardTasks, tasks })
+  latestImport.current = { project, specInput, boardTasks, tasks }
   const mounted = useRef(true)
+  const liveExecution = useRef({ confirmation: execConfirmation, request: execRequest })
+  useLayoutEffect(() => {
+    liveExecution.current = { confirmation: execConfirmed ? execConfirmation : null, request: execRequest }
+  })
+  const consentFor = (fingerprint: string): ExecutionDispatchConsent => ({ fingerprint, read: () => liveExecution.current })
+  const revokeExecution = () => {
+    // A queued lock callback can run before React commits the next render.
+    liveExecution.current.confirmation = null
+    setExecConfirmation(null)
+    setWritePreview(null)
+  }
   // Export ordering: each export action begins a new generation for
   // this workspace owner; a delayed copy finishing after a newer
   // export must not overwrite that export's run record (Dot P2).
@@ -297,15 +311,16 @@ export function DevelopmentWorkspace({
   // accepted/imported. Further copy/download/write needs a new
   // confirmation, which mints a fresh run ID (never same ID, new digest).
   useEffect(() => {
-    if (execConfirmation && importedResult?.schemaVersion === 3 && importedResult.run.runId === execConfirmation.runId) {
+    if (execConfirmation && accepted?.schemaVersion === 3 && accepted.run.runId === execConfirmation.runId) {
       setExecConfirmation(null); setWritePreview(null); setReservedRunId(newRunId())
     }
-  }, [importedResult, execConfirmation])
-  useEffect(() => {
+  }, [accepted, execConfirmation])
+  useLayoutEffect(() => {
     mounted.current = true
     const guard = exportGuard.current
     return () => {
       mounted.current = false
+      liveExecution.current.confirmation = null
       guard.invalidate()
     }
   }, [project])
@@ -314,7 +329,6 @@ export function DevelopmentWorkspace({
     // reuse the outstanding stored run — same runId + handoffDigest —
     // instead of minting conflicting runs (Gemini P3). Re-export after
     // a result for the stored run was accepted mints a fresh run.
-    const accepted = currentResult(importedResult, currentSpec.ctxId, activeRun)
     const handoff = buildHandoffForExport(
       {
         project,
@@ -357,42 +371,27 @@ export function DevelopmentWorkspace({
   // The persisted record includes repositoryId + baseCommit observed
   // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!execConfirmed || !execConfirmation) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
-    // Capture connection context at dispatch: disconnecting during
-    // the clipboard await must not turn this connected-origin export
-    // into an offline transition (Dot PR #55 round 7 P1).
-    const connectedAtDispatch = Boolean(bridge.repo)
     const generation = exportGuard.current.begin(owner)
-    let stale = false
-    // onExportHandoff fires only on a successful, still-current copy:
-    // generation + workspace owner + spec ctx are rechecked after the
-    // clipboard await (see clipboard.ts).
-    const copied = await copyAgentPrompt({
-      text: renderHandoffMarkdown(handoff),
-      ctxId: handoff.ctxId,
-      run: exportedRunRecordOf(handoff),
-      onExportHandoff: (ctxId, run) => {
-        if (run) onExportHandoff(ctxId, run, connectedAtDispatch)
-      },
-      isCurrent: () =>
-        mounted.current &&
-        exportGuard.current.isCurrent(generation, owner) &&
-        latestImport.current.project === owner &&
-        specIdentityOf(latestImport.current.specInput).ctxId ===
-          handoff.ctxId,
-      onStale: () => {
-        stale = true
-      },
-    })
+    const outcome = await copyExport(exportedRunRecordOf(handoff), activeRun, consentFor(execConfirmation.fingerprint), renderHandoffMarkdown(handoff))
     if (!mounted.current) return
-    if (stale) {
+    if (outcome === 'binding-changed') {
+      notify('Handoff not copied: its binding changed, was accepted, or could not be checked. Re-confirm before retrying.')
+    } else if (outcome === 'not-dispatched') {
+      notify('Handoff not copied: its export reservation could not be saved. Check browser storage before retrying.')
+    } else if (outcome === 'unsaved') {
+      notify('Clipboard export could not be confirmed. Do not use this prompt; release stays blocked until a fresh export is recorded.')
+    } else if (outcome === 'superseded' || (outcome === 'recorded' && (
+      !exportGuard.current.isCurrent(generation, owner) || latestImport.current.project !== owner ||
+      specIdentityOf(latestImport.current.specInput).specDigest !== handoff.run.specDigest
+    ))) {
       notify(
-        'Copy finished after a newer export — the newer run stays active; copy the prompt again to refresh the clipboard',
+        'Copy finished after the export context changed. Check the active run before using this prompt.',
       )
-    } else if (copied) {
+    } else if (outcome === 'recorded') {
       notify(
         `Copied agent prompt (${handoff.ctxId}, ${shortRunId(handoff.run.runId)}) — paste it into ${agent}`,
       )
@@ -400,8 +399,8 @@ export function DevelopmentWorkspace({
       notify('Clipboard unavailable — download handoff.md instead')
     }
   }
-  const exportHandoff = (format: 'markdown' | 'json') => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+  const exportHandoff = async (format: 'markdown' | 'json') => {
+    if (!execConfirmed || !execConfirmation) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
@@ -411,22 +410,23 @@ export function DevelopmentWorkspace({
       [isJson ? JSON.stringify(handoff, null, 2) : renderHandoffMarkdown(handoff)],
       { type: isJson ? 'application/json' : 'text/markdown' },
     )
-    const link = document.createElement('a')
-    link.href = URL.createObjectURL(blob)
-    link.download = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
-    link.click()
-    // Deferred revoke: Safari/Firefox may cancel the download otherwise.
-    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
-    onExportHandoff(handoff.ctxId, exportedRunRecordOf(handoff), Boolean(bridge.repo))
-    notify(
-      `Exported ${link.download} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`,
-    )
+    const filename = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
+    const saved = await downloadExport(exportedRunRecordOf(handoff), activeRun, consentFor(execConfirmation.fingerprint), bridge.isConnected(), () => {
+      const link = document.createElement('a')
+      link.href = URL.createObjectURL(blob)
+      link.download = filename
+      link.click()
+      setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    })
+    if (mounted.current) notify(saved
+      ? `Exported ${filename} (${handoff.ctxId}, ${shortRunId(handoff.run.runId)})`
+      : 'Handoff not downloaded: its binding changed, was accepted, or could not be saved. Re-confirm before retrying.')
   }
   // Explicit handoff write (PR #18): preview first (destination +
   // existing digests), write only on the confirm click. The bridge
   // capability is operator-authorized; manual download stays above.
   const prepareWrite = () => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!execConfirmed || !execConfirmation) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     setWriteError('')
     if (!bridge.repo?.capabilities?.handoffWrite) {
       setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
@@ -441,15 +441,16 @@ export function DevelopmentWorkspace({
       expectedExisting[name] = meta?.exists ? meta.sha256 : null
     }
     setWritePreview({
-      ctxId: handoff.ctxId,
-      runId: handoff.run.runId,
-      handoffDigest: handoff.run.handoffDigest,
+      run: exportedRunRecordOf(handoff),
+      // Use the binding the handoff was built against, not a newer
+      // persisted binding that may not have reached this tab yet.
+      previewBinding: activeRun,
       repoId: bridge.repo.repoId,
       repoName: bridge.repo.repoName,
       repoHead: bridge.repo.head,
       markdown: renderHandoffMarkdown(handoff),
       json: JSON.stringify(handoff, null, 2),
-      confirmationFingerprint: execConfirmation?.fingerprint ?? '',
+      confirmationFingerprint: execConfirmation.fingerprint,
       expectedExisting,
       existing: existing.map((f) => ({
         name: f.name, exists: f.exists, sha256: f.sha256, refused: f.refused,
@@ -464,7 +465,7 @@ export function DevelopmentWorkspace({
       execConfirmation?.fingerprint !== preview.confirmationFingerprint ||
       !mounted.current ||
       latestImport.current.project !== project ||
-      specIdentityOf(latestImport.current.specInput).ctxId !== preview.ctxId ||
+      specIdentityOf(latestImport.current.specInput).specDigest !== preview.run.specDigest ||
       bridge.repo?.repoId !== preview.repoId ||
       bridge.repo?.head !== preview.repoHead ||
       !bridge.repo?.capabilities?.handoffWrite ||
@@ -477,8 +478,8 @@ export function DevelopmentWorkspace({
       setWriteError('Write preview is stale (spec, repository, or existing handoff files changed) — preview again before writing.')
       return
     }
-    const generation = exportGuard.current.begin(project)
-    const result = await bridge.writeHandoff({
+    exportGuard.current.begin(project)
+    const result = await writeExportedHandoff(preview.run, preview.previewBinding, consentFor(preview.confirmationFingerprint), {
       markdown: preview.markdown,
       json: preview.json,
       expectedExisting: preview.expectedExisting,
@@ -486,38 +487,24 @@ export function DevelopmentWorkspace({
       expectedHead: preview.repoHead,
     })
     if (!mounted.current) return
+    setWritePreview((current) => current === preview ? null : current)
     if (!result.ok) {
-      setWritePreview(null)
       setWriteError(result.error ?? 'Handoff write failed — nothing was confirmed written; download instead.')
-      void bridge.refresh()
       return
     }
-    setWritePreview(null)
     setWriteError('')
-    if (
-      exportGuard.current.isCurrent(generation, project) &&
-      specIdentityOf(latestImport.current.specInput).ctxId === preview.ctxId
-    ) {
-      const handoff = JSON.parse(preview.json)
-      onExportHandoff(preview.ctxId, exportedRunRecordOf(handoff), true)
-    }
-    notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.ctxId}, ${shortRunId(preview.runId)})`)
+    notify(`Wrote ${HANDOFF_MARKDOWN_FILENAME} + ${HANDOFF_FILENAME} to ${preview.repoName} (${preview.run.ctxId}, ${shortRunId(preview.run.runId)})`)
   }
   const importContextOf = (
     state: typeof latestImport.current,
   ): ResultImportContext => {
     const spec = specIdentityOf(state.specInput)
-    // The stored exported run binds only while it answers the current
-    // spec; after a spec change the ctx/specDigest checks reject stale
-    // results and a fresh export mints the next run.
-    const storedRun = activeExportedRun(state.handoffRun, spec.ctxId)
+    const history = readStoredValue<ExportedRunHistory | null>(projectKey('handoff-run', state.project), null)
     return {
       projectName: state.project,
       ctxId: spec.ctxId,
       specDigest: spec.specDigest,
-      runId: storedRun?.runId ?? null,
-      handoffDigest: storedRun?.handoffDigest ?? null,
-      ...(storedRun ? { baseCommit: storedRun.baseCommit } : {}),
+      exportedRun: selectExportedRun(history, spec.ctxId, spec.specDigest).run,
     }
   }
   const importResult = async (file: File) => {
@@ -542,9 +529,7 @@ export function DevelopmentWorkspace({
           // accepting it would let a stale result pass the new plan.
           expectedCtxId: context.ctxId,
           expectedSpecDigest: context.specDigest,
-          expectedRunId: context.runId ?? undefined,
-          expectedHandoffDigest: context.handoffDigest ?? undefined,
-          expectedBaseCommit: context.baseCommit,
+          exportedRun: context.exportedRun,
           projectName: context.projectName,
           boardTaskIds: latestImport.current.boardTasks.map((t) => t.id),
           implementation: latestImport.current.tasks,
@@ -556,8 +541,12 @@ export function DevelopmentWorkspace({
       notify('Result import rejected — nothing changed')
       return
     }
+    const saved = await onImportResult(applied.value)
+    if (!saved) {
+      setImportError('Imported result could not be saved. Retry after resolving storage issues.')
+      return
+    }
     setImportError('')
-    onImportResult(applied.value)
     notify(
       `Imported agent-reported result from ${applied.value.result.agent.name} (${applied.value.result.ctxId})`,
     )
@@ -586,7 +575,7 @@ export function DevelopmentWorkspace({
               <button
                 key={name}
                 className={name === agent ? 'selected' : ''}
-                onClick={() => setAgent(name)}
+                onClick={() => { if (name !== agent) revokeExecution(); setAgent(name) }}
               >
                 <Icon size={16} />
                 {name}
@@ -617,7 +606,10 @@ export function DevelopmentWorkspace({
               Your model for {agent}
               <input
                 value={execModel}
-                onChange={(e) => setExecModel(e.target.value)}
+                onChange={(e) => {
+                  if (e.target.value.trim() !== execRequest.model) revokeExecution()
+                  setExecModel(e.target.value)
+                }}
                 placeholder="e.g. your-model-name"
                 aria-label="Your execution model"
                 style={{ width: '100%', marginTop: 4 }}
@@ -638,7 +630,11 @@ export function DevelopmentWorkspace({
                 <input
                   type="checkbox"
                   checked={execSteps.includes(step)}
-                  onChange={(e) => setExecSteps((prev) => e.target.checked ? [...prev, step] : prev.filter((x) => x !== step))}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    revokeExecution()
+                    setExecSteps((prev) => checked ? [...prev, step] : prev.filter((x) => x !== step))
+                  }}
                 />{' '}{step}
               </label>
             ))}
@@ -646,7 +642,7 @@ export function DevelopmentWorkspace({
           {execConfirmed ? (
             <>
               <p className="handoff-note">Confirmed for this project, run and session.</p>
-              <button type="button" className="secondary-btn full-width" onClick={() => { setExecConfirmation(null); notify('Confirmation cancelled — future dispatch blocked until you confirm again; prior exports are not revoked.') }}>
+              <button type="button" className="secondary-btn full-width" onClick={() => { revokeExecution(); notify('Confirmation cancelled — future dispatch blocked until you confirm again; prior exports are not revoked.') }}>
                 Cancel confirmation
               </button>
             </>
@@ -664,8 +660,8 @@ export function DevelopmentWorkspace({
           <p className="handoff-note">
             Export the approved plan, tasks, and design for {agent}. The agent
             replies with <code>{RESULT_FILENAME}</code> echoing the run
-            binding (legacy <code>{RESULT_FILENAME_V1}</code> still imports,
-            labeled legacy).
+            binding. Results from older handoffs are history; export a fresh
+            handoff for the current plan.
           </p>
           <button
             type="button"
@@ -713,9 +709,9 @@ export function DevelopmentWorkspace({
           {writePreview && (
             <div className="handoff-note" role="alert">
               <strong>Write handoff to {writePreview.repoName}?</strong>{' '}
-              Destination: repository root · {writePreview.ctxId} ·{' '}
-              {shortRunId(writePreview.runId)} · digest{' '}
-              {writePreview.handoffDigest.slice(0, 19)}…
+              Destination: repository root · {writePreview.run.ctxId} ·{' '}
+              {shortRunId(writePreview.run.runId)} · digest{' '}
+              {writePreview.run.handoffDigest.slice(0, 19)}…
               {writePreview.existing.map((f) => (
                 <span key={f.name}>
                   <br />
@@ -782,7 +778,7 @@ export function DevelopmentWorkspace({
             <p className="handoff-note" role="status">
               {resultExpired ? 'Expired result (history)' : 'Agent-reported result attached'}: {importedResult.agent.name} ·{' '}
               {importedResult.status} · {importedResult.ctxId} ·{' '}
-              {runBindingLabel(importedResult, activeRun)}
+              {resultExpired ? 'history only' : runBindingLabel(importedResult, activeRun)}
               {importedResult.commit
                 ? ` · commit ${importedResult.commit.sha.slice(0, 7)}`
                 : ' · no commit'}
@@ -799,7 +795,7 @@ export function DevelopmentWorkspace({
             </p>
           )}
           {activeRun &&
-            !currentResult(importedResult, currentSpec.ctxId, activeRun) &&
+            !accepted &&
             !expiryMessage && (
               <p className="handoff-note import-error" role="alert">
                 Run {shortRunId(activeRun.runId)} is exported but no
@@ -808,7 +804,7 @@ export function DevelopmentWorkspace({
                 simulation cannot pass this run.
               </p>
             )}
-          {handoffCtx && handoffCtx !== currentSpec.ctxId && (
+          {!activeRun && handoffCtx && handoffCtx !== currentSpec.ctxId && (
             <p className="handoff-note import-error" role="status">
               Spec changed since the last handoff export ({handoffCtx}) —
               export a fresh handoff; results for the old spec are rejected.
@@ -819,7 +815,7 @@ export function DevelopmentWorkspace({
               {importError}
             </p>
           )}
-          <BridgePanel bridge={bridge} importedResult={importedResult} notify={notify} />
+          <BridgePanel bridge={bridge} importedResult={accepted} notify={notify} />
           <div className="section-eyebrow section-gap">TECH STACK</div>
           <dl className="stack-list">
             {stack.map((s, i) => (
@@ -2103,6 +2099,7 @@ export function DeployWorkspace({
   implementationEstablished = false,
   evidence,
   readyToRelease = false,
+  writeHoldMessage = null,
   acceptedRevisionSha = null,
   deploymentObservations = [],
   deploymentScope = null,
@@ -2123,11 +2120,12 @@ export function DeployWorkspace({
   publishing: boolean
   published: boolean
   checks: boolean[]
-  setChecks: (v: boolean[]) => void
+  setChecks: (index: number, checked: boolean) => void
   requiredChecks?: RequiredCheckMatrix
   implementationEstablished?: boolean
   /** Preflight gate result; deployment evidence never feeds it. */
   readyToRelease?: boolean
+  writeHoldMessage?: string | null
   acceptedRevisionSha?: string | null
   /** Provider observations (PR #23 connector); empty until then. */
   deploymentObservations?: unknown[]
@@ -2286,9 +2284,7 @@ export function DeployWorkspace({
                       ? 'Derived from Development / Testing state'
                       : undefined
                   }
-                  onChange={() =>
-                    setChecks(checks.map((v, n) => (n === i ? !v : v)))
-                  }
+                  onChange={(event) => setChecks(i, event.target.checked)}
                 />
                 {s}
               </label>
@@ -2308,6 +2304,7 @@ export function DeployWorkspace({
                 preflight.
               </p>
             )}
+            {writeHoldMessage && <p className="handoff-note import-error" role="alert">{writeHoldMessage}</p>}
             {evidence?.repoMatchRequired && evidence.label !== 'Repo matched' && (
               <p className="handoff-note import-error" role="alert">
                 Release gate blocked: bridge evidence is {evidence.label},

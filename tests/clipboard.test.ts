@@ -1,5 +1,17 @@
 import { expect, test } from 'bun:test'
-import { copyAgentPrompt, copyTextToClipboard } from '../src/clipboard'
+import { copyAgentPrompt, copyTextToClipboard, writeClipboardText } from '../src/clipboard'
+
+test('a successful copy still reports its export when its UI is stale', async () => {
+  const callbacks: string[] = []
+  expect(await copyAgentPrompt({
+    text: 'prompt', ctxId: 'ctx-original',
+    clipboard: { writeText: async () => {} },
+    isCurrent: () => false,
+    onExportHandoff: (ctxId) => callbacks.push(ctxId),
+    onStale: () => callbacks.push('stale feedback'),
+  })).toBe(true)
+  expect(callbacks).toEqual(['ctx-original', 'stale feedback'])
+})
 
 test('copyTextToClipboard writes the exact text and reports success', async () => {
   const written: string[] = []
@@ -20,6 +32,15 @@ test('copyTextToClipboard reports failure instead of throwing', async () => {
   })
   expect(denied).toBe(false)
   expect(await copyTextToClipboard('prompt', undefined)).toBe(false)
+})
+
+test('clipboard permission denial differs from an uncertain write outcome', async () => {
+  expect(await writeClipboardText('prompt', {
+    writeText: async () => { throw new DOMException('Permission denied', 'NotAllowedError') },
+  })).toBe('not-written')
+  expect(await writeClipboardText('prompt', {
+    writeText: async () => { throw new Error('Clipboard outcome unavailable') },
+  })).toBe('unknown')
 })
 
 test('copyAgentPrompt records the handoff only on clipboard success', async () => {

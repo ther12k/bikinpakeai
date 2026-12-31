@@ -134,7 +134,7 @@ describe('Dot PR#5 regressions', () => {
   const specInput = (overview: string, done = false, status: 'todo' | 'done' = 'todo') => ({
     project: 'Klinik Gigi', template: 'clinic' as const, agent: 'Pi', branch: 'main',
     stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
-    plan: { overview, criteria: ['Book online'] },
+    plan: { overview, criteria: ['Book online'], requirements: [], flows: [], scope: [] },
     boardTasks: [{ id: 'task-1', number: 1, title: 'Booking', description: 'd', status, priority: 'High' as const, area: 'Frontend', assignee: 'agent', checklist: [{ id: 'c1', text: 'Works', done: false }] }],
     implementationTasks: [{ name: 'Frontend', done }],
     screens: [{ id: 'home', name: 'Home', kind: 'home' as const }],
@@ -160,7 +160,7 @@ describe('expired result after spec change (Dot PR#5 round 2)', () => {
   const input = (patch: Record<string, unknown> = {}) => ({
     project: 'Klinik Gigi', template: 'clinic' as const, agent: 'Pi', branch: 'main',
     stack: ['React + Vite', 'Local services', 'Browser storage', 'Tailwind CSS'],
-    plan: { overview: 'Plan A', criteria: ['Book online'] },
+    plan: { overview: 'Plan A', criteria: ['Book online'], requirements: [], flows: [], scope: [] },
     boardTasks: [{ id: 'task-1', number: 1, title: 'Booking', description: 'd', status: 'todo' as const, priority: 'High' as const, area: 'Frontend', assignee: 'agent', checklist: [] }],
     implementationTasks: [{ name: 'Frontend', done: true }],
     screens: [{ id: 'home', name: 'Home', kind: 'home' as const }],

@@ -1,30 +1,30 @@
 /**
- * Copy text to the clipboard, reporting success instead of throwing.
+ * Copy text to the clipboard, distinguishing denial from uncertainty.
  * Clipboard access can be unavailable (non-secure context, denied
  * permission, older browser) — callers show a fallback message and the
  * user can still download the same content as a file.
  */
-export async function copyTextToClipboard(
+export async function writeClipboardText(
   text: string,
-  clipboard: Pick<Clipboard, 'writeText'> | undefined =
-    typeof navigator === 'undefined' ? undefined : navigator.clipboard,
-): Promise<boolean> {
-  if (!clipboard) return false
+  clipboard?: Pick<Clipboard, 'writeText'>,
+): Promise<'written' | 'not-written' | 'unknown'> {
   try {
-    await clipboard.writeText(text)
-    return true
-  } catch {
-    return false
+    const target = clipboard ?? (typeof navigator === 'undefined' ? undefined : navigator.clipboard)
+    if (!target) return 'not-written'
+    await target.writeText(text)
+    return 'written'
+  } catch (error) {
+    return error instanceof DOMException && error.name === 'NotAllowedError' ? 'not-written' : 'unknown'
   }
 }
 
+export async function copyTextToClipboard(text: string, clipboard?: Pick<Clipboard, 'writeText'>): Promise<boolean> {
+  return await writeClipboardText(text, clipboard) === 'written'
+}
+
 /**
- * Ordering guard for export actions (Dot PR #16 P2): every export
- * (copy prompt, download handoff.md/.json) begins a new generation
- * for a workspace owner (project). An async copy that finishes after
- * a newer export — or after the workspace switched/unmounted — is
- * stale: its completion must not overwrite the newer export's
- * persisted run record.
+ * UI feedback guard for clipboard actions. The project export ledger
+ * independently orders successful exports, including stale copies.
  */
 export class ExportOrderGuard {
   #generation = 0
@@ -50,14 +50,9 @@ export class ExportOrderGuard {
 
 /**
  * Copy the agent prompt and record the handoff as exported ONLY when the
- * copy actually succeeded — a failed copy must not mark the ctx/run as
- * handed off (the stored handoff ctx gates result expiry messaging and
- * the stored run gates v3 result binding). When `isCurrent` is given
- * it is rechecked AFTER the clipboard await: a copy superseded by a
- * newer export (or a workspace switch) during the await does not
- * record its run over the newer one; `onStale` fires instead so the
- * caller can warn that the clipboard may hold the older prompt.
- * Extracted from WorkflowStages so the callback contract is testable.
+ * copy actually succeeded — even if its UI is no longer current.
+ * `onExportHandoff` submits the success for project-level ordering;
+ * `onStale` only lets the caller adjust its feedback.
  */
 export async function copyAgentPrompt<R>(input: {
   text: string
@@ -73,8 +68,8 @@ export async function copyAgentPrompt<R>(input: {
 }): Promise<boolean> {
   const copied = await copyTextToClipboard(input.text, input.clipboard)
   if (copied) {
+    input.onExportHandoff(input.ctxId, input.run)
     if (input.isCurrent && !input.isCurrent()) input.onStale?.()
-    else input.onExportHandoff(input.ctxId, input.run)
   }
   return copied
 }

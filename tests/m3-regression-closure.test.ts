@@ -485,7 +485,7 @@ const handoffInput = {
   agent: 'Pi',
   branch: 'main',
   stack: ['React + Vite'],
-  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'] },
+  plan: { overview: 'Overview.', criteria: ['Book in under two minutes'], requirements: [], flows: [], scope: [] },
   boardTasks: [{
     id: 'task-1', number: 1, title: 'Build booking flow',
     description: 'Service, schedule, details, confirm.', status: 'todo' as const,
@@ -658,7 +658,7 @@ describe('superseded behavior beyond 20 entries', () => {
     const hooked = {
       get: (s: never, k: string) => backend.get(s, k),
       all: (s: never) => backend.all(s),
-      putMany: async (e: never[]) => { const r = await backend.putMany(e); hook?.(); hook = null; return r },
+      putMany: async (...args: Parameters<MemoryBackend['putMany']>) => { const r = await backend.putMany(...args); hook?.(); hook = null; return r },
       deleteMany: (e: never) => backend.deleteMany(e),
     }
     const store = new ProjectStoreImpl(hooked as never)

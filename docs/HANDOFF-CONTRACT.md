@@ -11,11 +11,12 @@ Development/Testing import (M1 Task 4).
 | File | Direction | Purpose |
 | --- | --- | --- |
 | `handoff.md` | bikinpakeai → agent | Human/agent-readable prompt: plan, tasks, design, run binding, instructions. |
-| `bikinpakeai-handoff.v3.json` | bikinpakeai → agent | Machine contract with stable task ids + run binding. |
+| `bikinpakeai-handoff.v3.json` | bikinpakeai → agent | Machine contract with approved intent, stable task ids, and run binding. |
 | `bikinpakeai-result.v3.json` | agent → bikinpakeai | What was actually done, echoing the run binding, with verification evidence. |
-| `bikinpakeai-handoff.v1.json` / `bikinpakeai-result.v1.json` | legacy | Pre-v3 files: still readable/importable, labeled legacy (below). |
+| `bikinpakeai-handoff.v1.json` / `bikinpakeai-result.v1.json` | legacy | Pre-v3 files: readable as historical evidence only (below). |
 
-Working examples live in [`examples/`](../examples/).
+Historical example artifacts live in [`examples/`](../examples/). Export a
+fresh handoff from Development to exercise current intent binding.
 
 ## Run contract v3 (M3 PR #16)
 
@@ -56,20 +57,39 @@ Rules:
 - Digests are SHA-256 over canonical JSON (sorted keys), computed
   synchronously (`src/run-contract.ts`). `validateHandoff` recomputes
   both digests: a tampered or hand-edited v3 handoff is rejected.
+- `plan.approvedIntent` includes approved requirements (including notes),
+  flows (including steps), and inclusion/exclusion decisions for scope.
+  Both JSON and Markdown carry this intent separately from editable tasks.
+  A note, step, or scope change therefore changes `ctxId`, `specDigest`,
+  and `handoffDigest` even when reviewed task text is unchanged. Results
+  bind the intent through the echoed digests; they do not repeat the plan.
+- A result can only report task IDs from that handoff's board and
+  implementation checklist. App import, CLI pair validation, and MCP
+  binding reject unknown IDs even when every echoed binding field matches.
+  Board and implementation IDs must be unique across both lists; a
+  board task cannot claim an implementation checkbox by sharing its ID.
+- Restoring a project backup preserves the original result as history.
+  Before it can count as current evidence, the workspace rechecks task
+  IDs and the complete active export binding, including the handoff digest
+  and explicit base commit. A failed recheck cannot establish readiness.
 - `headCommit` is null exactly when `commit` is null, and equals
   `commit.sha` when both are present. `baseCommit`/`headCommit` are
   7–40 hex chars or explicit `null` — omitting them is invalid.
 - Import binding: a v3 result's `specDigest` must match the current
-  spec; when the last exported run is known (persisted per project as
+  spec; when its latest export is known (persisted per project as
   `handoff-run` at export/copy, including the observed `repositoryId`
   and `baseCommit`), `runId` + `handoffDigest` + echoed `baseCommit`
   must match that exact export — including an explicit null base (a
-  reported sha never satisfies an exported null, or vice versa).
+  reported SHA never satisfies an exported null, or vice versa). The
+  base is copied exactly, including its length and case. Prefix-based
+  comparison is only for independently observed repository commits.
 - Active-run currency (use time, not only import): exporting run B of
-  the same spec supersedes an accepted result A immediately. A is displaced
-  (single latest-result slot, not archived) and cannot pass Development/Testing, readiness,
-  or a Repo-matched pin until B's result is accepted. A legacy v1
-  result likewise cannot satisfy an active v3 run. The same hold
+  the same spec supersedes an accepted result A immediately. A remains
+  history and cannot pass Development/Testing, readiness, or a Repo-matched
+  pin. The newest export for each spec stays recorded across plan edits
+  and exports for other specs, so returning to the original spec still
+  requires B's result and rejects A on re-import. A legacy v1 result cannot
+  satisfy an active v3 run. The same hold
   applies when NO result was ever imported: after the first v3
   export, a manual checklist cannot pass
   Development/Testing/readiness until the active run's result is
@@ -77,6 +97,9 @@ Rules:
   simulation never counts). Testing additionally requires every
   required check — build, typecheck, unit, UI — independently
   established; one reported command establishes only its own check.
+  An export matching only one of `ctxId` or `specDigest` is inconsistent,
+  not absent or from another spec. Evidence stays blocked even without
+  an imported result until a fresh export replaces that record.
 - Companion exports reuse the outstanding run: copy prompt,
   `handoff.md`, and `bikinpakeai-handoff.v3.json` of an unchanged
   spec + `baseCommit` + `repositoryId` carry the identical
@@ -106,19 +129,21 @@ Rules:
 
 ### Compatibility
 
-- **Legacy v1** handoff/result files remain readable and importable.
-  A v1 result is labeled **Legacy v1 — no run binding**; missing run
-  identity is shown as missing and is never fabricated or upgraded,
-  and it cannot satisfy readiness for an active v3 run. A `run` field
-  inside a v1 file is rejected.
+- **Legacy v1 and pre-intent v3** fixtures remain readable and validate
+  as individual files, but matching old files are historical, not a
+  current pair. CLI refuses their result overlay; MCP shows the result
+  only as history; the app requires the current spec digest for import
+  and readiness. Missing intent or binding is never fabricated. Export
+  a fresh handoff and obtain its result to establish current evidence.
+  A `run` field inside a v1 file is rejected.
 - **There is no contract v2.** `schemaVersion: 2` is the project
   snapshot/store schema (PROJECT-SCHEMA-V2.md), never a handoff/result
   version; validators reject it with that explanation. Snapshot v2 is
-  unaffected and carries `handoff-run` as ordinary project state.
-- `ctxId` semantics are unchanged from v1 (same spec hash), so spec
-  expiry behavior carries over.
+  unaffected and carries `handoff-run` as ordinary project state, including
+  its optional `priorSpecs` bindings. Backups containing only one export
+  still load; they cannot recover run history that was never recorded.
 
-## `bikinpakeai-handoff.v3.json` (body; v1 identical minus `run`)
+## `bikinpakeai-handoff.v3.json` (current export)
 
 ```jsonc
 {
@@ -138,7 +163,16 @@ Rules:
     "stack": { "Frontend": "React + Vite", "Services": "Local services",
                "Database": "Browser storage", "Styling": "Tailwind CSS" }
   },
-  "plan": { "overview": "…", "acceptanceCriteria": ["…"] },
+  "plan": {
+    "overview": "…", "acceptanceCriteria": ["…"],
+    "approvedIntent": {
+      "requirements": [{ "id": "req-1", "text": "Book a visit", "priority": "High",
+                         "branch": "appointments", "note": "Allow guest booking" }],
+      "flows": [{ "id": "flow-1", "name": "Booking", "steps": "Pick a slot, then confirm",
+                  "branch": "appointments" }],
+      "scope": [{ "name": "Patient appointment booking", "included": true }]
+    }
+  },
   "tasks": [                        // board tasks, ids are stable
     { "id": "task-1", "title": "…", "description": "…", "status": "todo",
       "priority": "High", "area": "Development", "assignee": "agent",

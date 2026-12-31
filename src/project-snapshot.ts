@@ -8,7 +8,8 @@ import { isStarterScreenRef } from './design-starters'
 import { isIsoDateTime, validateResult } from './handoff-contract'
 import {
   isDigest,
-  isExportedRunRecord,
+  isHandoffWriteHold,
+  isExportedRunHistory,
   isNullableCommit,
   isRunId,
 } from './run-contract'
@@ -87,6 +88,7 @@ export const PROJECT_KEY_BASES = [
   // snapshots without it (or without repositoryId) stay readable; the
   // binding that cannot be checked is then labeled partial, not full.
   'handoff-run',
+  'handoff-write-holds',
   // Bridge evidence strict mode + pin (PR #10): persisted per project
   // so the release gate survives reload/migration. Never a token.
   'evidence-strict',
@@ -161,8 +163,20 @@ function canonicalStateKey(key: string, project: string): string | null {
   return isValidBase(base) ? projectKey(base, project) : null
 }
 
-function isProjectKey(key: string, project: string): boolean {
+export function isProjectKey(key: string, project: string): boolean {
   return canonicalStateKey(key, project) !== null
+}
+
+/** Enumerate exportable keys without repairing or parsing their values. */
+export function storedProjectStateKeys(storage: StorageLike, project: string): string[] {
+  const keys = new Set<string>()
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const canonical = canonicalStateKey(full.slice(PREFIX.length), project)
+    if (canonical !== null) keys.add(canonical)
+  }
+  return [...keys]
 }
 
 /**
@@ -531,6 +545,8 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((x) => typeof x === 'string')
+const isStrictExecutionId = (value: unknown): value is string =>
+  typeof value === 'string' && /^exec-[0-9a-f]{8}$/.test(value)
 const isBooleanArray = (v: unknown): v is boolean[] =>
   Array.isArray(v) && v.every((x) => typeof x === 'boolean')
 const isStageArray = (v: unknown): v is number[] =>
@@ -790,9 +806,10 @@ function checkEntry(base: string, key: string, value: unknown): void {
           !(value.resultId === null || typeof value.resultId === 'string') ||
           !(value.executionId === undefined ||
             value.executionId === null ||
-            (typeof value.executionId === 'string' &&
-              /^exec-[0-9a-f]{8}$/.test(value.executionId)))))
-        fail(`${key} must be null or { project, resultId, executionId? }.`)
+            isStrictExecutionId(value.executionId)) ||
+          !(value.priorExecutionIds === undefined ||
+            (Array.isArray(value.priorExecutionIds) && value.priorExecutionIds.every(isStrictExecutionId)))))
+        fail(`${key} must be null or { project, resultId, executionId?, priorExecutionIds? }.`)
       break
     case 'evidence-pin': {
       // Provenance and the five v3 binding fields are cross-checked
@@ -855,10 +872,15 @@ function checkEntry(base: string, key: string, value: unknown): void {
       break
     }
     case 'handoff-run':
-      if (value !== null && !isExportedRunRecord(value))
+      if (value !== null && !isExportedRunHistory(value))
         fail(
-          `${key} must be null or { ctxId, runId, specDigest, handoffDigest, baseCommit, repositoryId?, createdAt? } with valid run binding fields.`,
+          `${key} must be null or a valid export binding with optional priorSpecs for distinct specifications.`,
         )
+      break
+    case 'handoff-write-holds':
+      if (!Array.isArray(value) || !value.every(isHandoffWriteHold) ||
+        new Set(value.map((hold) => hold.attemptId)).size !== value.length)
+        fail(`${key} must contain distinct unresolved export attempts with valid spec and transport identities.`)
       break
     case 'handoff-ctx':
       if (value === null || value === '') break
@@ -1028,6 +1050,13 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
   }
 }
 
+/** Cache hydration treats the stored bridge pin as historical evidence. */
+export function restoredEvidencePin(pin: unknown): unknown {
+  if (!isRecord(pin)) return pin
+  const { pathVerification: _dropped, ...rest } = pin
+  return { ...rest, binding: 'partial' }
+}
+
 /**
  * Write a validated snapshot into storage and register the project.
  * Existing entries for the same project are replaced wholesale so stale
@@ -1064,12 +1093,7 @@ export function applyProjectSnapshot(
   // records and GitHub observations are session-only and are never
   // in a snapshot at all, so they cannot resurrect either.
   const pinKey = projectKey('evidence-pin', name)
-  const restoredPin = state[pinKey]
-  if (restoredPin && typeof restoredPin === 'object' && !Array.isArray(restoredPin)) {
-    const { pathVerification: _dropped, ...pinRest } =
-      restoredPin as Record<string, unknown>
-    state[pinKey] = { ...pinRest, binding: 'partial' }
-  }
+  if (Object.prototype.hasOwnProperty.call(state, pinKey)) state[pinKey] = restoredEvidencePin(state[pinKey])
   // Deletion markers (Dot P2-02): an omitted entry whose legacy copy is
   // retained for another colliding claimant would otherwise resurrect
   // through migration/fallback/collect. Record a tombstone for it

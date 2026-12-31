@@ -6,11 +6,11 @@
 // The agent replies with bikinpakeai-result.v3.json echoing the run
 // binding (runId + spec/handoff digests + base/head commits), validated
 // here and imported by Development/Testing. v1 handoff/result files
-// remain readable/importable as legacy provenance — never upgraded.
+// and pre-intent v3 files remain readable as history — never upgraded.
 // There is no contract v2 (2 is the project snapshot schema).
 // See docs/HANDOFF-CONTRACT.md and src/run-contract.ts.
 
-import type { BoardTask, ProjectPlan } from './planning'
+import { approvedPlanIntent, type BoardTask, type ProjectPlan } from './planning'
 import type { DesignSettings, ProjectTemplate, Screen } from './model'
 import { isStarterScreenRef } from './design-starters'
 import {
@@ -20,7 +20,6 @@ import {
   isDigest,
   isNullableCommit,
   isRunId,
-  sameNullableCommit,
   type ExportedRunRecord,
   type HandoffRunBinding,
   type ResultRunBinding,
@@ -92,7 +91,11 @@ type HandoffBody = {
   project: { id: string; name: string; template: ProjectTemplate }
   agent: { preferred: string; supported: string[]; model?: string; steps?: string[]; confirmationFingerprint?: string }
   repository: { suggestedSlug: string; branch: string; stack: Record<string, string> }
-  plan: { overview: string; acceptanceCriteria: string[] }
+  plan: {
+    overview: string
+    acceptanceCriteria: string[]
+    approvedIntent?: ReturnType<typeof approvedPlanIntent>
+  }
   tasks: HandoffTask[]
   implementation: HandoffTask[]
   design: {
@@ -158,7 +161,7 @@ export const slugify = (name: string) =>
   name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project'
 
 // FNV-1a 32-bit: stable across runs/platforms, no async crypto needed.
-// ctxId semantics are unchanged from v1; v3 adds SHA-256 digests on top.
+// v3 also binds the spec with a SHA-256 digest.
 function fnv1a(text: string): string {
   let hash = 0x811c9dc5
   for (let i = 0; i < text.length; i++) {
@@ -174,7 +177,7 @@ export type HandoffInput = {
   agent: string
   branch: string
   stack: string[]
-  plan: Pick<ProjectPlan, 'overview' | 'criteria'>
+  plan: ProjectPlan
   boardTasks: BoardTask[]
   implementationTasks: { name: string; done: boolean }[]
   screens: Screen[]
@@ -229,6 +232,9 @@ export function handoffContentDigest(handoff: HandoffV3): string {
 
 const STACK_LABELS = ['Frontend', 'Services', 'Database', 'Styling']
 
+export const implTaskId = (index: number) =>
+  `impl-${String(index + 1).padStart(2, '0')}`
+
 /** Spec-only input: everything ctxId/specDigest bind, nothing volatile
  * (export time, runId, observed repository/base). */
 export type SpecIdentityInput = Omit<
@@ -252,7 +258,7 @@ function handoffBody(input: SpecIdentityInput) {
     ...(t.source ? { source: t.source.label } : {}),
   }))
   const implementation: HandoffTask[] = input.implementationTasks.map((t, i) => ({
-    id: `impl-${String(i + 1).padStart(2, '0')}`,
+    id: implTaskId(i),
     title: t.name,
     description: '',
     status: t.done ? 'done' : 'todo',
@@ -271,6 +277,7 @@ function handoffBody(input: SpecIdentityInput) {
     plan: {
       overview: input.plan.overview,
       acceptanceCriteria: [...input.plan.criteria],
+      approvedIntent: approvedPlanIntent(input.plan),
     },
     tasks,
     implementation,
@@ -331,6 +338,7 @@ export function buildHandoff(input: HandoffInput): HandoffV3 {
     `You are working on "${input.project}" from a bikinpakeai handoff (${ctxId}, run ${runId})${input.execution ? ` — confirmed steps only: ${input.execution.steps.join(', ')}` : ''}.`,
     `If ${HANDOFF_FILENAME} is present, use it ONLY when its run.runId is exactly "${runId}" and its run.handoffDigest matches this handoff; otherwise ignore it as a stale companion file — this prompt/markdown is self-contained for task ids and scope.`,
     ...(input.execution ? [`Confirmed execution scope: only these steps — ${input.execution.steps.join(', ')} — with harness ${input.agent} / model ${input.execution.model} (confirmation ${input.execution.confirmationFingerprint}). Do not run steps outside this scope.`] : []),
+    'Use the approved requirements, flows, and scope as product intent. The task board is editable and may retain older wording; it does not override the approved plan.',
     ...(!input.execution || input.execution.steps.includes('Design') ? ['Review/produce the design screens within the approved plan; do not change product scope.'] : []),
     ...(!input.execution || input.execution.steps.includes('Development') ? ['Implement the tasks in order, keeping changes scoped to the approved plan and design screens.'] : []),
     ...(!input.execution || input.execution.steps.includes('Testing') ? ['Run each required check separately — build, typecheck, unit tests, and UI/browser tests — and record every command with its real result in verification. One command establishes only its own check; report a check you did not run as skipped, never as passed.'] : []),
@@ -401,7 +409,7 @@ export function buildHandoffForExport(
     const bindingUnchanged =
       storedRun.ctxId === identity.ctxId &&
       storedRun.specDigest === identity.specDigest &&
-      sameNullableCommit(storedRun.baseCommit, input.baseCommit ?? null) &&
+      storedRun.baseCommit === (input.baseCommit ?? null) &&
       (storedRun.repositoryId ?? null) === (input.repositoryId ?? null)
     if (bindingUnchanged && storedRun.createdAt) {
       const reused = buildHandoff({
@@ -431,6 +439,7 @@ export function renderHandoffMarkdown(h: Handoff): string {
           .join('\n')
       : '- (none)'
   const isV3 = h.schemaVersion === HANDOFF_SCHEMA_VERSION_V3
+  const intent = h.plan.approvedIntent
   return [
     `# Handoff: ${h.project.name} (${h.ctxId})`,
     '',
@@ -459,6 +468,24 @@ export function renderHandoffMarkdown(h: Handoff): string {
     ...(h.plan.acceptanceCriteria.length
       ? h.plan.acceptanceCriteria.map((c) => `- ${c}`)
       : ['- (none)']),
+    ...(intent ? [
+      '',
+      '### Approved requirements',
+      ...(intent.requirements.length ? intent.requirements.map((requirement) =>
+        `- \`${requirement.id}\` ${requirement.text} (${requirement.priority}; ${requirement.branch})` +
+        (requirement.note ? `\n  Note: ${requirement.note}` : ''),
+      ) : ['- (none)']),
+      '',
+      '### Approved flows',
+      ...(intent.flows.length ? intent.flows.map((flow) =>
+        `- \`${flow.id}\` ${flow.name} (${flow.branch})\n  Steps: ${flow.steps}`,
+      ) : ['- (none)']),
+      '',
+      '### Approved scope',
+      ...(intent.scope.length ? intent.scope.map(({ name, included }) =>
+        `- ${name}: ${included ? 'in scope' : 'out of scope'}`,
+      ) : ['- (none listed)']),
+    ] : ['', 'Approved requirements, flows, and scope were not recorded in this legacy handoff.']),
     '',
     '## Tasks',
     taskLines(h.tasks),
@@ -699,6 +726,27 @@ export const isIsoDateTime = (v: unknown): v is string =>
 const isStringArray = (v: unknown): v is string[] =>
   Array.isArray(v) && v.every((item) => typeof item === 'string')
 
+function checkApprovedIntent(value: unknown, errors: string[]) {
+  const path = 'plan.approvedIntent'
+  if (!isRecord(value)) {
+    errors.push(`${path} must be an object`)
+    return
+  }
+  if (!Array.isArray(value.requirements) || !value.requirements.every((requirement) =>
+    isRecord(requirement) && isNonEmptyString(requirement.id) &&
+    typeof requirement.text === 'string' && isNonEmptyString(requirement.branch) &&
+    typeof requirement.priority === 'string' && ['High', 'Medium', 'Low'].includes(requirement.priority) &&
+    typeof requirement.note === 'string',
+  )) errors.push(`${path}.requirements must contain { id, text, priority, branch, note } records`)
+  if (!Array.isArray(value.flows) || !value.flows.every((flow) =>
+    isRecord(flow) && isNonEmptyString(flow.id) && typeof flow.name === 'string' &&
+    typeof flow.steps === 'string' && isNonEmptyString(flow.branch),
+  )) errors.push(`${path}.flows must contain { id, name, steps, branch } records`)
+  if (!Array.isArray(value.scope) || !value.scope.every((item) =>
+    isRecord(item) && isNonEmptyString(item.name) && typeof item.included === 'boolean',
+  )) errors.push(`${path}.scope must contain { name, included } records`)
+}
+
 const SCREEN_KINDS = [
   'home', 'booking', 'success', 'login', 'patient', 'admin', 'detail', 'treatment', 'custom',
 ]
@@ -762,6 +810,8 @@ export function validateHandoff(value: unknown): Validation<Handoff> {
       errors.push('plan.overview must be a string')
     if (!isStringArray(root.plan.acceptanceCriteria))
       errors.push('plan.acceptanceCriteria must be an array of strings')
+    if (root.plan.approvedIntent !== undefined)
+      checkApprovedIntent(root.plan.approvedIntent, errors)
   }
 
   const taskIds = new Map<string, string>()
@@ -897,10 +947,24 @@ export function validateHandoff(value: unknown): Validation<Handoff> {
     : { ok: true, value: root as unknown as Handoff }
 }
 
-/** A result may only answer the handoff it was produced for. Matching
- * task ids prove nothing: v3 pairs echo the exact run binding, legacy
- * v1 pairs share ctxId+project, v1/v3 mixes are refused. Canonical
- * decision shared by app, CLI, and MCP. */
+export function resultTaskMembershipErrors(
+  result: Pick<Result, 'tasks'>,
+  knownTaskIds: Iterable<string>,
+): string[] {
+  const errors: string[] = []
+  const known = new Set<string>()
+  for (const id of knownTaskIds) {
+    if (known.has(id))
+      errors.push(`duplicate task id "${id}": task ids must be unique across tasks and implementation.`)
+    known.add(id)
+  }
+  for (const { id } of result.tasks)
+    if (!known.has(id))
+      errors.push(`unknown task id "${id}": not in this project's board or implementation checklist.`)
+  return errors
+}
+
+/** Only an intent-bound v3 pair with matching run and task IDs may be current. */
 export function validatePair(handoff: Handoff, result: Result): string[] {
   const errors: string[] = []
   if (handoff.schemaVersion !== result.schemaVersion)
@@ -922,6 +986,12 @@ export function validatePair(handoff: Handoff, result: Result): string[] {
           `run.${field} mismatch: result answers ${String(result.run[field])}, handoff run is ${String(handoff.run[field])} (stale result from a prior export)`,
         )
   }
+  if (handoff.schemaVersion !== 3 || !handoff.plan.approvedIntent)
+    errors.push('handoff does not bind approved intent; this pair is historical. Export a fresh handoff and run the agent against it.')
+  errors.push(...resultTaskMembershipErrors(result, [
+    ...handoff.tasks.map(({ id }) => id),
+    ...handoff.implementation.map(({ id }) => id),
+  ]))
   return errors
 }
 

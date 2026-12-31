@@ -7,7 +7,7 @@
 import { describe, expect, test } from 'bun:test'
 import {
   bindStrictOnExport,
-  bindStrictOnImport,
+  bindStrictOnContextChange,
   evidenceGateRequired,
   nextStrictRecord,
   resultId,
@@ -67,7 +67,7 @@ describe('P1.3 stable strict binding across re-import', () => {
   test('connect+accept v3, disconnect, re-import identical JSON offline stays strict', () => {
     const accepted = v3()
     // Connected observation / import-while-connected binds strict.
-    const strict = bindStrictOnImport({
+    const strict = bindStrictOnContextChange({
       strict: null,
       connected: true,
       project: 'Demo',
@@ -202,7 +202,7 @@ describe('P1.3 stable strict binding across re-import', () => {
     strict = nextStrictRecord({
       strict, project: 'Demo', result: legacy, activeRun: exportA,
     })
-    strict = bindStrictOnImport({
+    strict = bindStrictOnContextChange({
       strict, connected: true, project: 'Demo', result: legacy,
       activeRun: exportA,
     })
@@ -290,7 +290,7 @@ describe('P1.3 stable strict binding across re-import', () => {
     strict = nextStrictRecord({
       strict, project: 'Demo', result: legacy, activeRun: exportA,
     })
-    strict = bindStrictOnImport({
+    strict = bindStrictOnContextChange({
       strict, connected: true, project: 'Demo', result: legacy,
       activeRun: exportA,
     })
@@ -326,7 +326,7 @@ describe('P1.3 stable strict binding across re-import', () => {
       strict, project: 'Demo', result: legacy,
       activeRun: null, outstandingRun: exportA,
     })
-    strict = bindStrictOnImport({
+    strict = bindStrictOnContextChange({
       strict, connected: true, project: 'Demo', result: legacy,
       activeRun: null, outstandingRun: exportA,
     })
@@ -499,6 +499,22 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(boundA, 'Demo', runB, exportB)).toBe(false)
   })
 
+  test('delayed connected write retains strict provenance without replacing the newer strict anchor', () => {
+    const lateResult = v3()
+    const lateExport = {
+      ctxId: lateResult.ctxId, runId: 'run-aaaaaaaa', specDigest: DIGEST,
+      handoffDigest: DIGEST2, baseCommit: 'b'.repeat(40),
+    }
+    const newerResult = v3({ ctxId: 'ctx-newer' })
+    const newerStrict = strictRecordFor('Demo', newerResult)
+    const strict = bindStrictOnExport({
+      strict: newerStrict, connected: true, project: 'Demo',
+      result: newerResult, run: lateExport, historical: true,
+    })
+    expect(strict?.executionId).toBe(stableExecutionId(newerResult))
+    expect(strictRequired(strict, 'Demo', lateResult, lateExport)).toBe(true)
+  })
+
   test('deferred clipboard copy: disconnect during await keeps connected-origin strict (Dot round7 P1)', async () => {
     const exportA = {
       ctxId: 'ctx-12345678', runId: 'run-aaaaaaaa',
@@ -565,7 +581,66 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(strictRequired(offlineStrict, 'Demo', runB, exportB)).toBe(false)
   })
 
-  test('snapshot validation accepts executionId, rejects malformed', () => {
+  test('connected bindings survive spec changes and restore without blocking a fresh offline run', () => {
+    const resultA = v3()
+    const exportA = {
+      ctxId: resultA.ctxId, runId: 'run-aaaaaaaa', specDigest: DIGEST,
+      handoffDigest: DIGEST2, baseCommit: 'b'.repeat(40),
+    }
+    const exportB = {
+      ...exportA, ctxId: 'ctx-87654321', specDigest: DIGEST2,
+      runId: 'run-bbbbbbbb', handoffDigest: DIGEST,
+    }
+    const resultFor = ({ ctxId, ...binding }: typeof exportA) =>
+      v3({ ctxId, run: { ...binding, headCommit: HEAD } })
+    const resultB = resultFor(exportB)
+    let strict = bindStrictOnExport({
+      strict: strictRecordFor('Demo', resultA), connected: true,
+      project: 'Demo', result: resultA, run: exportB,
+    })
+    expect(strictRequired(strict, 'Demo', resultA, exportA)).toBe(true)
+    strict = bindStrictOnContextChange({
+      strict, connected: true, project: 'Demo', result: resultB, activeRun: exportB,
+    })
+    const restored = JSON.parse(JSON.stringify(strict)) as typeof strict
+    expect(isValidStoredEntry('evidence-strict', restored)).toBe(true)
+    expect(strictRequired(restored, 'Demo', resultA, exportA)).toBe(true)
+    expect(strictRequired(restored, 'Demo', resultB, exportB)).toBe(true)
+    const exportC = { ...exportA, runId: 'run-cccccccc' }
+    expect(strictRequired(restored, 'Demo', resultFor(exportC), exportC)).toBe(false)
+    expect(strictRequired(null, 'Demo', resultA, exportA)).toBe(false)
+  })
+
+  test('a pending spec switch binds immediately without blocking a later offline export', () => {
+    const resultX = v3()
+    const exportX = {
+      ctxId: resultX.ctxId, runId: 'run-aaaaaaaa', specDigest: DIGEST,
+      handoffDigest: DIGEST2, baseCommit: 'b'.repeat(40),
+    }
+    const exportY = {
+      ...exportX, ctxId: 'ctx-87654321', runId: 'run-bbbbbbbb', specDigest: DIGEST2,
+    }
+    const strictY = nextStrictRecord({
+      strict: null, project: 'Demo', result: null, activeRun: exportY,
+    })
+    const strictX = bindStrictOnContextChange({
+      strict: strictY, connected: true, project: 'Demo', result: null,
+      activeRun: exportX, outstandingRun: exportY,
+    })
+    expect(strictX?.executionId).toBe(stableExecutionId(resultX))
+    expect(strictX?.resultId).toBeNull()
+    expect(strictRequired(strictX, 'Demo', resultX, exportX)).toBe(true)
+    const exportZ = { ...exportX, runId: 'run-cccccccc' }
+    const { ctxId, ...bindingZ } = exportZ
+    const resultZ = v3({ ctxId, run: { ...bindingZ, headCommit: HEAD } })
+    const offline = bindStrictOnContextChange({
+      strict: strictX, connected: false, project: 'Demo', result: null, activeRun: exportZ,
+    })
+    expect(offline).toBe(strictX)
+    expect(strictRequired(offline, 'Demo', resultZ, exportZ)).toBe(false)
+  })
+
+  test('snapshot validation accepts strict execution IDs, rejects malformed', () => {
     expect(
       isValidStoredEntry('evidence-strict', strictRecordFor('Demo', v3())),
     ).toBe(true)
@@ -577,6 +652,11 @@ describe('P1.3 stable strict binding across re-import', () => {
     expect(
       isValidStoredEntry('evidence-strict', { project: 'Demo', resultId: null }),
     ).toBe(true)
+    for (const priorExecutionIds of ['exec-12345678', ['exec-zzzz'], [null]]) {
+      expect(isValidStoredEntry('evidence-strict', {
+        project: 'Demo', resultId: null, executionId: 'exec-12345678', priorExecutionIds,
+      })).toBe(false)
+    }
   })
 })
 

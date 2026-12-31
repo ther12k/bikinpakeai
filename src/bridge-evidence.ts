@@ -7,6 +7,7 @@
 import {
   isResultExpired,
   type ImportedResult,
+  type ResultScope,
 } from './result-import'
 import {
   commitMatchesHead,
@@ -14,7 +15,7 @@ import {
   isNullableCommit,
   isRunId,
   sameCommit,
-  sameNullableCommit,
+  type ExportedRunHistory,
   type ExportedRunRecord,
   type RunProvenance,
 } from './run-contract'
@@ -437,7 +438,7 @@ export function matchResultToRepo(
     else if (
       result.run &&
       isNullableCommit(result.run.baseCommit) &&
-      !sameNullableCommit(result.run.baseCommit, expected.baseCommit)
+      result.run.baseCommit !== expected.baseCommit
     )
       reasons.push(
         `reported baseCommit ${result.run.baseCommit ?? 'null'} != base recorded at export ${expected.baseCommit ?? 'null'}`,
@@ -732,8 +733,7 @@ export const pinIsCurrent = (
   (!activeRun ||
     (pin.ctxId === activeRun.ctxId &&
       pin.runId === activeRun.runId &&
-      pin.baseCommit !== undefined &&
-      sameNullableCommit(pin.baseCommit, activeRun.baseCommit) &&
+      pin.baseCommit === activeRun.baseCommit &&
       (!activeRun.repositoryId || pin.repoId === activeRun.repositoryId) &&
       (pin.repositoryId === undefined ||
         pin.repositoryId === null ||
@@ -760,12 +760,15 @@ export function evidenceLabel(input: {
   repo: RepoState | null
   pin: EvidencePin | null
   currentCtxId?: string
+  currentSpecDigest?: string
+  resultScope?: ResultScope
+  exportedRun?: ExportedRunHistory | null
   activeRun?: ExportedRunRecord | null
 }): EvidenceAssessment {
   if (!input.result)
     return { label: 'Simulated', stale: false, binding: null, bindingNote: null }
   const ctxId = input.currentCtxId ?? input.activeRun?.ctxId ?? input.result.ctxId
-  const expired = isResultExpired(input.result, ctxId, input.activeRun)
+  const expired = isResultExpired(input.result, ctxId, input.exportedRun ?? input.activeRun, input.currentSpecDigest, input.resultScope)
   if (
     !expired &&
     input.pin &&
@@ -871,6 +874,7 @@ export type StrictEvidence = {
   project: string
   resultId: string | null
   executionId?: string | null
+  priorExecutionIds?: readonly string[]
 } | null
 
 /** The strict record for the currently accepted result (or none). */
@@ -912,12 +916,13 @@ export const strictRequired = (
   if (!strict || strict.project !== project) return false
   // Entered before any result: binds whatever result arrives.
   if (strict.resultId === null && !strict.executionId) return true
-  // Latched: losing/resetting the accepted result (e.g. plan change
-  // clears result + export) is not an authorized transition — strict
+  // Latched: losing/resetting the accepted result (e.g. after a plan
+  // edit) is not an authorized transition — strict
   // stays until explicit manual return or a result answering a
   // locally authorized new export (Dot PR #55 round 2 P1).
   if (!result) return true
-  if (strict.executionId && stableExecutionId(result) === strict.executionId)
+  const executionId = stableExecutionId(result)
+  if (executionId && (executionId === strict.executionId || strict.priorExecutionIds?.includes(executionId)))
     return true
   if (strict.resultId !== null && strict.resultId === resultId(result))
     return true
@@ -932,7 +937,7 @@ export const strictRequired = (
 }
 
 /** The result answers the locally recorded export exactly (ctx +
- * runId + spec/handoff digests) — an operator-authorized execution,
+ * runId + spec/handoff digests + base) — an operator-authorized execution,
  * not merely a claimed identity. */
 export const answersExportedRun = (
   result: ImportedResult | null,
@@ -945,7 +950,8 @@ export const answersExportedRun = (
       result.ctxId === activeRun.ctxId &&
       result.run.runId === activeRun.runId &&
       result.run.specDigest === activeRun.specDigest &&
-      result.run.handoffDigest === activeRun.handoffDigest,
+      result.run.handoffDigest === activeRun.handoffDigest &&
+      result.run.baseCommit === activeRun.baseCommit,
   )
 
 /**
@@ -965,7 +971,7 @@ export const answersExportedRun = (
  * pending wildcard until a result answering the export binds its
  * execution, a new export is made, or the user returns to manual.
  */
-export function nextStrictRecord(input: {
+function nextStrictBinding(input: {
   strict: StrictEvidence
   project: string
   result: ImportedResult | null
@@ -973,7 +979,7 @@ export function nextStrictRecord(input: {
   outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence {
   const { strict, project, result, activeRun } = input
-  const outstanding = input.outstandingRun ?? activeRun ?? null
+  const outstanding = activeRun ?? input.outstandingRun ?? null
   const expiredHistory =
     Boolean(outstanding) &&
     Boolean(result) &&
@@ -1016,6 +1022,16 @@ export function nextStrictRecord(input: {
   return strict
 }
 
+export function nextStrictRecord(input: Parameters<typeof nextStrictBinding>[0]): StrictEvidence {
+  const binding = nextStrictBinding(input)
+  const { strict, project } = input
+  if (!binding || !strict || strict.project !== project || binding === strict) return binding
+  const prior = new Set(strict.priorExecutionIds)
+  if (strict.executionId) prior.add(strict.executionId)
+  if (binding.executionId) prior.delete(binding.executionId)
+  return prior.size ? { ...binding, priorExecutionIds: [...prior] } : binding
+}
+
 /** While the bridge is connected the gate is strict for whatever run is
  * current — a result imported mid-connection is gated immediately, not
  * at the next poll/observation. After disconnect, the explicit strict
@@ -1030,10 +1046,9 @@ export const evidenceGateRequired = (input: {
   input.connected ||
   strictRequired(input.strict, input.project, input.result, input.activeRun)
 
-/** Importing a result while the bridge is active binds strict mode to
- * that run immediately — disconnecting before the next observation
- * cannot revert the gate to manual. */
-export const bindStrictOnImport = (input: {
+/** An accepted result or newly active export binds while connected,
+ * even if no result has arrived for that export yet. */
+export const bindStrictOnContextChange = (input: {
   strict: StrictEvidence
   connected: boolean
   project: string
@@ -1041,7 +1056,7 @@ export const bindStrictOnImport = (input: {
   activeRun?: ExportedRunRecord | null
   outstandingRun?: ExportedRunRecord | null
 }): StrictEvidence =>
-  input.connected && input.result
+  input.connected && (input.result || input.activeRun)
     ? nextStrictRecord(input)
     : input.strict
 
@@ -1058,13 +1073,15 @@ export const bindStrictOnExport = (input: {
   project: string
   result: ImportedResult | null
   run: ExportedRunRecord
-}): StrictEvidence =>
-  input.connected
-    ? nextStrictRecord({
-        strict: input.strict,
-        project: input.project,
-        result: input.result,
-        activeRun: input.run,
-        outstandingRun: input.run,
-      })
-    : input.strict
+  historical?: boolean
+}): StrictEvidence => {
+  const { strict, connected, project, result, run, historical } = input
+  if (!connected) return strict
+  if (historical && strict?.project === project) {
+    const executionId = exportedExecutionId(run)
+    return strict.executionId === executionId || strict.priorExecutionIds?.includes(executionId)
+      ? strict
+      : { ...strict, priorExecutionIds: [...(strict.priorExecutionIds ?? []), executionId] }
+  }
+  return nextStrictRecord({ strict, project, result, activeRun: run, outstandingRun: run })
+}

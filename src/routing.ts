@@ -71,6 +71,19 @@ export function isExecutionConfirmed(
 ): boolean {
   return confirmation !== null && confirmation.fingerprint === executionFingerprint(req)
 }
+export type ExecutionDispatchConsent = {
+  fingerprint: string
+  read: () => { confirmation: ExecutionConfirmation | null; request: ExecutionRequest }
+}
+
+/** Match the click's confirmation to the live request, not to the
+ * request captured while waiting for an evidence lock. */
+export function executionConsentStillCurrent(consent: ExecutionDispatchConsent, project: string, runId: string): boolean {
+  const { confirmation, request } = consent.read()
+  return confirmation?.fingerprint === consent.fingerprint && request.project === project &&
+    request.runId === runId && isExecutionConfirmed(confirmation, request)
+}
+
 /** Dispatch guard: runs `dispatch` only for a confirmed, unchanged
  * request. Cancel/decline (null) or a changed request dispatches
  * nothing and returns false — zero dispatch. */

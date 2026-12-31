@@ -16,6 +16,21 @@
 
 export const STORAGE_PREFIX = 'studio-v1:'
 
+export const pendingSyncKey = (name: string) =>
+  `${STORAGE_PREFIX}store-pending:${name}`
+
+/** Project whose sync journal a stored setter advances. Globals use the active project. */
+export function storedWriteProject(key: string, storage: Pick<Storage, 'getItem'>): string | null {
+  const parsed = parseProjectKey(key)
+  if (parsed) return parsed.project
+  try {
+    const name: unknown = JSON.parse(storage.getItem(`${STORAGE_PREFIX}active-project`) ?? 'null')
+    return typeof name === 'string' && name ? name : null
+  } catch {
+    return null
+  }
+}
+
 /** Canonical (unprefixed) storage key for one project's `base` entry. */
 export function projectKey(base: string, project: string): string {
   return `p:${project.length}:${project}:${base}`

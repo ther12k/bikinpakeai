@@ -1,8 +1,10 @@
-import { useCallback, useRef, useState, type SetStateAction } from 'react'
+import { useCallback, useSyncExternalStore, type SetStateAction } from 'react'
 import {
   STORAGE_PREFIX,
   legacyFallbackKey,
   parseProjectKey,
+  pendingSyncKey,
+  storedWriteProject,
   tombstoneKeyFor,
 } from './storage-keys'
 // project-snapshot imports only the ProjectTemplate *type* from this
@@ -120,12 +122,57 @@ export const nowTime = () =>
  * Session store of the latest value for every useStored key, shared across
  * components. Storage writes can fail silently (quota/private browsing),
  * so the newest value may exist only in memory — in whichever component
- * edited it (e.g. tech-stack/environment-vars in WorkflowStages, not the
- * Workspace). Export reads this store so child-component changes are
- * never silently replaced by stale persisted values, and a remounting
- * component re-reads the session value instead of stale storage.
+ * edited it (e.g. environment variables in WorkflowStages). A remounting
+ * component re-reads the session value instead of stale storage. Durable
+ * backups read storage directly rather than mixing saved and unsaved data.
  */
 const sessionStore = new Map<string, unknown>()
+const storedSubscribers = new Map<string, Set<() => void>>()
+const storedGenerations = new Map<string, number>()
+let storedCacheRevision = 0
+const cacheRefreshSubscribers = new Set<() => void>()
+export const getStoredCacheRevision = () => storedCacheRevision
+export function subscribeStoredCacheRefresh(notify: () => void): () => void {
+  cacheRefreshSubscribers.add(notify)
+  return () => { cacheRefreshSubscribers.delete(notify) }
+}
+const storedGeneration = (key: string) => {
+  const generation = storedGenerations.get(key) ?? 0
+  storedGenerations.set(key, generation)
+  return generation
+}
+const sharedStoredRaw = new Map<string, string | null>()
+const unsavedSharedKeys = new Set<string>()
+// Ordinary child settings also keep a session value on write failure.
+// Track failures, not all session values (many are just unedited defaults).
+const unsavedSessionKeys = new Set<string>()
+
+/** Cache recovery replaces the base of these fields without using a
+ * setter. Drop the old values and fence callbacks from before recovery. */
+export function invalidateStoredCache(matches: (key: string) => boolean): void {
+  const keys = [...new Set([...storedGenerations.keys(), ...sessionStore.keys(), ...unsavedSharedKeys])].filter(matches)
+  for (const key of keys) {
+    storedGenerations.set(key, storedGeneration(key) + 1)
+    sessionStore.delete(key)
+    sharedStoredRaw.delete(key)
+    unsavedSharedKeys.delete(key)
+    unsavedSessionKeys.delete(key)
+  }
+  storedCacheRevision++
+  cacheRefreshSubscribers.forEach((notify) => notify())
+}
+
+export function getUnsavedStoredKeys(): string[] {
+  return [...new Set([...unsavedSessionKeys, ...unsavedSharedKeys])]
+}
+const sharedEvidenceBases = new Set([
+  'handoff-run', 'handoff-write-holds', 'evidence-strict', 'imported-result', 'releases', 'preflight', 'approved-v2',
+  'tasks', 'task-sources', 'manual-check-attestations', 'plan-stage-review',
+])
+const sharedEvidenceBase = (key: string) => {
+  const base = parseProjectKey(key)?.base
+  return base && sharedEvidenceBases.has(base) ? base : null
+}
 
 export function registerStoredValue(key: string, value: unknown): void {
   sessionStore.set(key, value)
@@ -143,6 +190,9 @@ export function getStoredSessionState(): Record<string, unknown> {
  */
 export function clearStoredSessionState(): void {
   sessionStore.clear()
+  sharedStoredRaw.clear()
+  unsavedSharedKeys.clear()
+  unsavedSessionKeys.clear()
 }
 
 /**
@@ -257,18 +307,159 @@ export function resolveStoredValue<T>(
   }
 }
 
-export function useStored<T>(key: string, initial: T) {
-  const [value, setState] = useState<T>(() => {
+export function readSharedEvidence<T>(key: string, initial: T, storage?: Pick<Storage, 'getItem'>): { value: T } | null {
+  if (!sharedEvidenceBase(key)) return null
+  return readPersistedEntry(key, initial, storage, true)
+}
+
+export function readPersistedValue<T>(key: string, initial: T, storage?: Pick<Storage, 'getItem'>): { value: T } | null {
+  return readPersistedEntry(key, initial, storage, false)
+}
+
+function readPersistedEntry<T>(key: string, initial: T, storage: Pick<Storage, 'getItem'> | undefined, cacheShared: boolean): { value: T } | null {
+  const base = parseProjectKey(key)?.base ?? ((GLOBAL_KEYS as readonly string[]).includes(key) ? key : null)
+  if (unsavedSharedKeys.has(key)) return null
+  try {
+    const store = storage ?? localStorage
+    let raw = store.getItem(`${STORAGE_PREFIX}${key}`)
+    if (raw === null) {
+      const tombstone = tombstoneKeyFor(key)
+      const legacy = legacyFallbackKey(key)
+      if (legacy && !(tombstone && isValidTombstoneRaw(store.getItem(`${STORAGE_PREFIX}${tombstone}`))))
+        raw = store.getItem(`${STORAGE_PREFIX}${legacy}`)
+    }
+    if (cacheShared && sharedStoredRaw.has(key) && sharedStoredRaw.get(key) === raw)
+      return { value: sessionStore.get(key) as T }
+    const value = raw === null ? initial : JSON.parse(raw)
+    if (raw !== null && base && !isValidStoredEntry(base, value)) return null
+    if (cacheShared) {
+      sharedStoredRaw.set(key, raw)
+      sessionStore.set(key, value)
+    }
+    return { value }
+  } catch {
+    return null
+  }
+}
+
+export function readStoredValue<T>(key: string, initial: T): T {
+  if (sharedEvidenceBase(key)) {
+    const shared = readSharedEvidence(key, initial)
+    if (shared) return shared.value
     if (sessionStore.has(key)) return sessionStore.get(key) as T
-    const resolved = resolveStoredValue(key, initial, localStorage)
-    sessionStore.set(key, resolved)
-    return resolved
-  })
-  const latest = useRef(value)
-  const setValue = useCallback(
-    createStoredSetter(key, latest, setState, () => localStorage),
-    [key],
-  )
+    sessionStore.set(key, initial)
+    return initial
+  }
+  if (sessionStore.has(key)) return sessionStore.get(key) as T
+  const resolved = resolveStoredValue(key, initial, localStorage)
+  sessionStore.set(key, resolved)
+  return resolved
+}
+
+export function updateStoredValue<T>(key: string, initial: T, update: SetStateAction<T>): boolean {
+  const previous = readStoredValue(key, initial)
+  const latest = { current: previous }
+  return createStoredSetter(key, latest, () => {
+    if (!Object.is(previous, latest.current))
+      storedSubscribers.get(key)?.forEach((notify) => notify())
+  }, () => localStorage)(update)
+}
+
+export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: string[], storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): boolean {
+  const before = new Map<string, string | null>()
+  const remember = (key: string) => {
+    if (!before.has(key)) before.set(key, storage.getItem(key))
+  }
+  const sessionBefore = keys.map((key) => ({
+    key,
+    hasValue: sessionStore.has(key),
+    value: sessionStore.get(key),
+    raw: sharedStoredRaw.get(key),
+    unsaved: unsavedSharedKeys.has(key),
+    unsavedSession: unsavedSessionKeys.has(key),
+  }))
+  try {
+    for (const key of keys) {
+      remember(`${STORAGE_PREFIX}${key}`)
+      const tombstone = tombstoneKeyFor(key)
+      if (tombstone) remember(`${STORAGE_PREFIX}${tombstone}`)
+      const project = storedWriteProject(key, storage)
+      if (project) remember(pendingSyncKey(project))
+    }
+  } catch { return false }
+  for (const write of writes) {
+    let committed = false
+    try { committed = write() } catch { committed = false }
+    if (committed) continue
+    const matches = (key: string, raw: string | null) => {
+      try { return storage.getItem(key) === raw } catch { return false }
+    }
+    // Release space before restoring prior entries. Leave unchanged keys
+    // alone, including a key whose failed write never changed its value.
+    // Journals were captured with the batch and must settle before notifying.
+    const changed = [...before].filter(([key, raw]) => !matches(key, raw))
+    for (const [key] of changed) {
+      try { storage.removeItem(key) } catch { /* verified below */ }
+    }
+    for (const [key, raw] of changed) {
+      if (raw === null) continue
+      try { storage.setItem(key, raw) } catch { /* verified below */ }
+    }
+    const restored = [...before].every(([key, raw]) => matches(key, raw))
+    for (const { key, hasValue, value, raw, unsaved, unsavedSession } of sessionBefore) {
+      if (hasValue) sessionStore.set(key, value)
+      else sessionStore.delete(key)
+      if (restored && raw !== undefined) sharedStoredRaw.set(key, raw)
+      else sharedStoredRaw.delete(key)
+      if (!restored || unsaved) unsavedSharedKeys.add(key)
+      else unsavedSharedKeys.delete(key)
+      if (unsavedSession) unsavedSessionKeys.add(key)
+      else unsavedSessionKeys.delete(key)
+    }
+    for (const key of keys) storedSubscribers.get(key)?.forEach((notify) => notify())
+    return false
+  }
+  return true
+}
+
+export function persistSharedEvidenceBatch(writes: Array<() => boolean>, keys: string[]): boolean {
+  return commitSharedEvidenceBatch(writes, keys, localStorage)
+}
+
+export function persistSharedEvidence<T>(key: string, initial: T, update: SetStateAction<T>, storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> = localStorage): boolean {
+  const previous = readSharedEvidence(key, initial, storage)
+  if (!previous) return false
+  const next = typeof update === 'function' ? (update as (value: T) => T)(previous.value) : update
+  if (Object.is(previous.value, next)) return true
+  return createStoredSetter(key, { current: previous.value }, () => {
+    storedSubscribers.get(key)?.forEach((notify) => notify())
+  }, () => storage, true)(() => next)
+}
+
+export function useStored<T>(key: string, initial: T) {
+  const subscribe = useCallback((notify: () => void) => {
+    const subscribers = storedSubscribers.get(key) ?? new Set<() => void>()
+    storedSubscribers.set(key, subscribers)
+    subscribers.add(notify)
+    const shared = sharedEvidenceBase(key)
+    const observedKeys = [key, legacyFallbackKey(key), tombstoneKeyFor(key)]
+      .filter(Boolean).map((entry) => `${STORAGE_PREFIX}${entry}`)
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea === localStorage && (event.key === null || observedKeys.includes(event.key)))
+        notify()
+    }
+    if (shared) window.addEventListener('storage', onStorage)
+    return () => {
+      if (shared) window.removeEventListener('storage', onStorage)
+      subscribers.delete(notify)
+      if (!subscribers.size) storedSubscribers.delete(key)
+    }
+  }, [key])
+  const value = useSyncExternalStore(subscribe, () => readStoredValue(key, initial))
+  const generation = storedGeneration(key)
+  const setValue = useCallback((update: SetStateAction<T>) => {
+    if (generation === storedGeneration(key)) updateStoredValue(key, initial, update)
+  }, [key, generation])
   return [value, setValue] as const
 }
 
@@ -276,7 +467,7 @@ export function useStored<T>(key: string, initial: T) {
  * The useStored setter itself, extracted so it can be regression-tested
  * under a throwing setItem (quota/private browsing): state, the latest
  * ref, and the shared session store must still advance to the newest
- * value even when persistence fails, so export carries the newest value.
+ * value even when persistence fails, unless the caller requires durable writes.
  */
 export function createStoredSetter<T>(
   key: string,
@@ -284,14 +475,16 @@ export function createStoredSetter<T>(
   setState: (next: T) => void,
   storage: () => Pick<Storage, 'setItem'> &
     Partial<Pick<Storage, 'removeItem'>>,
+  durableOnly = false,
 ) {
+  const generation = storedGeneration(key)
   return (update: SetStateAction<T>) => {
+    if (generation !== storedGeneration(key)) return false
     const next =
       typeof update === 'function'
         ? (update as (previous: T) => T)(latest.current)
         : update
-    latest.current = next
-    sessionStore.set(key, next)
+    const shared = sharedEvidenceBase(key)
     // Journal before edit (Dot P2): intent and cache state are one
     // operation. If the intent cannot be written, abort the cache
     // write — an unjournaled cache edit could be overwritten by boot
@@ -303,11 +496,14 @@ export function createStoredSetter<T>(
     } catch {
       journaled = false
     }
+    let persisted = false
     if (journaled) {
       // Commit before navigating: a preview screen may unmount in the same event.
       try {
         const store = storage()
-        store.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(next))
+        const raw = JSON.stringify(next)
+        store.setItem(`${STORAGE_PREFIX}${key}`, raw)
+        persisted = true
         // The value exists again: clear any import tombstone (P2-02).
         // Only after a successful persist — if the write failed, the
         // marker must stay so a reload cannot resurrect the legacy copy.
@@ -319,6 +515,17 @@ export function createStoredSetter<T>(
         try { storedWriteListener?.(key, 'persist-failed') } catch { /* notice only */ }
       }
     }
+    if (durableOnly && !persisted) return false
+    latest.current = next
+    sessionStore.set(key, next)
+    if (persisted) unsavedSessionKeys.delete(key)
+    else unsavedSessionKeys.add(key)
+    if (shared) {
+      sharedStoredRaw.delete(key)
+      if (persisted) unsavedSharedKeys.delete(key)
+      else unsavedSharedKeys.add(key)
+    }
     setState(next)
+    return persisted
   }
 }

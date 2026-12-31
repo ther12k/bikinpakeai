@@ -85,6 +85,20 @@ export const scopeNames = [
   'Clinic schedule management',
   'Basic reporting & analytics',
 ]
+
+export function approvedPlanIntent(plan: ProjectPlan) {
+  return {
+    requirements: plan.requirements.map(({ id, text, priority, branch, note }) => ({
+      id, text, priority, branch, note,
+    })),
+    flows: plan.flows.map(({ id, name, steps, branch }) => ({ id, name, steps, branch })),
+    scope: plan.scope.map((included, index) => ({
+      name: scopeNames[index] ?? `Scope item ${index + 1}`,
+      included,
+    })),
+  }
+}
+
 export const acceptanceCriteria = [
   'Patients can book without logging in.',
   'Bookings have a clear confirmation.',

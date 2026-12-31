@@ -47,7 +47,7 @@ export type ResultRunBinding = {
   headCommit: string | null
 }
 
-/** The last exported run, persisted per project (`handoff-run`) so an
+/** An exported run binding, persisted per project so an
  * imported v3 result can be checked against the exact export it claims
  * to answer, not just against the current spec. `repositoryId` is the
  * bridge-observed repository identity at export (explicit null when
@@ -68,7 +68,134 @@ export type ExportedRunRecord = {
    * persisted stay readable; such a record cannot be reproduced
    * byte-identically, so the next export mints a fresh run once. */
   createdAt?: string
+  exportGeneration?: number
+  /** Confirmed delivery mechanism; absent on legacy bindings. */
+  settlement?: 'repo-write' | 'download' | 'clipboard'
+  /** Exact same-spec runs this binding replaced, not a cross-origin clock. */
+  supersededRunIds?: readonly string[]
 }
+
+/** `handoff-run` keeps the latest export at the top level for legacy
+ * backups, plus the latest binding for each other spec. */
+export type ExportedRunHistory = ExportedRunRecord & {
+  priorSpecs?: readonly ExportedRunRecord[]
+  /** Durable receipts independent of the latest delivery/transport. */
+  settledHolds?: readonly SettledHandoffWriteHold[]
+}
+
+const runSpecKey = (run: ExportedRunRecord) => `${run.ctxId}:${run.specDigest}`
+
+export type HandoffWriteHold = Pick<ExportedRunRecord, 'ctxId' | 'specDigest'> & {
+  attemptId: string
+  repositoryId: string | null
+  exportGeneration?: number
+  /** Compatibility marker from when older holds had a restore fallback. */
+  receiptRequired?: true
+}
+
+type SettledHandoffWriteHold = HandoffWriteHold & {
+  deliveryGeneration: number
+  transport: NonNullable<ExportedRunRecord['settlement']>
+}
+
+const supportsHold = (run: ExportedRunRecord, hold: HandoffWriteHold) =>
+  run.ctxId === hold.ctxId && run.specDigest === hold.specDigest && (hold.repositoryId === null
+    ? run.settlement === 'download' || run.settlement === 'clipboard'
+    : run.settlement === 'repo-write' && run.repositoryId === hold.repositoryId)
+
+/** Order within a live reservation; not settlement proof on restore. */
+export function exportSettlesHold(run: ExportedRunRecord, hold: HandoffWriteHold): boolean {
+  return isExportGeneration(hold.exportGeneration) && isExportGeneration(run.exportGeneration) &&
+    run.exportGeneration > hold.exportGeneration && supportsHold(run, hold)
+}
+
+export const holdIdentity = (hold: HandoffWriteHold) =>
+  JSON.stringify([hold.attemptId, hold.ctxId, hold.specDigest, hold.repositoryId, hold.exportGeneration])
+
+export function mergeSettledHolds(...histories: (ExportedRunHistory | null | undefined)[]): SettledHandoffWriteHold[] {
+  const receipts = new Map<string, SettledHandoffWriteHold>()
+  for (const history of histories) {
+    for (const receipt of history?.settledHolds ?? []) {
+      const key = holdIdentity(receipt)
+      if (!receipts.has(key)) receipts.set(key, receipt)
+    }
+  }
+  return [...receipts.values()]
+}
+
+/** Called only after confirmed delivery. A captured reservation proves the
+ * exact attempt, or proves an older hold was present before a new delivery.
+ * Store the receipt before removing any hold; a generation alone cannot
+ * prove order across origins or for an old unnumbered hold. */
+export function recordHoldSettlement(
+  history: ExportedRunHistory,
+  confirmed: ExportedRunRecord,
+  holds: readonly HandoffWriteHold[],
+  observed: readonly HandoffWriteHold[],
+  attemptId?: string,
+  superseded = false,
+): ExportedRunHistory {
+  const { exportGeneration, settlement } = confirmed
+  if (!isExportGeneration(exportGeneration) || !settlement) return history
+  const seen = new Set(observed.map(holdIdentity))
+  // A newer companion may own history without changing the execution.
+  // The completed write still covers the older holds it actually saw.
+  const current = selectExportedRun(history, confirmed.ctxId, confirmed.specDigest)
+  const sameRun = current.status === 'active' && sameExportBinding(current.run, confirmed)
+  const settledHolds = holds.filter((hold) => seen.has(holdIdentity(hold)) && supportsHold(confirmed, hold) &&
+    (hold.attemptId === attemptId || ((!superseded || sameRun) &&
+      (hold.exportGeneration === undefined || exportSettlesHold(confirmed, hold)))))
+    .map((hold) => ({ ...hold, deliveryGeneration: exportGeneration, transport: settlement }))
+  if (!settledHolds.length) return history
+  return { ...history, settledHolds: mergeSettledHolds(history, { ...history, settledHolds }) }
+}
+
+export const hasHandoffWriteHold = (
+  holds: readonly HandoffWriteHold[],
+  ctxId: string,
+  specDigest: string,
+) => holds.some((hold) => hold.ctxId === ctxId || hold.specDigest === specDigest)
+
+export function recordExportedRun(
+  history: ExportedRunHistory | null,
+  run: ExportedRunRecord,
+  promote = true,
+): ExportedRunHistory {
+  if (!history) return run
+  const { priorSpecs = [], settledHolds, ...latest } = history
+  const key = runSpecKey(run)
+  const records = [latest, ...priorSpecs]
+  const previous = records.find((record) => runSpecKey(record) === key)
+  const ancestors = previous ? [
+    ...(previous.supersededRunIds ?? []), ...(previous.runId !== run.runId ? [previous.runId] : []),
+  ] : []
+  if (ancestors.length) run = { ...run, supersededRunIds: ancestors }
+  const otherSpecs = records.filter((record) => runSpecKey(record) !== key)
+  const receipts = settledHolds?.length ? { settledHolds } : {}
+  if (!promote && runSpecKey(latest) !== key)
+    return { ...latest, ...receipts, priorSpecs: [run, ...priorSpecs.filter((record) => runSpecKey(record) !== key)] }
+  return { ...run, ...receipts, ...(otherSpecs.length ? { priorSpecs: otherSpecs } : {}) }
+}
+
+export function historyRecords(history: ExportedRunHistory | null | undefined): ExportedRunRecord[] {
+  if (!history) return []
+  const { priorSpecs = [], settledHolds: _receipts, ...latest } = history
+  return [latest, ...priorSpecs]
+}
+
+export function nextExportGeneration(history: ExportedRunHistory | null, holds: readonly HandoffWriteHold[]): number {
+  return [...historyRecords(history), ...holds].reduce((max, record) => Math.max(max, record.exportGeneration ?? 0), 0) + 1
+}
+
+export function exportGenerationPosition(history: ExportedRunHistory | null, run: ExportedRunRecord, generation: number) {
+  if (historyRecords(history).some((record) => runSpecKey(record) === runSpecKey(run) &&
+    ((record.exportGeneration ?? 0) >= generation || record.supersededRunIds?.includes(run.runId))))
+    return 'superseded'
+  return generation < (history?.exportGeneration ?? 0) ? 'historical' : 'latest'
+}
+
+export const isExportGeneration = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 
 /** Persisted record for one exact export. The repository identity the
  * handoff was exported against is part of the record: without it, a
@@ -86,17 +213,41 @@ export const exportedRunRecordOf = (handoff: {
   createdAt: handoff.run.createdAt,
 })
 
-/** The exported run that is still active for the current spec. A record
- * for a different ctx is history from an older spec: it neither binds
- * imports nor expires results for the current spec (the ctx check does
- * that). While a run is active, only a result answering that exact
- * runId is current evidence — an older accepted result for the same
- * spec, or a legacy v1 result, is history (Dot PR #16 P1). */
-export const activeExportedRun = (
-  record: ExportedRunRecord | null | undefined,
+/** Match both spec identifiers. A partial match cannot act as either
+ * an active export or unrelated history: it blocks evidence until re-export. */
+export function selectExportedRun(
+  history: ExportedRunHistory | null | undefined,
   currentCtxId: string,
-): ExportedRunRecord | null =>
-  record && record.ctxId === currentCtxId ? record : null
+  currentSpecDigest?: string,
+): { status: 'absent' | 'unrelated'; run: null } | { status: 'inconsistent' | 'active'; run: ExportedRunRecord } {
+  if (!history) return { status: 'absent', run: null }
+  for (const run of [history, ...(history.priorSpecs ?? [])]) {
+    const ctxMatches = run.ctxId === currentCtxId
+    const digestMatches = currentSpecDigest === undefined ? ctxMatches : run.specDigest === currentSpecDigest
+    if (ctxMatches || digestMatches)
+      return { status: ctxMatches && digestMatches ? 'active' : 'inconsistent', run }
+  }
+  return { status: 'unrelated', run: null }
+}
+
+export const sameExportBinding = (a: ExportedRunRecord, b: ExportedRunRecord) =>
+  a.ctxId === b.ctxId && a.specDigest === b.specDigest && a.runId === b.runId &&
+  a.handoffDigest === b.handoffDigest && a.baseCommit === b.baseCommit && a.repositoryId === b.repositoryId
+
+export const exportedRunStatus = (
+  history: ExportedRunHistory | null | undefined,
+  currentCtxId: string,
+  currentSpecDigest?: string,
+) => selectExportedRun(history, currentCtxId, currentSpecDigest).status
+
+export function activeExportedRun(
+  history: ExportedRunHistory | null | undefined,
+  currentCtxId: string,
+  currentSpecDigest?: string,
+): ExportedRunRecord | null {
+  const { status, run } = selectExportedRun(history, currentCtxId, currentSpecDigest)
+  return status === 'active' ? run : null
+}
 
 export const RUN_ID_RE =
   /^run-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -123,14 +274,6 @@ export const commitMatchesHead = (sha: string, head: string) =>
 /** Same commit, allowing one side to be a >=7-char prefix of the other. */
 export const sameCommit = (a: string, b: string) =>
   commitMatchesHead(a, b) || commitMatchesHead(b, a)
-
-/** Explicit-null-aware commit equality: null (unknown / new repo /
- * uncommitted) only equals null — a reported sha never satisfies an
- * exported null base, and vice versa. */
-export const sameNullableCommit = (
-  a: string | null,
-  b: string | null,
-): boolean => (a === null || b === null ? a === b : sameCommit(a, b))
 
 export const runProvenanceOf = (result: {
   schemaVersion: number
@@ -256,6 +399,14 @@ export function isExportedRunRecord(
     isDigest(record.specDigest) &&
     isDigest(record.handoffDigest) &&
     isNullableCommit(record.baseCommit) &&
+    (record.exportGeneration === undefined || isExportGeneration(record.exportGeneration)) &&
+    (record.supersededRunIds === undefined || (Array.isArray(record.supersededRunIds) &&
+      record.supersededRunIds.every((id) => isRunId(id) && id !== record.runId) &&
+      new Set(record.supersededRunIds).size === record.supersededRunIds.length)) &&
+    (record.settlement === undefined || (isExportGeneration(record.exportGeneration) && (
+      record.settlement === 'download' || record.settlement === 'clipboard' ||
+      (record.settlement === 'repo-write' && typeof record.repositoryId === 'string' && record.repositoryId.trim().length > 0)
+    ))) &&
     // Optional for records written before repositoryId was persisted;
     // when present it must be explicit null or a non-empty identity.
     (record.repositoryId === undefined ||
@@ -272,4 +423,39 @@ export function isExportedRunRecord(
         ) &&
         !Number.isNaN(Date.parse(record.createdAt))))
   )
+}
+
+export function isHandoffWriteHold(value: unknown): value is HandoffWriteHold {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const hold = value as Record<string, unknown>
+  return isRunId(hold.attemptId) && typeof hold.ctxId === 'string' && /^ctx-[0-9a-f]{8}$/.test(hold.ctxId) &&
+    isDigest(hold.specDigest) && (hold.exportGeneration === undefined || isExportGeneration(hold.exportGeneration)) &&
+    (hold.receiptRequired === undefined || (hold.receiptRequired === true && isExportGeneration(hold.exportGeneration))) &&
+    (hold.repositoryId === null ? isExportGeneration(hold.exportGeneration) :
+      typeof hold.repositoryId === 'string' && hold.repositoryId.length > 0)
+}
+
+function isSettledHold(value: unknown): value is SettledHandoffWriteHold {
+  if (!isHandoffWriteHold(value)) return false
+  const { deliveryGeneration, transport } = value as HandoffWriteHold & { deliveryGeneration?: unknown; transport?: unknown }
+  return isExportGeneration(deliveryGeneration) && deliveryGeneration >= (value.exportGeneration ?? 1) &&
+    (value.repositoryId === null ? transport === 'clipboard' ||
+      (transport === 'download' && deliveryGeneration > (value.exportGeneration ?? 0)) : transport === 'repo-write')
+}
+
+export function isExportedRunHistory(value: unknown): value is ExportedRunHistory {
+  if (!isExportedRunRecord(value)) return false
+  const { priorSpecs, settledHolds } = value as ExportedRunRecord & { priorSpecs?: unknown; settledHolds?: unknown }
+  if (settledHolds !== undefined && (!Array.isArray(settledHolds) || !settledHolds.every(isSettledHold) ||
+    new Set(settledHolds.map(holdIdentity)).size !== settledHolds.length)) return false
+  if (priorSpecs === undefined) return true
+  if (!Array.isArray(priorSpecs)) return false
+  const seen = new Set([runSpecKey(value)])
+  for (const run of priorSpecs) {
+    if (!isExportedRunRecord(run) || 'priorSpecs' in run || 'settledHolds' in run) return false
+    const key = runSpecKey(run)
+    if (seen.has(key)) return false
+    seen.add(key)
+  }
+  return true
 }

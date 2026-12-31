@@ -271,7 +271,7 @@ test('applying a starter changes handoff/spec identity', () => {
     agent: 'Claude Code',
     branch: 'main',
     stack: ['React + Vite'],
-    plan: { overview: '', criteria: [] },
+    plan: { overview: '', criteria: [], requirements: [], flows: [], scope: [] },
     boardTasks: [],
     implementationTasks: [],
   }
