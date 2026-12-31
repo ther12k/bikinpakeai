@@ -70,10 +70,19 @@ test('F1.2 bridge acceptance notifies only after successful promise resolution',
   expect(events).toEqual(['Accepted bridge-detected result (Agent reported)'])
 })
 
-test('F2 queued result revision refuses workspace/result drift after validation', () => {
-  const before = captureAcceptanceRevision({ workspace: { ctx: 'A', run: 'run-A', tasks: [false], sources: { ctxId: 'A' }, stale: [3] }, result: { id: 'old' } })
-  expect(acceptanceRevisionStillCurrent(before, { workspace: { ctx: 'A', run: 'run-A', tasks: [false], sources: { ctxId: 'A' }, stale: [3] }, result: { id: 'old' } })).toBe(true)
-  expect(acceptanceRevisionStillCurrent(before, { workspace: { ctx: 'C', run: 'run-C', tasks: [true], sources: { ctxId: 'C' }, stale: [] }, result: { id: 'C' } })).toBe(false)
+test('F2 legit export then bridge result accepts with stable workspace revision; queued A rejects after C', () => {
+  // Same-tab export persists a new handoff-run before result validation.
+  // The result is validated against that new run; accepting it must not
+  // treat the expected run transition as workspace drift.
+  const stable = { ctx: 'ctx-C', spec: 'spec-C', tasks: [false], sources: { ctxId: 'ctx-C', resultKey: null }, stale: [3] }
+  const beforeExport = captureAcceptanceRevision({ workspace: { ...stable, run: 'run-prior' }, result: { id: 'prior' } })
+  const afterExport = captureAcceptanceRevision({ workspace: { ...stable, run: 'run-C' }, result: { id: 'prior' } })
+  const validatedAfterExport = captureAcceptanceRevision({ workspace: { ...stable, run: 'run-C' }, result: { id: 'prior' } })
+  expect(acceptanceRevisionStillCurrent(validatedAfterExport, { workspace: { ...stable, run: 'run-C' }, result: { id: 'prior' } })).toBe(true)
+  expect(acceptanceRevisionStillCurrent(beforeExport, { workspace: { ...stable, run: 'run-C' }, result: { id: 'prior' } })).toBe(false)
+  expect(acceptanceRevisionStillCurrent(afterExport, { workspace: { ...stable, run: 'run-C' }, result: { id: 'result-C' } })).toBe(false)
+  const queuedA = captureAcceptanceRevision({ workspace: { ctx: 'ctx-A', spec: 'spec-A', tasks: [false], sources: { ctxId: 'ctx-A' }, stale: [3] }, result: { id: 'prior' } })
+  expect(acceptanceRevisionStillCurrent(queuedA, { workspace: { ...stable, run: 'run-C' }, result: { id: 'result-C' } })).toBe(false)
 })
 
 test('S1 stale toggle rejects changed result identity and merge preserves matching provenance', () => {

@@ -857,10 +857,9 @@ function Workspace({
     return captureAcceptanceRevision({ workspace: {
       ctxId: currentCtxId,
       specDigest: currentSpec.specDigest,
-      run: read('handoff-run', null),
       tasks: read('tasks', initialTasks),
       sources: read('task-sources', initialTaskSources),
-      stale: read('plan-stage-review', []),
+      stale: readPersistedValue<number[]>(projectKey('plan-stage-review', project), [])?.value,
     }, result: read('imported-result', null) })
   }
   const acceptResult = async (applied: AppliedResult): Promise<boolean> => {
@@ -877,7 +876,6 @@ function Workspace({
       if (!expectedRevision || !acceptanceRevisionStillCurrent(expectedRevision, { workspace: {
         ctxId: currentCtxId,
         specDigest: currentSpec.specDigest,
-        run: latestRun.value,
         tasks: latestTasks.value,
         sources: readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)?.value,
         stale: readPersistedValue<number[]>(projectKey('plan-stage-review', project), [])?.value,
