@@ -21,8 +21,11 @@ export function resultIdentityStillCurrent(input: {
   persistedRun: unknown
   renderedRun: unknown
   persistedCtx: string
-  renderedCtx: string
-  isValidForIdentity: (result: unknown, ctx: string, run: unknown) => boolean
+  renderedExportCtx: string
+  isValidForIdentity: (result: unknown, persistedRun: unknown) => boolean
 }): boolean {
-  return canonicalJson(input.persistedRun) === canonicalJson(input.renderedRun) && input.persistedCtx === input.renderedCtx && input.isValidForIdentity(input.appliedResult, input.persistedCtx, input.persistedRun)
+  // handoff-ctx is the last exported ctx marker, not the computed current
+  // spec ctx. Compare persisted/rendered values only within that domain;
+  // validate the applied result separately against current spec/run/scope.
+  return canonicalJson(input.persistedRun) === canonicalJson(input.renderedRun) && input.persistedCtx === input.renderedExportCtx && input.isValidForIdentity(input.appliedResult, input.persistedRun)
 }

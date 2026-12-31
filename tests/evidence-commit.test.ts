@@ -32,11 +32,20 @@ test('F1 batch rollback restores exact prior raw values and removes absent keys;
   expect(storage.getItem(b)).toBe('also')
 })
 
-test('F2 lock-time result identity refuses superseded run/context and accepts current identity', () => {
-  const check = (run: unknown, ctx: string) => resultIdentityStillCurrent({ appliedResult: { run: 'r1' }, persistedRun: run, renderedRun: { id: 'r1' }, persistedCtx: ctx, renderedCtx: 'ctx-1', isValidForIdentity: (result, c, r) => (result as { run: string }).run === (r as { id: string }).id && c === 'ctx-1' })
-  expect(check({ id: 'r2' }, 'ctx-1')).toBe(false)
-  expect(check({ id: 'r1' }, 'ctx-2')).toBe(false)
-  expect(check({ id: 'r1' }, 'ctx-1')).toBe(true)
+test('F2 compares persisted export ctx to rendered export ctx and validates current spec separately', () => {
+  const check = (run: unknown, persistedExportCtx: string) => resultIdentityStillCurrent({
+    appliedResult: { run: 'r1', normalized: true },
+    persistedRun: run,
+    renderedRun: { id: 'r1' },
+    persistedCtx: persistedExportCtx,
+    renderedExportCtx: 'ctx-export-1',
+    isValidForIdentity: (result, candidate) => (result as { run: string }).run === (candidate as { id: string }).id,
+  })
+  expect(check({ id: 'r2' }, 'ctx-export-1')).toBe(false)
+  expect(check({ id: 'r1' }, 'ctx-export-2')).toBe(false)
+  // Bridge accept mirrors this: export ctx marker differs from computed
+  // current spec ctx; currentResult validates the result against that spec.
+  expect(check({ id: 'r1' }, 'ctx-export-1')).toBe(true)
 })
 
 test('S1 toggle task + provenance batch rolls back both records on second-key failure', () => {

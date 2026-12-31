@@ -867,11 +867,14 @@ function Workspace({
         persistedRun: latestRun.value,
         renderedRun: handoffRun,
         persistedCtx: latestCtx.value,
-        renderedCtx: currentCtxId,
-        isValidForIdentity: (result, ctx, run) => {
-          const current = currentResult(result as ImportedResult, ctx, run as ExportedRunHistory | null, currentSpec.specDigest, resultScope)
-          return Boolean(current && canonicalJson(current) === canonicalJson(result))
-        },
+        renderedExportCtx: handoffCtx,
+        isValidForIdentity: (result, run) => Boolean(currentResult(
+          result as ImportedResult,
+          currentCtxId,
+          run as ExportedRunHistory | null,
+          currentSpec.specDigest,
+          resultScope,
+        )),
       })
       if (!stillCurrent) return false
       const persistedTasks = latestTasks
