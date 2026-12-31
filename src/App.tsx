@@ -863,6 +863,12 @@ function Workspace({
     }, result: read('imported-result', null) })
   }
   const acceptResult = async (applied: AppliedResult): Promise<boolean> => {
+    // Manual file import validates in DevelopmentWorkspace, not this
+    // bridge validator. Its callback is immediate; establish revision here
+    // before waiting for the lock. Bridge previews already carry the
+    // earlier validation-time revision and must not be refreshed here.
+    if (!acceptanceRevisions.current.has(applied))
+      acceptanceRevisions.current.set(applied, captureResultRevision())
     // Locked persisted RMW (Astra PR56 round11 P1): only reported
     // statuses apply onto persisted checklist/provenance, so a
     // withdrawal in another tab during import is never resurrected
