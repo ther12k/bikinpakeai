@@ -436,12 +436,13 @@ export class ProjectStoreImpl implements ProjectStore {
     snapshot: ProjectSnapshotV2,
     resolution?: OverlapResolution,
   ): Promise<ImportOutcome> {
-    const incoming = recordFromSnapshot(snapshot)
+    let incoming = recordFromSnapshot(snapshot)
     const existingById = await this.load(incoming.projectId)
     const summaries = await this.list()
     const existingByName = summaries.find(
       (s) => s.name === incoming.name && s.projectId !== incoming.projectId,
     )
+    if (existingById) incoming = preserveNewerEvidence(existingById, incoming)
     if (
       existingById &&
       JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
@@ -478,6 +479,37 @@ export class ProjectStoreImpl implements ProjectStore {
       envReviewRequired: Boolean(incoming.envReviewRequired),
     }
   }
+}
+
+/** A snapshot is historical. When replacing an existing project, preserve
+ * a newer export binding (and its dependent accepted result) so restoring an
+ * old backup cannot make superseded evidence current again. Fresh restores
+ * have no existing record and retain the snapshot verbatim. */
+export function preserveNewerEvidence(existing: ProjectRecord | null, incoming: ProjectRecord): ProjectRecord {
+  if (!existing) return incoming
+  const oldRun = existing.state['handoff-run'] as { runId?: string; createdAt?: string; exportGeneration?: number } | null
+  const newRun = incoming.state['handoff-run'] as { runId?: string; createdAt?: string; exportGeneration?: number } | null
+  if (!oldRun || !newRun || oldRun.runId === newRun.runId) return incoming
+  const oldTime = Date.parse(oldRun.createdAt ?? '')
+  const newTime = Date.parse(newRun.createdAt ?? '')
+  const newer = Number.isFinite(oldTime) && Number.isFinite(newTime)
+    ? oldTime > newTime
+    : (oldRun.exportGeneration ?? 0) > (newRun.exportGeneration ?? 0)
+  // If records differ but ordering cannot be established, preserve the
+  // current binding rather than let an ambiguous historical restore win.
+  const ambiguous = !Number.isFinite(oldTime) || !Number.isFinite(newTime) || oldTime === newTime
+  if (!newer && !ambiguous) return incoming
+  if (!newer && ambiguous) return { ...incoming, state: { ...incoming.state,
+    'handoff-run': existing.state['handoff-run'],
+    'imported-result': existing.state['imported-result'] ?? null,
+    'handoff-ctx': existing.state['handoff-ctx'] ?? '',
+  } }
+  return { ...incoming, state: {
+    ...incoming.state,
+    'handoff-run': existing.state['handoff-run'],
+    'imported-result': existing.state['imported-result'] ?? null,
+    'handoff-ctx': existing.state['handoff-ctx'] ?? '',
+  } }
 }
 
 const summaryOf = (record: ProjectRecord): ProjectSummary => ({

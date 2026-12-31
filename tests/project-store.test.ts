@@ -13,6 +13,7 @@ import {
   parseAnySnapshot,
   parseSnapshotV2,
   recordFromV1,
+  preserveNewerEvidence,
   serializeSnapshotV2,
   syncProjectToStore,
   type ProjectRecord,
@@ -95,6 +96,17 @@ function seedV1(storage: MemoryStorage, name: string, branch = 'main') {
 
 const newStore = (quota?: number) =>
   new ProjectStoreImpl(new MemoryBackend(quota))
+
+test('A1: restoring an older backup preserves newer supersession binding; fresh restore keeps backup evidence', () => {
+  const incoming = { projectId: 'p', name: 'demo', template: 'blank', schemaVersion: 2 as const, createdAt: '2026-01-01', updatedAt: '2026-01-01', globals: {}, state: { 'handoff-run': { runId: 'run-old', createdAt: '2026-01-01T00:00:00Z' }, 'imported-result': { id: 'old-result' }, 'handoff-ctx': 'ctx-old' } }
+  const existing = { ...incoming, updatedAt: '2027-01-01', state: { ...incoming.state, 'handoff-run': { runId: 'run-new', createdAt: '2027-01-01T00:00:00Z' }, 'imported-result': { id: 'new-result' }, 'handoff-ctx': 'ctx-new' } }
+  expect(preserveNewerEvidence(existing, incoming).state).toMatchObject({ 'handoff-run': { runId: 'run-new' }, 'imported-result': { id: 'new-result' }, 'handoff-ctx': 'ctx-new' })
+  const actuallyNewerBackup = { ...incoming, state: { ...incoming.state, 'handoff-run': { runId: 'run-backup-new', createdAt: '2028-01-01T00:00:00Z' } } }
+  expect(preserveNewerEvidence(existing, actuallyNewerBackup).state['handoff-run']).toEqual({ runId: 'run-backup-new', createdAt: '2028-01-01T00:00:00Z' })
+  const ambiguousBackup = { ...incoming, state: { ...incoming.state, 'handoff-run': { runId: 'run-ambiguous' } } }
+  expect(preserveNewerEvidence(existing, ambiguousBackup).state['handoff-run']).toEqual(existing.state['handoff-run'])
+  expect(preserveNewerEvidence(null, incoming)).toEqual(incoming)
+})
 
 test('migration: v1 projects get UUIDs, state + strict pin preserved, v1 retained, idempotent', async () => {
   const storage = new MemoryStorage()

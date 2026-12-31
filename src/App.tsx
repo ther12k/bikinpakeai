@@ -34,6 +34,7 @@ import {
   makeId,
   nowTime,
   persistSharedEvidence,
+  persistSharedEvidenceBatch,
   readPersistedValue,
   readSharedEvidence,
   readStoredValue,
@@ -62,7 +63,6 @@ import {
   deployReadiness,
   normalizePreflightByEnv,
   preflightChecksForEnv,
-  withPreflightChecksForEnv,
   type PreflightByEnv,
 } from './stage-readiness'
 import {
@@ -98,6 +98,7 @@ import { applyImportToPersisted, applyResultImport, buildTestsDone, currentResul
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
+import { preflightAttestationUpdate, resultIdentityStillCurrent } from './evidence-commit'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -687,12 +688,26 @@ function Workspace({
   const preflightByEnv: PreflightByEnv = normalizePreflightByEnv(storedPreflight)
   const checks = preflightChecksForEnv(preflightByEnv, environment)
   const setChecks = (index: number, checked: boolean) => {
-    const update = () => persistSharedEvidence<unknown>(preflightKey, {}, (old: unknown) => {
-      const byEnv = normalizePreflightByEnv(old)
-      const next = preflightChecksForEnv(byEnv, environment)
-      next[index] = checked
-      return withPreflightChecksForEnv(byEnv, environment, next)
-    })
+    const renderedEnvironment = environment
+    const renderedPlanDigest = canonicalJson(plan)
+    const update = () => {
+      const persistedEnvironment = readSharedEvidence<string>(projectKey('environment', project), 'Production')
+      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), [])
+      if (!persistedEnvironment || !persistedPlan || persistedEnvironment.value !== renderedEnvironment || canonicalJson(persistedPlan.value) !== renderedPlanDigest) return false
+      return persistSharedEvidence<unknown>(preflightKey, {}, (old: unknown) => {
+        const byEnv = normalizePreflightByEnv(old)
+        return preflightAttestationUpdate({
+          renderedEnvironment,
+          renderedPlan: plan,
+          persistedEnvironment: persistedEnvironment.value,
+          persistedPlan: persistedPlan.value,
+          currentByEnvironment: byEnv,
+          environment: renderedEnvironment,
+          index,
+          checked,
+        }) ?? old
+      })
+    }
     void (async () => {
       const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
       if (!saved) notify('Preflight attestation could not be saved.')
@@ -836,13 +851,30 @@ function Workspace({
     releaseCurrent,
     staleStages,
   })
-  const acceptResult = (applied: AppliedResult) => {
+  const acceptResult = async (applied: AppliedResult): Promise<boolean> => {
     // Locked persisted RMW (Astra PR56 round11 P1): only reported
     // statuses apply onto persisted checklist/provenance, so a
     // withdrawal in another tab during import is never resurrected
     // by this tab's stale rendered state.
     const update = () => {
-      const persistedTasks = readSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks)
+      const latestRun = readSharedEvidence<ExportedRunHistory | null>(projectKey('handoff-run', project), null)
+      const latestResult = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
+      const latestCtx = readSharedEvidence<string>(projectKey('handoff-ctx', project), '')
+      const latestTasks = readSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks)
+      if (!latestRun || !latestResult || !latestCtx || !latestTasks) return false
+      const stillCurrent = resultIdentityStillCurrent({
+        appliedResult: applied.result,
+        persistedRun: latestRun.value,
+        renderedRun: handoffRun,
+        persistedCtx: latestCtx.value,
+        renderedCtx: currentCtxId,
+        isValidForIdentity: (result, ctx, run) => {
+          const current = currentResult(result as ImportedResult, ctx, run as ExportedRunHistory | null, currentSpec.specDigest, resultScope)
+          return Boolean(current && canonicalJson(current) === canonicalJson(result))
+        },
+      })
+      if (!stillCurrent) return false
+      const persistedTasks = latestTasks
       const persistedRecord = readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)
       if (!persistedTasks || !persistedRecord) return false
       const merged = applyImportToPersisted({
@@ -852,16 +884,17 @@ function Workspace({
         taskStatuses: applied.taskStatuses,
         count: applied.implementation.length,
       })
-      return persistSharedEvidence(projectKey('tasks', project), initialTasks, merged.tasks) &&
-        persistSharedEvidence(projectKey('task-sources', project), initialTaskSources, merged.record) &&
-        persistSharedEvidence(projectKey('imported-result', project), null, applied.result)
+      return persistSharedEvidenceBatch([
+        () => persistSharedEvidence(projectKey('tasks', project), initialTasks, merged.tasks),
+        () => persistSharedEvidence(projectKey('task-sources', project), initialTaskSources, merged.record),
+        () => persistSharedEvidence(projectKey('imported-result', project), null, applied.result),
+      ], [projectKey('tasks', project), projectKey('task-sources', project), projectKey('imported-result', project)])
     }
-    void (async () => {
-      const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
-      if (!saved) { notify('Imported result could not be saved.'); return }
-      setSimulatedImplCount(0)
-      setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
-    })()
+    const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
+    if (!saved) { notify('Imported result could not be saved.'); return false }
+    setSimulatedImplCount(0)
+    setStaleStages((old) => old.filter((s) => s !== 3 && s !== 4))
+    return true
   }
   // Cross-tab attestation toggles are locked persisted
   // read-modify-writes (Astra PR56 P1, like preflight): only the
@@ -874,11 +907,12 @@ function Workspace({
     const agentDone = new Set(
       (currentImportedResult?.tasks ?? []).filter((t) => t.status === 'done').map((t) => t.id),
     )
-    const update = () =>
-      persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
-        implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))) &&
-      persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
-        mergeTaskSourceToggle(old, currentCtxId, resultKey, index, next, implementationTaskNames.length, agentDone))
+    const update = () => persistSharedEvidenceBatch([
+      () => persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
+        implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))),
+      () => persistSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources, (old) =>
+        mergeTaskSourceToggle(old, currentCtxId, resultKey, index, next, implementationTaskNames.length, agentDone)),
+    ], [projectKey('tasks', project), projectKey('task-sources', project)])
     void (async () => {
       const saved = navigator.locks ? await withEvidenceLock(project, update) : update()
       if (!saved) notify('Task attestation could not be saved.')
@@ -1040,6 +1074,7 @@ function Workspace({
         notify('Export cancelled.')
         return
       }
+      const doExport = async () => {
       const snapshot = composeProjectSnapshot(localStorage, project, template, {
         ...exportableSessionState(getStoredSessionState(), project),
         [projectKey('stage-v2', project)]: activeStage,
@@ -1068,6 +1103,15 @@ function Workspace({
         [projectKey('handoff-ctx', project)]: handoffCtx,
         [projectKey('handoff-run', project)]: handoffRun,
       })
+      // Evidence is exported from durable shared storage, never this tab's
+      // potentially stale render/session snapshot. The lock makes the read,
+      // store write and backup creation one evidence operation.
+      for (const base of ['tasks', 'task-sources', 'manual-check-attestations', 'imported-result', 'handoff-ctx', 'handoff-run', 'preflight', 'releases', 'environment']) {
+        const key = projectKey(base, project)
+        const persisted = readPersistedValue<unknown>(key, null)
+        if (!persisted) throw new SnapshotError(`Could not read persisted ${base} evidence.`)
+        snapshot.state[key] = persisted.value
+      }
       const store = getBrowserStore()
       const registry = await store.registry()
       const record = recordFromV1(snapshot, registry.byName[project])
@@ -1082,6 +1126,10 @@ function Workspace({
       link.click()
       setTimeout(() => URL.revokeObjectURL(url), 1000)
       notify(`Exported ${project} (${kind}, schema v2)`)
+      return true
+      }
+      const saved = await withEvidenceLock(project, doExport)
+      if (!saved) throw new SnapshotError('Evidence is busy or could not be locked; retry export.')
     } catch (error) {
       notify(
         error instanceof SnapshotError

@@ -328,6 +328,30 @@ export function updateStoredValue<T>(key: string, initial: T, update: SetStateAc
   }, () => localStorage)(update)
 }
 
+export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: string[], storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): boolean {
+  const before = new Map<string, string | null>()
+  try {
+    for (const key of keys) before.set(`${STORAGE_PREFIX}${key}`, storage.getItem(`${STORAGE_PREFIX}${key}`))
+  } catch { return false }
+  for (const write of writes) {
+    let committed = false
+    try { committed = write() } catch { committed = false }
+    if (committed) continue
+    let restored = true
+    for (const [key, raw] of before) {
+      try { raw === null ? storage.removeItem(key) : storage.setItem(key, raw) }
+      catch { restored = false }
+    }
+    if (!restored) for (const key of keys) unsavedSharedKeys.add(key)
+    return false
+  }
+  return true
+}
+
+export function persistSharedEvidenceBatch(writes: Array<() => boolean>, keys: string[]): boolean {
+  return commitSharedEvidenceBatch(writes, keys, localStorage)
+}
+
 export function persistSharedEvidence<T>(key: string, initial: T, update: SetStateAction<T>): boolean {
   const previous = readSharedEvidence(key, initial)
   if (!previous) return false

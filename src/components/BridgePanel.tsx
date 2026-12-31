@@ -208,7 +208,7 @@ export function useBridgeConnection(
   options?: {
     /** Same validation as manual import (ctx/project/task matching). */
     validateResult?: (text: string) => Validation<AppliedResult>
-    onAcceptResult?: (applied: AppliedResult) => void
+    onAcceptResult?: (applied: AppliedResult) => Promise<boolean> | boolean
     /** Changes when the spec changes; pending review revalidates. */
     validationKey?: string
     /** Current spec ctx; expires a result/pin from another spec. */
@@ -1105,7 +1105,7 @@ export function useBridgeConnection(
     returnToManual: () => { setPin(null); setStrict(null) },
     isConnected: () => Boolean(session.current),
     pendingResult,
-    acceptPendingResult: () => {
+    acceptPendingResult: async () => {
       if (!pendingResult?.applied) return
       // Bound to the currently observed file identity: a removed or
       // replaced result file makes the preview unactionable.
@@ -1123,8 +1123,8 @@ export function useBridgeConnection(
         setPendingResult({ ...pendingResult, applied: null, errors: fresh.errors })
         return
       }
-      callbacks.current?.onAcceptResult?.(fresh.value)
-      setPendingResult(null)
+      const saved = await callbacks.current?.onAcceptResult?.(fresh.value)
+      if (saved) setPendingResult(null)
     },
     dismissPendingResult: () => {
       if (pendingResult) dismissed.current.add(pendingResult.key)

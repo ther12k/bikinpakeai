@@ -188,7 +188,7 @@ export function DevelopmentWorkspace({
   downloadExport: (run: ExportedRunRecord, connected: boolean, deliver: () => void) => Promise<boolean>
   copyExport: (run: ExportedRunRecord, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied'>
   writeExportedHandoff: (run: ExportedRunRecord, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
-  onImportResult: (applied: AppliedResult) => void
+  onImportResult: (applied: AppliedResult) => Promise<boolean> | boolean
   tasks: boolean[]
   taskSources: CompletionSource[]
   onToggleTask: (index: number) => void
@@ -524,8 +524,12 @@ export function DevelopmentWorkspace({
       notify('Result import rejected — nothing changed')
       return
     }
+    const saved = await onImportResult(applied.value)
+    if (!saved) {
+      setImportError('Imported result could not be saved. Retry after resolving storage issues.')
+      return
+    }
     setImportError('')
-    onImportResult(applied.value)
     notify(
       `Imported agent-reported result from ${applied.value.result.agent.name} (${applied.value.result.ctxId})`,
     )
