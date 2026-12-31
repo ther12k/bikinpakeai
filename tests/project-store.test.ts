@@ -26,7 +26,8 @@ import {
   serializeProjectSnapshot,
   type StorageLike,
 } from '../src/project-snapshot'
-import { projectKey } from '../src/storage-keys'
+import { projectKey, STORAGE_PREFIX, storedWriteProject } from '../src/storage-keys'
+import { clearStoredSessionState, createStoredSetter, readStoredValue, setStoredWriteListener, updateStoredValue, type Note } from '../src/model'
 import { activeExportedRun, buildHandoff, classifyPair, exportedRunRecordOf, specIdentityOf, validateHandoff, type HandoffInput, type ResultV3 } from '../src/handoff-contract'
 import { taskNames } from '../src/components/WorkflowStages'
 import { generatePlanTasks, type BoardTask } from '../src/planning'
@@ -1343,6 +1344,64 @@ test('Astra F1: debounce after an interrupted conflict copy preserves the author
   expect(readPendingSync(storage, 'demo')).toBeNull()
   expect(storage.getItem(stage)).toBe('2')
   expect(storage.getItem(`studio-v1:${projectKey('stage-v2', firstCopy.name)}`)).toBe('5')
+})
+
+test('Astra G1: stored append after live conflict recovery keeps the owner and pending clone through the second debounce and reopen', async () => {
+  const storage = new MemoryStorage()
+  const backend = new AfterCommitBackend()
+  const store = new ProjectStoreImpl(backend)
+  const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage })
+  clearStoredSessionState()
+  setStoredWriteListener((key, phase) => {
+    const name = storedWriteProject(key, storage)
+    if (phase === 'intent' && name) markPendingSync(storage, name, key)
+  })
+  try {
+    const project = 'demo'
+    seedV1(storage, project)
+    const noteKey = projectKey('notes', project)
+    const branchKey = projectKey('branch', project)
+    const note = (id: string): Note => ({ id, text: id, time: '9:00 AM' })
+    const append = (id: string) => updateStoredValue<Note[]>(noteKey, [], (old) => [...old, note(id)])
+    storage.setItem(`${STORAGE_PREFIX}${noteKey}`, JSON.stringify([note('base')]))
+    const base = await syncProjectToStore(storage, project, 'blank', store)
+    expect(readStoredValue(branchKey, 'main')).toBe('main')
+    expect(readStoredValue('environment-vars', [])).toEqual(base.globals['environment-vars'])
+    expect(readStoredValue('projects', [])).toEqual([project])
+    const guardedBranch = createStoredSetter(branchKey, { current: 'main' }, () => {}, () => storage)
+    append('pending')
+    const env = [{ key: 'SITE', value: 'owner' }]
+    await store.save({ ...base, state: { ...base.state, notes: [note('base'), note('owner')], branch: 'owner' }, globals: { ...base.globals, 'environment-vars': env } }, { 'environment-vars': env })
+    backend.afterCommit = () => { append('intervening') }
+    await expect(syncPendingProjectToStore(storage, project, store)).rejects.toThrow('Pending edits changed')
+    const clone = await syncPendingProjectToStore(storage, project, store)
+    expect(clone?.name).toBe('demo (pending edit)')
+
+    expect(append('next')).toBe(true)
+    const saved = await syncPendingProjectToStore(storage, project, store)
+    expect(saved?.state.notes).toEqual(['base', 'owner', 'next'].map(note))
+    expect(guardedBranch('stale-branch')).toBe(false)
+    expect(readPendingSync(storage, project)).toBeNull()
+    expect(readStoredValue(branchKey, 'main')).toBe('owner')
+    expect(readStoredValue('projects', [])).toEqual([project, clone!.name])
+    expect(updateStoredValue('environment-vars', [] as typeof env, (old) => [...old, { key: 'NEXT', value: 'next' }])).toBe(true)
+    await syncPendingProjectToStore(storage, project, store)
+    expect(readPendingSync(storage, project)).toBeNull()
+
+    const reopened = new MemoryStorage()
+    expect(await reconcileStoreToCache(reopened, store)).toMatchObject({ failed: [] })
+    const readNotes = (name: string) => JSON.parse(reopened.getItem(`${STORAGE_PREFIX}${projectKey('notes', name)}`)!)
+    expect(readNotes(project)).toEqual(['base', 'owner', 'next'].map(note))
+    expect(readNotes(clone!.name)).toEqual(['base', 'pending', 'intervening'].map(note))
+    expect(JSON.parse(reopened.getItem(`${STORAGE_PREFIX}environment-vars`)!)).toEqual([...env, { key: 'NEXT', value: 'next' }])
+    expect(await store.list()).toHaveLength(2)
+  } finally {
+    setStoredWriteListener(null)
+    clearStoredSessionState()
+    if (previousStorage) Object.defineProperty(globalThis, 'localStorage', previousStorage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
 })
 
 test('Astra F2: a stage edit during recovery cannot suppress missing globals in the next private backup', async () => {

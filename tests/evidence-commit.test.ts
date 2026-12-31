@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { clearStoredSessionState, commitSharedEvidenceBatch, createStoredSetter, getStoredSessionState, readPersistedValue, readSharedEvidence, resolveStoredValue, setStoredWriteListener } from '../src/model'
 import { pendingSyncKey, projectKey, STORAGE_PREFIX, storedWriteProject, tombstoneKeyFor } from '../src/storage-keys'
-import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startRepositoryWrite } from '../src/evidence-commit'
+import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, commitAcceptedResult, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, readAttestationBinding, resultIdentityStillCurrent, startHandoffDispatch, startRepositoryWrite } from '../src/evidence-commit'
 import { buildHandoff, exportedRunRecordOf, specIdentityOf } from '../src/handoff-contract'
 import { markPendingSync } from '../src/project-store'
 import { recordExportedRun } from '../src/run-contract'
@@ -9,6 +9,7 @@ import { applyResultImport, mergeTaskSourceToggle, resultAttestationKey, resultS
 import { mergeManualCheckAttestation } from '../src/required-checks'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 import { generatePlanTasks } from '../src/planning'
+import { confirmExecution, type ExecutionConfirmation, type ExecutionRequest } from '../src/routing'
 
 class MemoryStorage {
   values = new Map<string, string>()
@@ -18,6 +19,16 @@ class MemoryStorage {
   getItem(key: string) { return this.values.get(key) ?? null }
   setItem(key: string, value: string) { if (key === this.failAt) throw new Error('write failed'); this.values.set(key, value) }
   removeItem(key: string) { this.values.delete(key) }
+}
+
+const dispatchRequest = (project: string, runId: string): ExecutionRequest => ({
+  project, runId, sessionId: 'session', harness: 'Pi', model: 'model-a',
+  scope: 'approved scope', steps: ['Design', 'Development', 'Testing'], costRisk: 'manual export',
+})
+const confirmedConsent = (project: string, runId: string) => {
+  const request = dispatchRequest(project, runId)
+  const confirmation = confirmExecution(request)
+  return { fingerprint: confirmation.fingerprint, read: () => ({ confirmation, request }) }
 }
 
 test.each(['superseded', 'unexported', 'already-superseded', 'companion', 'fresh-successor', 'first-write', 'no-lock', 'failed-reservation'] as const)('Astra E5: queued repository dispatch checks the prepared binding (%s)', async (mode) => {
@@ -33,8 +44,9 @@ test.each(['superseded', 'unexported', 'already-superseded', 'companion', 'fresh
   if (previewBinding) storage.setItem(key, JSON.stringify(previewBinding))
   let locked = false
   const events: [string, boolean][] = []
+  const target = mode === 'fresh-successor' ? exportedRunRecordOf(b) : run
   const dispatch = await startRepositoryWrite({
-    project, run: mode === 'fresh-successor' ? exportedRunRecordOf(b) : run, previewBinding,
+    project, run: target, previewBinding, consent: confirmedConsent(project, target.runId),
     resultScope: resultScopeOf(project, approvedIntentInput.boardTasks.map(({ id }) => id), approvedIntentInput.implementationTasks.length),
     reserve: () => { events.push(['reserve', locked]); return mode === 'failed-reservation' ? null : () => {} },
     write: async () => { events.push(['write', locked]); return { ok: true } },
@@ -66,8 +78,9 @@ test.each([false, true])('Astra F3: acceptance during the lock wait blocks the a
   storage.setItem(`${STORAGE_PREFIX}${projectKey('handoff-run', project)}`, JSON.stringify(run))
   let reservations = 0
   let writes = 0
+  const target = fresh ? { ...run, runId: 'run-00000000-0000-4000-8000-000000000031' } : run
   const input = {
-    project, run: fresh ? { ...run, runId: 'run-00000000-0000-4000-8000-000000000031' } : run, previewBinding: run,
+    project, run: target, previewBinding: run, consent: confirmedConsent(project, target.runId),
     resultScope: resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length),
     reserve: () => { reservations++; return () => {} },
     write: async () => { writes++ },
@@ -82,6 +95,49 @@ test.each([false, true])('Astra F3: acceptance during the lock wait blocks the a
   if (fresh) expect(dispatch.ok).toBe(true)
   else expect(dispatch).toMatchObject({ ok: false, error: expect.stringContaining('accepted') })
 })
+
+for (const transport of ['repository', 'clipboard', 'download'] as const) {
+  test.each(['cancel', 'model-change', 'reconfirm', 'unchanged'] as const)(`Astra G2: ${transport} rechecks live execution consent after a lock wait (%s)`, async (change) => {
+    const storage = new MemoryStorage()
+    const { project, boardTasks, implementationTasks } = approvedIntentInput
+    const run = exportedRunRecordOf(buildHandoff(approvedIntentInput))
+    let request = dispatchRequest(project, run.runId)
+    let confirmation: ExecutionConfirmation | null = confirmExecution(request)
+    let release!: () => void
+    const held = new Promise<void>((resolve) => { release = resolve })
+    let entered = false
+    const withLock = async <T>(operation: () => T): Promise<T> => {
+      await held
+      entered = true
+      return operation()
+    }
+    let reservations = 0
+    let delivered = 0
+    const input = {
+      project, run, previewBinding: null,
+      resultScope: resultScopeOf(project, boardTasks.map(({ id }) => id), implementationTasks.length),
+      consent: { fingerprint: confirmation.fingerprint, read: () => ({ confirmation, request }) },
+      reserve: () => { reservations++; return () => {} },
+      write: async () => { delivered++ },
+    }
+    const pending = transport === 'repository'
+      ? startRepositoryWrite(input, withLock, storage)
+      : startHandoffDispatch(input, () => { input.reserve(); delivered++ }, withLock, storage)
+    expect([entered, reservations, delivered]).toEqual([false, 0, 0])
+    if (change === 'cancel') confirmation = null
+    if (change === 'model-change') request = { ...request, model: 'model-b' }
+    if (change === 'reconfirm') {
+      request = { ...request, runId: 'run-00000000-0000-4000-8000-000000000031' }
+      confirmation = confirmExecution(request)
+    }
+    release()
+    const result = await pending
+    expect(entered).toBe(true)
+    expect([reservations, delivered]).toEqual(change === 'unchanged' ? [1, 1] : [0, 0])
+    if (change === 'unchanged') expect(result.ok).toBe(true)
+    else expect(result).toMatchObject({ ok: false, error: expect.stringContaining('Nothing was sent') })
+  })
+}
 
 test('persisted environment read used by preflight accepts a valid stored environment outside shared-evidence allowlist', () => {
   const storage = new MemoryStorage()

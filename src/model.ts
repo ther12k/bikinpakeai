@@ -128,11 +128,39 @@ export const nowTime = () =>
  */
 const sessionStore = new Map<string, unknown>()
 const storedSubscribers = new Map<string, Set<() => void>>()
+const storedGenerations = new Map<string, number>()
+let storedCacheRevision = 0
+const cacheRefreshSubscribers = new Set<() => void>()
+export const getStoredCacheRevision = () => storedCacheRevision
+export function subscribeStoredCacheRefresh(notify: () => void): () => void {
+  cacheRefreshSubscribers.add(notify)
+  return () => { cacheRefreshSubscribers.delete(notify) }
+}
+const storedGeneration = (key: string) => {
+  const generation = storedGenerations.get(key) ?? 0
+  storedGenerations.set(key, generation)
+  return generation
+}
 const sharedStoredRaw = new Map<string, string | null>()
 const unsavedSharedKeys = new Set<string>()
 // Ordinary child settings also keep a session value on write failure.
 // Track failures, not all session values (many are just unedited defaults).
 const unsavedSessionKeys = new Set<string>()
+
+/** Cache recovery replaces the base of these fields without using a
+ * setter. Drop the old values and fence callbacks from before recovery. */
+export function invalidateStoredCache(matches: (key: string) => boolean): void {
+  const keys = [...new Set([...storedGenerations.keys(), ...sessionStore.keys(), ...unsavedSharedKeys])].filter(matches)
+  for (const key of keys) {
+    storedGenerations.set(key, storedGeneration(key) + 1)
+    sessionStore.delete(key)
+    sharedStoredRaw.delete(key)
+    unsavedSharedKeys.delete(key)
+    unsavedSessionKeys.delete(key)
+  }
+  storedCacheRevision++
+  cacheRefreshSubscribers.forEach((notify) => notify())
+}
 
 export function getUnsavedStoredKeys(): string[] {
   return [...new Set([...unsavedSessionKeys, ...unsavedSharedKeys])]
@@ -428,7 +456,10 @@ export function useStored<T>(key: string, initial: T) {
     }
   }, [key])
   const value = useSyncExternalStore(subscribe, () => readStoredValue(key, initial))
-  const setValue = useCallback((update: SetStateAction<T>) => { updateStoredValue(key, initial, update) }, [key])
+  const generation = storedGeneration(key)
+  const setValue = useCallback((update: SetStateAction<T>) => {
+    if (generation === storedGeneration(key)) updateStoredValue(key, initial, update)
+  }, [key, generation])
   return [value, setValue] as const
 }
 
@@ -446,7 +477,9 @@ export function createStoredSetter<T>(
     Partial<Pick<Storage, 'removeItem'>>,
   durableOnly = false,
 ) {
+  const generation = storedGeneration(key)
   return (update: SetStateAction<T>) => {
+    if (generation !== storedGeneration(key)) return false
     const next =
       typeof update === 'function'
         ? (update as (previous: T) => T)(latest.current)

@@ -8,7 +8,7 @@
 // snapshots (v2, plus v1 import forever) are the portable
 // backup / cross-origin restore path.
 
-import type { ProjectTemplate } from './model'
+import { invalidateStoredCache, type ProjectTemplate } from './model'
 import {
   GLOBAL_KEYS,
   MAX_SNAPSHOT_BYTES,
@@ -1682,13 +1682,26 @@ async function preservePendingConflict(
   const active = storage.getItem(`${STORAGE_PREFIX}active-project`)
   assertPendingRevision(storage, record.name, pending.revision)
   writeGlobalRevisions(storage, revisions, [...GLOBAL_KEYS])
+  const refreshedGlobals = new Set(Object.keys(globalsToRecover(storage, revisions)))
+  const materialized = new Set<string>()
   try {
     // Clear the intent only after both versions are in the cache.
     materializeRecord(storage, clone, 'project-only', revisions)
+    materialized.add(clone.name)
     materializeRecord(storage, record, 'project-only', revisions, pending.revision)
+    materialized.add(record.name)
   } finally {
     if (active !== null && active !== storage.getItem(`${STORAGE_PREFIX}active-project`))
       try { storage.setItem(`${STORAGE_PREFIX}active-project`, active) } catch { /* keep materialized active */ }
+    if (materialized.size) {
+      // The cache and journal are already on the new base. Fence stored
+      // setters before yielding, including globals used by sibling views.
+      invalidateStoredCache((key) => {
+        const project = parseProjectKey(key)?.project
+        return project !== undefined ? materialized.has(project) :
+          refreshedGlobals.has(key) || key === 'projects' || key === 'project-templates' || key === 'active-project'
+      })
+    }
   }
   return clone
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowRight,
@@ -105,9 +105,9 @@ import {
 import type { VercelObservationBundle } from '../vercel-observation'
 import { STACK_OFFERS, STACK_OFFERS_VERIFIED_AT } from '../stack-offers'
 import {
-  confirmExecution, dispatchConfirmed, isExecutionConfirmed, newRunId, normalizeSteps,
+  confirmExecution, isExecutionConfirmed, newRunId, normalizeSteps,
   resolvePlanTasksModel, EXECUTION_STEPS,
-  type ExecutionConfirmation, type ExecutionRequest, type ExecutionStep,
+  type ExecutionConfirmation, type ExecutionDispatchConsent, type ExecutionRequest, type ExecutionStep,
 } from '../routing'
 
 export type { Release }
@@ -185,9 +185,9 @@ export function DevelopmentWorkspace({
   bridge: BridgeConnection
   handoffCtx: string
   handoffRun: ExportedRunHistory | null
-  downloadExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, connected: boolean, deliver: () => void) => Promise<boolean>
-  copyExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied' | 'binding-changed'>
-  writeExportedHandoff: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
+  downloadExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, connected: boolean, deliver: () => void) => Promise<boolean>
+  copyExport: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, text: string) => Promise<'recorded' | 'superseded' | 'unsaved' | 'not-dispatched' | 'denied' | 'binding-changed'>
+  writeExportedHandoff: (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, input: Parameters<BridgeConnection['writeHandoff']>[0]) => ReturnType<BridgeConnection['writeHandoff']>
   onImportResult: (applied: AppliedResult) => Promise<boolean> | boolean
   tasks: boolean[]
   taskSources: CompletionSource[]
@@ -291,6 +291,17 @@ export function DevelopmentWorkspace({
   const latestImport = useRef({ project, specInput, boardTasks, tasks })
   latestImport.current = { project, specInput, boardTasks, tasks }
   const mounted = useRef(true)
+  const liveExecution = useRef({ confirmation: execConfirmation, request: execRequest })
+  useLayoutEffect(() => {
+    liveExecution.current = { confirmation: execConfirmed ? execConfirmation : null, request: execRequest }
+  })
+  const consentFor = (fingerprint: string): ExecutionDispatchConsent => ({ fingerprint, read: () => liveExecution.current })
+  const revokeExecution = () => {
+    // A queued lock callback can run before React commits the next render.
+    liveExecution.current.confirmation = null
+    setExecConfirmation(null)
+    setWritePreview(null)
+  }
   // Export ordering: each export action begins a new generation for
   // this workspace owner; a delayed copy finishing after a newer
   // export must not overwrite that export's run record (Dot P2).
@@ -304,11 +315,12 @@ export function DevelopmentWorkspace({
       setExecConfirmation(null); setWritePreview(null); setReservedRunId(newRunId())
     }
   }, [accepted, execConfirmation])
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true
     const guard = exportGuard.current
     return () => {
       mounted.current = false
+      liveExecution.current.confirmation = null
       guard.invalidate()
     }
   }, [project])
@@ -359,12 +371,12 @@ export function DevelopmentWorkspace({
   // The persisted record includes repositoryId + baseCommit observed
   // at export, so import/repo matching can check against them (P2).
   const copyPrompt = async () => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!execConfirmed || !execConfirmation) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     const owner = project
     const generation = exportGuard.current.begin(owner)
-    const outcome = await copyExport(exportedRunRecordOf(handoff), activeRun, renderHandoffMarkdown(handoff))
+    const outcome = await copyExport(exportedRunRecordOf(handoff), activeRun, consentFor(execConfirmation.fingerprint), renderHandoffMarkdown(handoff))
     if (!mounted.current) return
     if (outcome === 'binding-changed') {
       notify('Handoff not copied: its binding changed, was accepted, or could not be checked. Re-confirm before retrying.')
@@ -388,7 +400,7 @@ export function DevelopmentWorkspace({
     }
   }
   const exportHandoff = async (format: 'markdown' | 'json') => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!execConfirmed || !execConfirmation) { notify('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     const handoff = validatedHandoff()
     if (!handoff) return
     // A download supersedes any copy still awaiting the clipboard.
@@ -399,7 +411,7 @@ export function DevelopmentWorkspace({
       { type: isJson ? 'application/json' : 'text/markdown' },
     )
     const filename = isJson ? HANDOFF_FILENAME : HANDOFF_MARKDOWN_FILENAME
-    const saved = await downloadExport(exportedRunRecordOf(handoff), activeRun, bridge.isConnected(), () => {
+    const saved = await downloadExport(exportedRunRecordOf(handoff), activeRun, consentFor(execConfirmation.fingerprint), bridge.isConnected(), () => {
       const link = document.createElement('a')
       link.href = URL.createObjectURL(blob)
       link.download = filename
@@ -414,7 +426,7 @@ export function DevelopmentWorkspace({
   // existing digests), write only on the confirm click. The bridge
   // capability is operator-authorized; manual download stays above.
   const prepareWrite = () => {
-    if (!(execConfirmed && dispatchConfirmed(execConfirmation, execRequest, () => true).dispatched)) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
+    if (!execConfirmed || !execConfirmation) { setWriteError('Confirm Design → Testing execution first — nothing was dispatched.'); return }
     setWriteError('')
     if (!bridge.repo?.capabilities?.handoffWrite) {
       setWriteError('Handoff write is not enabled on this bridge — restart it with --allow-handoff-write, or download the handoff instead.')
@@ -438,7 +450,7 @@ export function DevelopmentWorkspace({
       repoHead: bridge.repo.head,
       markdown: renderHandoffMarkdown(handoff),
       json: JSON.stringify(handoff, null, 2),
-      confirmationFingerprint: execConfirmation?.fingerprint ?? '',
+      confirmationFingerprint: execConfirmation.fingerprint,
       expectedExisting,
       existing: existing.map((f) => ({
         name: f.name, exists: f.exists, sha256: f.sha256, refused: f.refused,
@@ -467,7 +479,7 @@ export function DevelopmentWorkspace({
       return
     }
     exportGuard.current.begin(project)
-    const result = await writeExportedHandoff(preview.run, preview.previewBinding, {
+    const result = await writeExportedHandoff(preview.run, preview.previewBinding, consentFor(preview.confirmationFingerprint), {
       markdown: preview.markdown,
       json: preview.json,
       expectedExisting: preview.expectedExisting,
@@ -478,7 +490,6 @@ export function DevelopmentWorkspace({
     setWritePreview((current) => current === preview ? null : current)
     if (!result.ok) {
       setWriteError(result.error ?? 'Handoff write failed — nothing was confirmed written; download instead.')
-      void bridge.refresh()
       return
     }
     setWriteError('')
@@ -564,7 +575,7 @@ export function DevelopmentWorkspace({
               <button
                 key={name}
                 className={name === agent ? 'selected' : ''}
-                onClick={() => setAgent(name)}
+                onClick={() => { if (name !== agent) revokeExecution(); setAgent(name) }}
               >
                 <Icon size={16} />
                 {name}
@@ -595,7 +606,10 @@ export function DevelopmentWorkspace({
               Your model for {agent}
               <input
                 value={execModel}
-                onChange={(e) => setExecModel(e.target.value)}
+                onChange={(e) => {
+                  if (e.target.value.trim() !== execRequest.model) revokeExecution()
+                  setExecModel(e.target.value)
+                }}
                 placeholder="e.g. your-model-name"
                 aria-label="Your execution model"
                 style={{ width: '100%', marginTop: 4 }}
@@ -616,7 +630,11 @@ export function DevelopmentWorkspace({
                 <input
                   type="checkbox"
                   checked={execSteps.includes(step)}
-                  onChange={(e) => setExecSteps((prev) => e.target.checked ? [...prev, step] : prev.filter((x) => x !== step))}
+                  onChange={(e) => {
+                    const checked = e.target.checked
+                    revokeExecution()
+                    setExecSteps((prev) => checked ? [...prev, step] : prev.filter((x) => x !== step))
+                  }}
                 />{' '}{step}
               </label>
             ))}
@@ -624,7 +642,7 @@ export function DevelopmentWorkspace({
           {execConfirmed ? (
             <>
               <p className="handoff-note">Confirmed for this project, run and session.</p>
-              <button type="button" className="secondary-btn full-width" onClick={() => { setExecConfirmation(null); notify('Confirmation cancelled — future dispatch blocked until you confirm again; prior exports are not revoked.') }}>
+              <button type="button" className="secondary-btn full-width" onClick={() => { revokeExecution(); notify('Confirmation cancelled — future dispatch blocked until you confirm again; prior exports are not revoked.') }}>
                 Cancel confirmation
               </button>
             </>

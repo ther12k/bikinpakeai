@@ -5,6 +5,7 @@ import { commitSharedEvidenceBatch, createInitialDesignSettings, createInitialSc
 import { acceptanceCriteria, createInitialPlan } from './planning'
 import { SCHEMA_VERSION, SNAPSHOT_APP, SnapshotError, assertStoredSchemaVersion, isProjectKey, storedProjectStateKeys, type ProjectSnapshot, type StorageLike } from './project-snapshot'
 import { projectKey } from './storage-keys'
+import { executionConsentStillCurrent, type ExecutionDispatchConsent } from './routing'
 
 /** Called under the project evidence lock after confirmed delivery. The
  * receipt must be readable before removing the hold it settles. If either
@@ -35,12 +36,13 @@ type HandoffDispatchBinding = {
   run: ExportedRunRecord
   previewBinding: ExportedRunRecord | null
   resultScope: ResultScope
+  consent: ExecutionDispatchConsent
 }
 type EvidenceLock = <T>(operation: () => T) => Promise<T | null>
 
-/** Revalidate persisted consent before any reservation or external I/O. */
+/** Revalidate the persisted binding and live consent before reservation or I/O. */
 export async function startHandoffDispatch<T>(
-  { project, run, previewBinding, resultScope }: HandoffDispatchBinding,
+  { project, run, previewBinding, resultScope, consent }: HandoffDispatchBinding,
   start: () => T, withLock: EvidenceLock, storage?: Pick<Storage, 'getItem'>,
 ) {
   const dispatch = await withLock(() => {
@@ -59,6 +61,8 @@ export async function startHandoffDispatch<T>(
     const accepted = currentResult(result.value, run.ctxId, history.value, run.specDigest, resultScope)
     if (accepted?.schemaVersion === 3 && accepted.run.runId === run.runId)
       return { ok: false as const, error: 'This run already has an accepted result — confirm a fresh run. Nothing was sent.' }
+    if (!executionConsentStillCurrent(consent, project, run.runId))
+      return { ok: false as const, error: 'Execution confirmation changed or was cancelled — confirm again before dispatch. Nothing was sent.' }
     return { ok: true as const, value: start() }
   })
   return dispatch ?? { ok: false as const, error: 'Cannot lock the handoff binding. Nothing was sent.' }

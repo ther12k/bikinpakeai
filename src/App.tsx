@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import type { ExecutionDispatchConsent } from './routing'
 import {
   ArrowRight,
   BookOpen,
@@ -30,6 +31,7 @@ import {
   createInitialDesignSettings,
   createInitialScreens,
   clearStoredSessionState,
+  getStoredCacheRevision,
   makeId,
   nowTime,
   persistSharedEvidence,
@@ -39,6 +41,7 @@ import {
   readStoredValue,
   setStoredWriteListener,
   stages,
+  subscribeStoredCacheRefresh,
   themes,
   updateStoredValue,
   useStored,
@@ -224,6 +227,7 @@ function WorkspaceApp() {
   // Failure leaves local data fully usable and is surfaced.
   const [storeReady, setStoreReady] = useState(false)
   const [storeNotice, setStoreNotice] = useState('')
+  const cacheRevision = useSyncExternalStore(subscribeStoredCacheRefresh, getStoredCacheRevision)
   useEffect(() => {
     let cancelled = false
     const timers = new Map<string, ReturnType<typeof setTimeout>>()
@@ -252,7 +256,7 @@ function WorkspaceApp() {
         timers.delete(name)
         syncPendingProjectToStore(localStorage, name).then((saved) => {
           if (!cancelled && saved && saved.name !== name)
-            setStoreNotice(`Pending edits conflicted with a newer project store version. Both were saved; reload the workspace to open "${saved.name}".`)
+            setStoreNotice(`Pending edits conflicted with a newer project store version. The workspace was refreshed and your pending edits were saved as "${saved.name}".`)
         }).catch(() => {
           if (!cancelled)
             setStoreNotice('Saving to the project store failed (storage may be full). Export a private backup to be safe.')
@@ -302,10 +306,12 @@ function WorkspaceApp() {
         </div>
       </div>
     )
-  return <AppShell storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
+  // Reset drafts and closures based on the superseded cache, not the
+  // store listener or the pending debounce timers owned by WorkspaceApp.
+  return <AppShell key={cacheRevision} storeNotice={storeNotice} setStoreNotice={setStoreNotice} />
 }
 
-type DownloadHandoff = (project: string, run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, resultScope: ResultScope, connected: boolean, deliver: () => void) => Promise<boolean>
+type DownloadHandoff = (project: string, run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, resultScope: ResultScope, consent: ExecutionDispatchConsent, connected: boolean, deliver: () => void) => Promise<boolean>
 type ExportSettlement = 'recorded' | 'superseded' | 'unsaved'
 type ClipboardExportOutcome = ExportSettlement | 'not-dispatched' | 'denied' | 'binding-changed'
 type ReserveHandoffExport = (project: string, run: ExportedRunRecord, repositoryId: string | null) =>
@@ -349,8 +355,8 @@ function AppShell({
     if (promote) updateStoredValue(projectKey('handoff-ctx', owner), '', run.ctxId)
     return 'recorded'
   }
-  const downloadHandoff: DownloadHandoff = async (owner, run, previewBinding, resultScope, connected, deliver) => {
-    const dispatch = await startHandoffDispatch({ project: owner, run, previewBinding, resultScope }, () => {
+  const downloadHandoff: DownloadHandoff = async (owner, run, previewBinding, resultScope, consent, connected, deliver) => {
+    const dispatch = await startHandoffDispatch({ project: owner, run, previewBinding, resultScope, consent }, () => {
       const history = readSharedEvidence<ExportedRunHistory | null>(exportHistoryKey(owner), null)
       const holds = readSharedEvidence<HandoffWriteHold[]>(writeHoldsKey(owner), [])
       if (!history || !holds) return false
@@ -964,16 +970,19 @@ function Workspace({
   const writeExportedHandoff = async (
     run: ExportedRunRecord,
     previewBinding: ExportedRunRecord | null,
+    consent: ExecutionDispatchConsent,
     input: Parameters<BridgeConnection['writeHandoff']>[0],
   ) => {
     const writeWithHold = async (): Promise<BridgeHandoffWriteOutcome> => {
       const dispatch = await startRepositoryWrite({
-        project, run, previewBinding, resultScope,
+        project, run, previewBinding, resultScope, consent,
         reserve: () => reserveHandoffExport(project, run, input.expectedRepoId),
         write: () => bridge.writeHandoff(input, run),
       }, (operation) => withEvidenceLock(project, operation))
       if (!dispatch.ok) return { ok: false, outcome: 'not-written', error: dispatch.error }
       const outcome = await dispatch.outcome
+      // Refresh on bridge failure, but not when the lock rejected dispatch.
+      if (!outcome.ok) void bridge.refresh()
       if (!outcome.ok && outcome.outcome === 'unknown') return outcome
       const status = await withEvidenceLock(project, () => dispatch.finish(true, outcome.ok))
       if (outcome.ok && (!status || status === 'unsaved'))
@@ -984,8 +993,8 @@ function Workspace({
       (lock) => lock ? writeWithHold() : { ok: false as const, outcome: 'not-written' as const, error: 'A repository handoff write is already in progress for this project. Nothing was sent.' },
     ) ?? writeWithHold()
   }
-  const copyHandoff = async (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, text: string): Promise<ClipboardExportOutcome> => {
-    const dispatch = await startHandoffDispatch({ project, run, previewBinding, resultScope }, () => {
+  const copyHandoff = async (run: ExportedRunRecord, previewBinding: ExportedRunRecord | null, consent: ExecutionDispatchConsent, text: string): Promise<ClipboardExportOutcome> => {
+    const dispatch = await startHandoffDispatch({ project, run, previewBinding, resultScope, consent }, () => {
       const finish = reserveHandoffExport(project, run, null)
       if (!finish) return null
       const connected = bridge.isConnected()
@@ -2005,7 +2014,7 @@ function Workspace({
               setAgent={setAgent}
               stack={stack}
               setStack={setStack}
-              downloadExport={(run, previewBinding, connected, deliver) => downloadHandoff(project, run, previewBinding, resultScope, connected, deliver)}
+              downloadExport={(run, previewBinding, consent, connected, deliver) => downloadHandoff(project, run, previewBinding, resultScope, consent, connected, deliver)}
               copyExport={copyHandoff}
               writeExportedHandoff={writeExportedHandoff}
               onImportResult={acceptResult}
