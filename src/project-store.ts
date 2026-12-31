@@ -447,7 +447,9 @@ export class ProjectStoreImpl implements ProjectStore {
       (s) => s.name === incoming.name && s.projectId !== incoming.projectId,
     )
     const replacementTarget = existingById ?? (existingByName && resolution === 'replace' ? await this.load(existingByName.projectId) : null)
-    if (replacementTarget) incoming = preserveNewerEvidence(replacementTarget, incoming)
+    // A keep-both copy is independent evidence: never blend destination state into it.
+    if (replacementTarget && resolution !== 'keep-both') incoming = preserveNewerEvidence(replacementTarget, incoming)
+    else if (replacementTarget && resolution === 'keep-both') incoming = { ...incoming, projectId: newProjectId() }
     if (
       existingById &&
       JSON.stringify(existingById.state) === JSON.stringify(incoming.state) &&
@@ -495,32 +497,30 @@ export function preserveNewerEvidence(existing: ProjectRecord | null, incoming: 
   const oldHistory = existing.state['handoff-run'] as ({ runId?: string; ctxId?: string; specDigest?: string; exportGeneration?: number; priorSpecs?: readonly { runId?: string; ctxId?: string; specDigest?: string; exportGeneration?: number }[] } | null)
   const newHistory = incoming.state['handoff-run'] as typeof oldHistory
   const key = (run: { ctxId?: string; specDigest?: string } | null | undefined) => `${run?.ctxId ?? ''}:${run?.specDigest ?? ''}`
-  const oldRecords = oldHistory ? [oldHistory, ...(oldHistory.priorSpecs ?? [])] : []
-  const newRecords = newHistory ? [newHistory, ...(newHistory.priorSpecs ?? [])] : []
+  const flatten = (history: typeof oldHistory) => history ? [history, ...(history.priorSpecs ?? [])].map((entry) => { const { priorSpecs: _nested, ...run } = entry as typeof oldHistory & { priorSpecs?: unknown }; return run }) : []
+  const oldRecords = flatten(oldHistory)
+  const newRecords = flatten(newHistory)
   const trusted = new Map(oldRecords.map((run) => [key(run), run]))
   const incomingByKey = new Map(newRecords.map((run) => [key(run), run]))
-  let changed = false
   for (const [identity, oldRun] of trusted) {
     const candidate = incomingByKey.get(identity)
     const oldGeneration = oldRun.exportGeneration ?? 0
     const newGeneration = candidate?.exportGeneration ?? 0
-    // Backup timestamps are untrusted input. Only monotonic export
-    // generations establish supersession; without both generations the
-    // already-authoritative record wins for this spec.
-    const oldWins = oldGeneration === 0 || newGeneration === 0 || oldGeneration >= newGeneration
-    if (!candidate || oldWins) {
+    // Backup generations are untrusted. Keep destination evidence on tie
+    // or missing lineage; an independently newer local generation wins.
+    if (!candidate || oldGeneration === 0 || newGeneration === 0 || oldGeneration >= newGeneration)
       incomingByKey.set(identity, oldRun)
-      changed = true
-    }
   }
-  if (!changed) return incoming
   const merged = [...incomingByKey.values()]
-  const latest = newHistory && merged.find((run) => key(run) === key(newHistory))
-  const priorSpecs = merged.filter((run) => run !== latest)
-  const nextHistory = latest ? (priorSpecs.length ? { ...latest, priorSpecs } : latest) : oldHistory
+  const preferred = newHistory ? merged.find((run) => key(run) === key(newHistory))
+    : oldHistory ? merged.find((run) => key(run) === key(oldHistory)) : undefined
+  const latest = preferred ?? merged.at(-1)
+  if (!latest) return incoming
+  const priorSpecs = merged.filter((run) => key(run) !== key(latest))
+  const nextHistory = priorSpecs.length ? { ...latest, priorSpecs } : latest
   const state: Record<string, unknown> = { ...incoming.state, 'handoff-run': nextHistory }
-  // Keep result and dependent completion/attestation records as one coherent evidence set.
-  for (const base of ['imported-result', 'handoff-ctx', 'tasks', 'task-sources', 'manual-check-attestations', 'tests', 'test-fix'])
+  // Restore the destination's complete bound evidence and release guards.
+  for (const base of ['imported-result', 'handoff-ctx', 'tasks', 'task-sources', 'manual-check-attestations', 'tests', 'test-fix', 'handoff-write-holds', 'evidence-strict'])
     if (base in existing.state) state[base] = existing.state[base]
   return { ...incoming, state }
 }
@@ -1275,8 +1275,13 @@ export async function importV1CrossStore(
 ): Promise<ProjectRecord> {
   const registry = await store.registry()
   const priorId = registry.byName[snapshot.project.name]
+  // If cache has a pending successor, commit it before any restore (also
+  // before an idempotent V1/V2 outcome can materialize an older record).
+  if (priorId && readPendingSync(storage, snapshot.project.name))
+    await syncProjectToStore(storage, snapshot.project.name, snapshot.project.template, store)
   const priorRecord = priorId ? await store.load(priorId) : null
-  const record = recordFromV1(snapshot, priorId)
+  let record = recordFromV1(snapshot, priorId)
+  if (priorRecord) record = preserveNewerEvidence(priorRecord, record)
   await store.save(record) // IDB first; failure leaves cache untouched
   try {
     withCacheRollback(storage, () => {

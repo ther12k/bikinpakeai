@@ -98,7 +98,7 @@ import { applyImportToPersisted, applyResultImport, buildTestsDone, currentResul
 import { manualAttestationsFor, mergeManualCheckAttestation, type RequiredCheckId } from './required-checks'
 import { activeExportedRun, specIdentityOf } from './handoff-contract'
 import { canonicalJson, exportGenerationPosition, generateRunId, hasHandoffWriteHold, isExportGeneration, nextExportGeneration, recordExportedRun, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord, type HandoffWriteHold } from './run-contract'
-import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, preflightAttestationUpdate, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
+import { acceptanceRevisionStillCurrent, captureAcceptanceRevision, normalizePlanIdentity, preflightAttestationUpdate, resultIdentityStillCurrent, type AcceptanceRevision } from './evidence-commit'
 import {
   composeProjectSnapshot,
   exportableSessionState,
@@ -857,6 +857,11 @@ function Workspace({
     return captureAcceptanceRevision({ workspace: {
       ctxId: currentCtxId,
       specDigest: currentSpec.specDigest,
+      branch: readPersistedValue(projectKey('branch', project), 'main')?.value,
+      plan: normalizePlanIdentity(readPersistedValue(projectKey('product-plan', project), createInitialPlan(project, template))?.value, { criteria: isSample ? [...acceptanceCriteria] : [] }),
+      board: readPersistedValue(projectKey('task-board', project), [])?.value,
+      screens: readPersistedValue(projectKey('screens', project), createInitialScreens(template))?.value,
+      design: readPersistedValue(projectKey('design', project), createInitialDesignSettings(template))?.value,
       tasks: read('tasks', initialTasks),
       sources: read('task-sources', initialTaskSources),
       stale: readPersistedValue<number[]>(projectKey('plan-stage-review', project), [])?.value,
@@ -882,6 +887,11 @@ function Workspace({
       if (!expectedRevision || !acceptanceRevisionStillCurrent(expectedRevision, { workspace: {
         ctxId: currentCtxId,
         specDigest: currentSpec.specDigest,
+        branch: readPersistedValue(projectKey('branch', project), 'main')?.value,
+        plan: normalizePlanIdentity(readPersistedValue(projectKey('product-plan', project), createInitialPlan(project, template))?.value, { criteria: isSample ? [...acceptanceCriteria] : [] }),
+        board: readPersistedValue(projectKey('task-board', project), [])?.value,
+        screens: readPersistedValue(projectKey('screens', project), createInitialScreens(template))?.value,
+        design: readPersistedValue(projectKey('design', project), createInitialDesignSettings(template))?.value,
         tasks: latestTasks.value,
         sources: readSharedEvidence<TaskSourceRecord | null>(projectKey('task-sources', project), initialTaskSources)?.value,
         stale: readPersistedValue<number[]>(projectKey('plan-stage-review', project), [])?.value,
@@ -930,7 +940,9 @@ function Workspace({
     )
     const update = () => {
       const latest = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
-      if (!latest || resultAttestationKey(latest.value) !== resultKey) return false
+      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
+      const persistedBranch = readPersistedValue<string>(projectKey('branch', project), 'main')
+      if (!latest || resultAttestationKey(latest.value) !== resultKey || !persistedPlan || !persistedBranch || canonicalJson(normalizePlanIdentity(persistedPlan.value, { criteria: isSample ? [...acceptanceCriteria] : [] })) !== canonicalJson(normalizePlanIdentity(plan, { criteria: isSample ? [...acceptanceCriteria] : [] })) || persistedBranch.value !== branch) return false
       return persistSharedEvidenceBatch([
       () => persistSharedEvidence<boolean[]>(projectKey('tasks', project), initialTasks, (old) =>
         implementationTaskNames.map((_, i) => i === index ? next : Boolean(old[i]))),
@@ -947,7 +959,9 @@ function Workspace({
     const resultKey = resultAttestationKey(currentImportedResult)
     const update = () => {
       const latest = readSharedEvidence<ImportedResult | null>(projectKey('imported-result', project), null)
-      if (!latest || resultAttestationKey(latest.value) !== resultKey) return false
+      const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
+      const persistedBranch = readPersistedValue<string>(projectKey('branch', project), 'main')
+      if (!latest || resultAttestationKey(latest.value) !== resultKey || !persistedPlan || !persistedBranch || canonicalJson(normalizePlanIdentity(persistedPlan.value, { criteria: isSample ? [...acceptanceCriteria] : [] })) !== canonicalJson(normalizePlanIdentity(plan, { criteria: isSample ? [...acceptanceCriteria] : [] })) || persistedBranch.value !== branch) return false
       return persistSharedEvidence<ManualCheckAttestationRecord | null>(
         projectKey('manual-check-attestations', project), null, (old) =>
           mergeManualCheckAttestation(old, currentCtxId, resultKey, id, attested))
@@ -1146,6 +1160,8 @@ function Workspace({
         'handoff-ctx': '',
         'handoff-run': null,
         preflight: {},
+        'handoff-write-holds': [],
+        'evidence-strict': null,
         releases: releaseDefaults,
         environment: 'Production',
       }
@@ -1157,7 +1173,7 @@ function Workspace({
       }
       const persistedPlan = readPersistedValue<unknown>(projectKey('product-plan', project), createInitialPlan(project, template))
       const persistedEnvironment = readPersistedValue<string>(projectKey('environment', project), 'Production')
-      if (!persistedPlan || !persistedEnvironment || canonicalJson(persistedPlan.value) !== canonicalJson(plan) || persistedEnvironment.value !== environment) {
+      if (!persistedPlan || !persistedEnvironment || canonicalJson(normalizePlanIdentity(persistedPlan.value, { criteria: isSample ? [...acceptanceCriteria] : [] })) !== canonicalJson(normalizePlanIdentity(plan, { criteria: isSample ? [...acceptanceCriteria] : [] })) || persistedEnvironment.value !== environment) {
         throw new SnapshotError('Workspace changed in another tab. Reload before exporting so the plan and evidence stay coherent.')
       }
       const store = getBrowserStore()

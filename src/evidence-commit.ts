@@ -14,12 +14,7 @@ export function preflightAttestationUpdate(input: {
   checked: boolean
 }): Record<string, boolean[]> | null {
   if (input.persistedEnvironment !== input.renderedEnvironment || input.persistedPlan === null) return null
-  const normalizePlan = (value: unknown) => {
-    if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
-    const plan = value as Record<string, unknown>
-    return { ...plan, criteria: plan.criteria ?? input.defaultCriteria ?? [] }
-  }
-  if (canonicalJson(normalizePlan(input.persistedPlan)) !== canonicalJson(normalizePlan(input.renderedPlan))) return null
+  if (canonicalJson(normalizePlanIdentity(input.persistedPlan, { criteria: input.defaultCriteria })) !== canonicalJson(normalizePlanIdentity(input.renderedPlan, { criteria: input.defaultCriteria }))) return null
   const checks = [...(input.currentByEnvironment[input.environment] ?? [false, false, false, false, false])]
   checks[input.index] = input.checked
   return { ...input.currentByEnvironment, [input.environment]: checks }
@@ -29,6 +24,12 @@ export async function acceptAndNotify(accept: () => Promise<boolean>, notify: (m
   const accepted = await accept()
   if (accepted) notify('Accepted bridge-detected result (Agent reported)')
   return accepted
+}
+
+export function normalizePlanIdentity(value: unknown, defaults: { criteria?: unknown[] } = {}): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
+  const plan = value as Record<string, unknown>
+  return { ...plan, criteria: plan.criteria ?? defaults.criteria ?? [] }
 }
 
 export type AcceptanceRevision = { workspace: string; result: string }
