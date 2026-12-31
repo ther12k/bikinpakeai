@@ -16,11 +16,12 @@ import {
   recordFromV1,
   preserveNewerEvidence,
   serializeSnapshotV2,
+  recordToV1Snapshot,
   syncProjectToStore,
   type ProjectRecord,
 } from '../src/project-store'
-import { SNAPSHOT_APP } from '../src/project-snapshot'
 import {
+  SNAPSHOT_APP,
   collectProjectSnapshot,
   serializeProjectSnapshot,
   type StorageLike,
@@ -132,6 +133,65 @@ test('A1.2 restore reconciles per-spec generations; ignores missing/misleading t
   expect(restored.state.tasks).toEqual([true])
   const future = { ...noBinding, state: { ...noBinding.state, 'handoff-run': { runId: 'A', ctxId: 'ctx', specDigest: 'spec', exportGeneration: 1, createdAt: '2999-01-01' } } }
   expect(preserveNewerEvidence(existing, future).state['handoff-run']).toMatchObject({ runId: 'B' })
+})
+
+test('R15 F3: established V1 restore and reopen keep the newer binding and dependent evidence in both stores', async () => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  const { project, template } = approvedIntentInput
+  seedV1(storage, project)
+  const older = buildHandoff(approvedIntentInput)
+  const newer = buildHandoff({ ...approvedIntentInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+  const key = (base: string) => projectKey(base, project)
+  const v1 = (handoff: typeof older, generation: number) => {
+    const snapshot = collectProjectSnapshot(storage, project, template)
+    return {
+      ...snapshot,
+      state: {
+        ...snapshot.state,
+        [key('handoff-run')]: { ...exportedRunRecordOf(handoff), exportGeneration: generation },
+        [key('imported-result')]: { ...resultForHandoff(handoff), importedAt: handoff.exportedAt },
+        [key('handoff-ctx')]: handoff.ctxId,
+      },
+    }
+  }
+  const oldBackup = parseAnySnapshot(serializeProjectSnapshot(v1(older, 1)))
+  if (oldBackup.version !== 1) throw new Error('Expected a V1 backup')
+  // Give the old backup visibly different dependent ctx and workspace data.
+  oldBackup.snapshot.state[key('handoff-ctx')] = 'ctx-1234abcd'
+  oldBackup.snapshot.state[key('notes')] = []
+  const established = await importV1CrossStore(storage, store, v1(newer, 2))
+  const restored = await importV1CrossStore(storage, store, oldBackup.snapshot)
+  expect(restored.projectId).toBe(established.projectId)
+  expect(restored.state).toMatchObject({
+    'handoff-run': { runId: newer.run.runId, exportGeneration: 2 },
+    'imported-result': { run: { runId: newer.run.runId } },
+    'handoff-ctx': newer.ctxId,
+    notes: [],
+  })
+  const checkBothStores = async () => {
+    const loaded = (await store.load(restored.projectId))!
+    const cache = recordFromV1(collectProjectSnapshot(storage, project, template), restored.projectId)
+    expect(loaded).toEqual(restored)
+    expect(cache.state).toEqual(loaded.state)
+    expect(cache.globals).toEqual(loaded.globals)
+    // Marker encodes the reconciled IDB revision, not the incoming copy.
+    const marker = JSON.parse(storage.getItem(syncMarkerKey(project))!)
+    const digestText = JSON.stringify([loaded.projectId, loaded.name, loaded.template, loaded.state, loaded.globals])
+    let hash = 0x811c9dc5
+    for (let i = 0; i < digestText.length; i++) hash = Math.imul(hash ^ digestText.charCodeAt(i), 0x01000193)
+    expect(marker).toEqual({ projectId: loaded.projectId, updatedAt: loaded.updatedAt, digest: (hash >>> 0).toString(16) })
+  }
+  await checkBothStores()
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: [], failed: [] })
+  await checkBothStores()
+
+  // Simulate the pre-fix bug: older cache data under the same valid marker.
+  const oldState = oldBackup.snapshot.state
+  for (const base of ['handoff-run', 'imported-result', 'handoff-ctx'])
+    storage.setItem(`studio-v1:${key(base)}`, JSON.stringify(oldState[key(base)]))
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ hydrated: [project], failed: [] })
+  await checkBothStores()
 })
 
 test('A1.3 fresh blank and clinic v1 records materialize valid defaults', () => {
@@ -631,6 +691,40 @@ class MarkerFailStorage extends MemoryStorage {
     super.setItem(key, value)
   }
 }
+
+test('R15 F3: silent cache write mismatch rolls back V1 and refuses V2 already-restored without changing IDB', async () => {
+  const branchKey = `studio-v1:${projectKey('branch', 'demo')}`
+  class DroppedWriteStorage extends MarkerFailStorage {
+    dropBranch: string | null = null
+    override setItem(key: string, value: string) {
+      if (key === branchKey && value === this.dropBranch) return
+      super.setItem(key, value)
+    }
+  }
+  const storage = new DroppedWriteStorage()
+  seedV1(storage, 'demo')
+  const store = newStore()
+  const prior = await syncProjectToStore(storage, 'demo', 'blank', store)
+  const v1 = recordToV1Snapshot(prior)
+  v1.state[projectKey('branch', 'demo')] = 'backup'
+  storage.dropBranch = '"backup"'
+  const before = storageDump(storage)
+  const registryBefore = await store.registry()
+  await expect(importV1CrossStore(storage, store, v1)).rejects.toThrow(/read-back.*rolled back and verified/)
+  expect(storageDump(storage)).toEqual(before)
+  expect(await store.load(prior.projectId)).toEqual(prior)
+  expect(await store.registry()).toEqual(registryBefore)
+
+  const stale = new DroppedWriteStorage()
+  stale.dropBranch = '"main"'
+  markPendingSync(stale, 'demo')
+  const staleBefore = storageDump(stale)
+  const snapshot = await store.export(prior.projectId, 'private-backup')
+  expect((await store.import(snapshot)).status).toBe('already-restored')
+  await expect(importV2CrossStore(stale, store, snapshot)).rejects.toThrow(/read-back/)
+  expect(storageDump(stale)).toEqual(staleBefore)
+  expect(await store.load(prior.projectId)).toEqual(prior)
+})
 
 test('marker-only failure: cache restored exactly, IDB rollback verified (v2 replace + v1 + new)', async () => {
   const storage = new MarkerFailStorage()

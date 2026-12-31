@@ -18,13 +18,17 @@ import {
   SnapshotError,
   applyProjectSnapshot,
   collectProjectSnapshot,
+  composeProjectSnapshot,
   defaultStoredEntry,
   isValidStoredEntry,
   parseProjectSnapshot,
+  restoredEvidencePin,
   type ProjectSnapshot,
   type StorageLike,
 } from './project-snapshot'
-import { STORAGE_PREFIX, parseProjectKey, projectKey } from './storage-keys'
+import { canonicalJson } from './run-contract'
+import { STORAGE_PREFIX, parseProjectKey, pendingSyncKey, projectKey } from './storage-keys'
+export { pendingSyncKey } from './storage-keys'
 
 export const STORE_SCHEMA_VERSION = 2
 export type ExportKind = 'private-backup' | 'shareable'
@@ -905,9 +909,6 @@ export async function cleanupV1Source(
 export const syncMarkerKey = (name: string) =>
   `${STORAGE_PREFIX}store-sync:${name}`
 
-export const pendingSyncKey = (name: string) =>
-  `${STORAGE_PREFIX}store-pending:${name}`
-
 type SyncMarker = { projectId: string; updatedAt: string; digest?: string }
 type PendingSync = {
   revision: string
@@ -1251,17 +1252,13 @@ export async function importV2CrossStore(
   const outcome = await store.import(snapshot, resolution)
   if (outcome.status === 'overlap' || outcome.status === 'skipped')
     return outcome
-  const record = await store.load(outcome.projectId)
-  if (outcome.status === 'already-restored') {
-    // The record was already committed before this call (a previous
-    // attempt may have failed materialization). Reconcile the cache;
-    // a failure here must NOT roll back a pre-existing record.
-    if (record) materializeRecord(storage, record)
-    return outcome
-  }
   try {
-    if (record) materializeRecord(storage, record)
+    const record = await store.load(outcome.projectId)
+    if (!record) throw new SnapshotError('Restored record could not be read from the project store.')
+    materializeRecord(storage, record)
   } catch (error) {
+    // A previous restore already committed this record; never roll it back.
+    if (outcome.status === 'already-restored') throw error
     throw importFailure(error, await rollbackStore(store, outcome.projectId, prior))
   }
   return outcome
@@ -1275,20 +1272,18 @@ export async function importV1CrossStore(
 ): Promise<ProjectRecord> {
   const registry = await store.registry()
   const priorId = registry.byName[snapshot.project.name]
-  // If cache has a pending successor, commit it before any restore (also
-  // before an idempotent V1/V2 outcome can materialize an older record).
+  // Commit a pending cache successor before choosing which evidence to preserve.
   if (priorId && readPendingSync(storage, snapshot.project.name))
     await syncProjectToStore(storage, snapshot.project.name, snapshot.project.template, store)
   const priorRecord = priorId ? await store.load(priorId) : null
   let record = recordFromV1(snapshot, priorId)
   if (priorRecord) record = preserveNewerEvidence(priorRecord, record)
+  // A restored pin is historical in both stores, not a fresh bridge observation.
+  if ('evidence-pin' in record.state)
+    record.state['evidence-pin'] = restoredEvidencePin(record.state['evidence-pin'])
   await store.save(record) // IDB first; failure leaves cache untouched
   try {
-    withCacheRollback(storage, () => {
-      applyProjectSnapshot(storage, snapshot)
-      writeSyncMarker(storage, record)
-      storage.removeItem(pendingSyncKey(record.name))
-    })
+    materializeRecord(storage, record)
   } catch (error) {
     throw importFailure(
       error,
@@ -1301,12 +1296,57 @@ export async function importV1CrossStore(
   return record
 }
 
+function cacheMatchesRecord(
+  storage: StorageLike,
+  snapshot: ProjectSnapshot,
+  justMaterialized: boolean,
+): boolean {
+  const { name, template } = snapshot.project
+  const names = JSON.parse(storage.getItem(`${STORAGE_PREFIX}projects`) ?? '[]')
+  const templates = JSON.parse(storage.getItem(`${STORAGE_PREFIX}project-templates`) ?? '{}')
+  if (!Array.isArray(names) || !names.includes(name) || templates?.[name] !== template) return false
+
+  const actual = composeProjectSnapshot(storage, name, template, {}).state
+  const expected = { ...snapshot.state }
+  const pin = projectKey('evidence-pin', name)
+  if (Object.prototype.hasOwnProperty.call(expected, pin)) expected[pin] = restoredEvidencePin(expected[pin])
+  // Globals are shared across projects; omitted globals are intentionally
+  // retained on restore, and another project may change them after sync.
+  for (const key of GLOBAL_KEYS) {
+    if (justMaterialized && Object.prototype.hasOwnProperty.call(expected, key)) continue
+    delete expected[key]
+    delete actual[key]
+  }
+  if (justMaterialized) {
+    // Collection may mask a dropped write via legacy fallback or a
+    // synthesized default. Verify canonical entries without either.
+    for (const [key, value] of Object.entries(expected)) {
+      const raw = storage.getItem(`${STORAGE_PREFIX}${key}`)
+      if (raw === null || canonicalJson(JSON.parse(raw)) !== canonicalJson(value)) return false
+    }
+    return canonicalJson(actual) === canonicalJson(expected)
+  }
+  // Write-through records may include synthesized required defaults that
+  // were never materialized. Compare effective content on reopen and
+  // accept either a live pin or its intentionally downgraded restore.
+  for (const base of REQUIRED_STATE_BASES) {
+    const key = projectKey(base, name)
+    if (!(key in actual)) actual[key] = defaultStoredEntry(base)
+    if (!(key in expected)) expected[key] = defaultStoredEntry(base)
+  }
+  if (pin in snapshot.state && canonicalJson(actual[pin]) === canonicalJson(snapshot.state[pin]))
+    expected[pin] = snapshot.state[pin]
+  return canonicalJson(actual) === canonicalJson(expected)
+}
+
 function materializeRecord(storage: StorageLike, record: ProjectRecord): void {
   withCacheRollback(storage, () => {
-    applyProjectSnapshot(storage, recordToV1Snapshot(record))
+    const snapshot = recordToV1Snapshot(record)
+    applyProjectSnapshot(storage, snapshot)
+    if (!cacheMatchesRecord(storage, snapshot, true))
+      throw new SnapshotError(`Local cache read-back did not match the project store for "${record.name}".`)
     writeSyncMarker(storage, record)
-    // Cache now equals the record; any pending edit intent for this
-    // project is superseded by the materialization.
+    // Only the verified materialization supersedes a pending edit intent.
     storage.removeItem(pendingSyncKey(record.name))
   })
 }
@@ -1366,8 +1406,8 @@ export async function reconcileStoreToCache(
         )
         const sameContent =
           cacheRecord.template === record.template &&
-          JSON.stringify(cacheRecord.state) === JSON.stringify(record.state) &&
-          JSON.stringify(cacheRecord.globals) === JSON.stringify(record.globals)
+          canonicalJson(cacheRecord.state) === canonicalJson(record.state) &&
+          canonicalJson(cacheRecord.globals) === canonicalJson(record.globals)
         if (sameContent) {
           // Sync landed but bookkeeping did not; just settle it.
           writeSyncMarker(storage, record)
@@ -1413,9 +1453,10 @@ export async function reconcileStoreToCache(
           // 89): clone first, then the IDB authoritative version
           // (clears the intent, active project back to the original),
           // so the project list AppShell reads already contains the
-          // copy the notice announces — no second reload. Failure
-          // rolls that cache transaction back; the deterministic
-          // clone is reused on retry, never duplicated.
+          // copy the notice announces — no second reload. Verify each
+          // write before the next one touches shared globals. Failure
+          // rolls that cache transaction back; the deterministic clone
+          // is reused on retry, never duplicated.
           materializeRecord(storage, clone)
           materializeRecord(storage, record)
           report.conflicts.push(clone.name)
@@ -1432,19 +1473,14 @@ export async function reconcileStoreToCache(
       continue
     }
     const marker = readSyncMarker(storage, record.name)
-    const cacheNames = (() => {
+    if (marker?.projectId === record.projectId &&
+      marker.updatedAt === record.updatedAt &&
+      (marker.digest === undefined || marker.digest === recordDigest(record))) {
       try {
-        const raw = storage.getItem(`${STORAGE_PREFIX}projects`)
-        const parsed = raw ? JSON.parse(raw) : []
-        return Array.isArray(parsed) ? parsed : []
-      } catch { return [] }
-    })()
-    const current =
-      cacheNames.includes(record.name) &&
-      marker?.projectId === record.projectId &&
-      marker?.updatedAt === record.updatedAt &&
-      (marker?.digest === undefined || marker.digest === recordDigest(record))
-    if (current) continue
+        // Older restores could write a current marker over unreconciled state.
+        if (cacheMatchesRecord(storage, recordToV1Snapshot(record), false)) continue
+      } catch { /* retry through the transactional materialization path */ }
+    }
     try {
       materializeRecord(storage, record)
       report.hydrated.push(record.name)

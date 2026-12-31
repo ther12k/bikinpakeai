@@ -1,6 +1,10 @@
 import { canonicalJson, selectExportedRun, type ExportedRunHistory, type ExportedRunRecord } from './run-contract'
 import { resultRunBindingErrors, type ImportedResult } from './result-import'
-import type { ResultV3 } from './handoff-contract'
+import { specIdentityOf, type ResultV3, type SpecIdentityInput } from './handoff-contract'
+import { createInitialDesignSettings, createInitialScreens, readPersistedValue, type ProjectTemplate } from './model'
+import { acceptanceCriteria, createInitialPlan } from './planning'
+import { SCHEMA_VERSION, SNAPSHOT_APP, SnapshotError, assertStoredSchemaVersion, storedProjectStateKeys, type ProjectSnapshot, type StorageLike } from './project-snapshot'
+import { projectKey } from './storage-keys'
 
 export function preflightAttestationUpdate(input: {
   renderedEnvironment: string
@@ -30,6 +34,99 @@ export function normalizePlanIdentity(value: unknown, defaults: { criteria?: unk
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return value
   const plan = value as Record<string, unknown>
   return { ...plan, criteria: plan.criteria ?? defaults.criteria ?? [] }
+}
+
+function readPersistedTemplate(project: string, storage: Pick<Storage, 'getItem'>): ProjectTemplate | null {
+  const entry = readPersistedValue<unknown>('project-templates', {}, storage)
+  if (!entry || !entry.value || typeof entry.value !== 'object' || Array.isArray(entry.value)) return null
+  const templates = entry.value as Record<string, unknown>
+  if (!Object.prototype.hasOwnProperty.call(templates, project)) return 'clinic' // legacy sample has no template entry
+  const template = templates[project]
+  return template === 'blank' || template === 'clinic' ? template : null
+}
+
+type SpecIdentity = ReturnType<typeof specIdentityOf>
+
+/** One persisted read for both capture and locked revalidation. Require the
+ * identity the operator saw, but retain the full persisted inputs too so
+ * changes outside the handoff hashes invalidate a queued preview. */
+export function readAcceptanceWorkspace(input: {
+  project: string
+  renderedSpec: SpecIdentity
+  implementationTasks: SpecIdentityInput['implementationTasks']
+  defaultAgent: string
+  defaultStack: string[]
+}, storage: Pick<Storage, 'getItem'>) {
+  const { project, renderedSpec, implementationTasks } = input
+  const template = readPersistedTemplate(project, storage)
+  if (!template) return null
+  const read = <T>(key: string, initial: T) => readPersistedValue(key, initial, storage)
+  const branch = read(projectKey('branch', project), 'main')
+  const plan = read(projectKey('product-plan', project), createInitialPlan(project, template))
+  const board = read(projectKey('task-board', project), [] as SpecIdentityInput['boardTasks'])
+  const screens = read(projectKey('screens', project), createInitialScreens(template))
+  const design = read(projectKey('design', project), createInitialDesignSettings(template))
+  const agent = read('coding-agent', input.defaultAgent)
+  const stack = read('tech-stack', input.defaultStack)
+  const stale = read(projectKey('plan-stage-review', project), [] as number[])
+  if (!branch || !plan || !board || !screens || !design || !agent || !stack || !stale) return null
+  const specInput: SpecIdentityInput = {
+    project, template, implementationTasks,
+    branch: branch.value,
+    plan: { ...plan.value, criteria: plan.value.criteria ?? (template === 'clinic' ? [...acceptanceCriteria] : []) },
+    boardTasks: board.value,
+    screens: screens.value,
+    settings: design.value,
+    agent: agent.value,
+    stack: stack.value,
+  }
+  try {
+    const identity = specIdentityOf(specInput)
+    if (identity.ctxId !== renderedSpec.ctxId || identity.specDigest !== renderedSpec.specDigest) return null
+    return { ...specInput, ...identity, stale: stale.value }
+  } catch {
+    return null
+  }
+}
+
+/** Compare exactly the render fields the backup overlays, using the same
+ * missing-entry defaults as the workspace. All other fields are read
+ * directly from durable storage, never from a component's session cache. */
+export function composeCoherentBackup(
+  storage: StorageLike,
+  project: string,
+  renderedTemplate: ProjectTemplate,
+  rendered: ReadonlyArray<readonly [base: string, value: unknown, initial: unknown]>,
+  defaults: Readonly<Record<string, unknown>>,
+): ProjectSnapshot {
+  const changed = () => new SnapshotError('Workspace changed in another tab. Reload before exporting so the workspace and evidence stay coherent.')
+  const template = readPersistedTemplate(project, storage)
+  if (!template || template !== renderedTemplate) throw changed()
+  const initialByKey = new Map(Object.entries(defaults))
+  const renderedByKey = new Map<string, unknown>()
+  for (const [base, value, initial] of rendered) {
+    const key = projectKey(base, project)
+    renderedByKey.set(key, value)
+    initialByKey.set(key, initial)
+  }
+  const state: Record<string, unknown> = {}
+  try {
+    const keys = new Set([...storedProjectStateKeys(storage, project), ...initialByKey.keys()])
+    for (const key of keys) {
+      const persisted = readPersistedValue(key, initialByKey.get(key), storage)
+      if (!persisted || (renderedByKey.has(key) && canonicalJson(persisted.value) !== canonicalJson(renderedByKey.get(key))))
+        throw changed()
+      // A retained legacy key may be hidden by a deletion tombstone.
+      if (persisted.value !== undefined) state[key] = persisted.value
+    }
+  } catch { throw changed() }
+  // Keep the schema gate even if key enumeration missed a version key.
+  try { assertStoredSchemaVersion(storage, project) } catch (error) {
+    if (error instanceof SnapshotError) throw error
+    throw changed()
+  }
+  state[projectKey('schema-version', project)] = SCHEMA_VERSION
+  return { app: SNAPSHOT_APP, schemaVersion: SCHEMA_VERSION, exportedAt: new Date().toISOString(), project: { name: project, template }, state }
 }
 
 export type AcceptanceRevision = { workspace: string; result: string }

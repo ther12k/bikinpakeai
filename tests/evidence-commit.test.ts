@@ -1,12 +1,17 @@
 import { expect, test } from 'bun:test'
-import { commitSharedEvidenceBatch, readPersistedValue } from '../src/model'
-import { projectKey, STORAGE_PREFIX } from '../src/storage-keys'
-import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, preflightAttestationUpdate, resultIdentityStillCurrent } from '../src/evidence-commit'
-import { mergeTaskSourceToggle } from '../src/result-import'
+import { clearStoredSessionState, commitSharedEvidenceBatch, createStoredSetter, getStoredSessionState, readPersistedValue, readSharedEvidence, resolveStoredValue, setStoredWriteListener } from '../src/model'
+import { pendingSyncKey, projectKey, STORAGE_PREFIX, storedWriteProject, tombstoneKeyFor } from '../src/storage-keys'
+import { acceptanceRevisionStillCurrent, acceptAndNotify, captureAcceptanceRevision, composeCoherentBackup, preflightAttestationUpdate, readAcceptanceWorkspace, resultIdentityStillCurrent } from '../src/evidence-commit'
+import { buildHandoff, exportedRunRecordOf, specIdentityOf } from '../src/handoff-contract'
+import { markPendingSync } from '../src/project-store'
+import { applyResultImport, mergeTaskSourceToggle } from '../src/result-import'
+import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 
 class MemoryStorage {
   values = new Map<string, string>()
   failAt: string | null = null
+  get length() { return this.values.size }
+  key(index: number) { return [...this.values.keys()][index] ?? null }
   getItem(key: string) { return this.values.get(key) ?? null }
   setItem(key: string, value: string) { if (key === this.failAt) throw new Error('write failed'); this.values.set(key, value) }
   removeItem(key: string) { this.values.delete(key) }
@@ -44,6 +49,57 @@ test('F1 batch rollback restores exact prior raw values and removes absent keys;
   expect(commitSharedEvidenceBatch([() => { storage.setItem(a, 'committed'); return true }, () => { storage.setItem(b, 'also'); return true }], ['batch-a', 'batch-b'], storage)).toBe(true)
   expect(storage.getItem(a)).toBe('committed')
   expect(storage.getItem(b)).toBe('also')
+})
+
+test('R15 F1: failed durable batch restores tombstone, journal, and session without reviving legacy tasks', () => {
+  const storage = new MemoryStorage()
+  const project = 'r15-batch'
+  const tasks = projectKey('tasks', project)
+  const sources = projectKey('task-sources', project)
+  const prefix = (key: string) => `${STORAGE_PREFIX}${key}`
+  const marker = prefix(tombstoneKeyFor(tasks)!)
+  const journal = pendingSyncKey(project)
+  storage.setItem(prefix(`tasks-${project}`), '[true,true]')
+  storage.setItem(marker, ' true ')
+  storage.setItem(prefix(sources), ' [null] ')
+  const previousIntent = markPendingSync(storage, project)
+  storage.setItem(journal, ` ${JSON.stringify(previousIntent)} `)
+  expect(readSharedEvidence(tasks, [false], storage)?.value).toEqual([false])
+  const before = new Map(storage.values)
+  const sessionBefore = getStoredSessionState()
+  setStoredWriteListener((key, phase) => {
+    const owner = storedWriteProject(key, storage)
+    if (owner && phase === 'intent') markPendingSync(storage, owner)
+  })
+  const writeTask = createStoredSetter(tasks, { current: [false] }, () => {}, () => storage, true)
+  const writeSources = createStoredSetter(sources, { current: [null] as Array<string | null> }, () => {}, () => storage, true)
+  storage.failAt = prefix(sources)
+  try {
+    let firstSucceeded = false
+    let during: string | null = null
+    let deletedMarker: string | null = null
+    expect(commitSharedEvidenceBatch([
+      () => {
+        firstSucceeded = writeTask([true])
+        during = storage.getItem(journal)
+        deletedMarker = storage.getItem(marker)
+        return firstSucceeded
+      },
+      () => writeSources(['manual']),
+    ], [tasks, sources], storage)).toBe(false)
+    expect(firstSucceeded).toBe(true)
+    expect(deletedMarker).toBeNull()
+    expect(JSON.parse(during!).superseded).toContain(previousIntent.revision)
+    expect(storage.values).toEqual(before)
+    expect(getStoredSessionState()).toEqual(sessionBefore)
+    expect(readSharedEvidence(tasks, [false], storage)?.value).toEqual([false])
+    expect(readSharedEvidence(sources, [], storage)?.value).toEqual([null])
+    expect(resolveStoredValue(tasks, [false], storage)).toEqual([false])
+    expect(storage.getItem(prefix(tasks))).toBeNull()
+  } finally {
+    setStoredWriteListener(null)
+    clearStoredSessionState()
+  }
 })
 
 test('F2 accepts result bound to persisted active run despite stale render; refuses supersession and binding mismatch', () => {
@@ -86,6 +142,91 @@ test('F2 legit export then bridge result accepts with stable workspace revision;
   expect(acceptanceRevisionStillCurrent(afterExport, { workspace: { ...stable, run: 'run-C' }, result: { id: 'result-C' } })).toBe(false)
   const queuedA = captureAcceptanceRevision({ workspace: { ctx: 'ctx-A', spec: 'spec-A', tasks: [false], sources: { ctxId: 'ctx-A' }, stale: [3] }, result: { id: 'prior' } })
   expect(acceptanceRevisionStillCurrent(queuedA, { workspace: { ...stable, run: 'run-C' }, result: { id: 'result-C' } })).toBe(false)
+})
+
+function seedAcceptanceStorage() {
+  const storage = new MemoryStorage()
+  const { project, template, agent, stack, plan, screens, settings, boardTasks, branch, implementationTasks } = approvedIntentInput
+  const set = (key: string, value: unknown) => storage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(value))
+  const setBase = (base: string, value: unknown) => set(projectKey(base, project), value)
+  set('project-templates', { [project]: template })
+  set('coding-agent', agent)
+  set('tech-stack', stack)
+  for (const [base, value] of Object.entries({
+    'product-plan': plan, screens, design: settings, 'task-board': boardTasks, branch,
+  })) setBase(base, value)
+  const renderedSpec = specIdentityOf(approvedIntentInput)
+  const read = () => readAcceptanceWorkspace({
+    project, renderedSpec, implementationTasks, defaultAgent: 'Claude Code', defaultStack: [],
+  }, storage)
+  const readRevision = () => {
+    const workspace = read()
+    return workspace && { workspace, result: null }
+  }
+  return { storage, project, template, renderedSpec, set, setBase, readRevision }
+}
+
+test('R15 F2: matching persisted spec captures and accepts; cross-tab spec changes refuse both', () => {
+  const { readRevision, renderedSpec, setBase } = seedAcceptanceStorage()
+  const handoff = buildHandoff(approvedIntentInput)
+  const history = exportedRunRecordOf(handoff)
+  const applied = applyResultImport({
+    text: JSON.stringify(resultForHandoff(handoff)),
+    projectName: approvedIntentInput.project,
+    expectedCtxId: renderedSpec.ctxId,
+    expectedSpecDigest: renderedSpec.specDigest,
+    exportedRun: history,
+    boardTaskIds: [], implementation: [false],
+  })
+  if (!applied.ok) throw new Error(applied.errors.join(' '))
+  const captured = readRevision()!
+  const expected = captureAcceptanceRevision(captured)
+  const accept = () => {
+    const actual = readRevision()
+    return actual !== null && acceptanceRevisionStillCurrent(expected, actual) &&
+      resultIdentityStillCurrent({ appliedResult: applied.value.result, persistedHistory: history })
+  }
+  expect(captured.workspace).toMatchObject(renderedSpec)
+  expect(accept()).toBe(true)
+  setBase('screens', [{ id: 'new', name: 'New screen', kind: 'custom' }])
+  expect(readRevision()).toBeNull()
+  expect(accept()).toBe(false)
+  setBase('screens', [])
+  setBase('product-plan', { ...approvedIntentInput.plan, overview: 'Changed in another tab' })
+  expect(readRevision()).toBeNull()
+  expect(accept()).toBe(false)
+})
+
+test('R15 F2: unreadable persisted identity inputs refuse revision capture', () => {
+  for (const key of ['coding-agent', 'tech-stack', 'project-templates', projectKey('task-board', approvedIntentInput.project)]) {
+    const { storage, readRevision } = seedAcceptanceStorage()
+    storage.setItem(`${STORAGE_PREFIX}${key}`, '{broken')
+    expect(readRevision()).toBeNull()
+  }
+})
+
+test('R15 F5: backup composes coherent durable fields and refuses non-plan/environment drift', () => {
+  const { storage, project, template, setBase } = seedAcceptanceStorage()
+  const screens = [{ id: 'landing', name: 'Landing', kind: 'home' }]
+  setBase('screens', [{ kind: 'home', name: 'Landing', id: 'landing' }])
+  setBase('notes', [{ id: '1', text: 'Durable note', time: '12:00' }])
+  const compose = () => composeCoherentBackup(storage, project, template, [
+    ['screens', screens, []], ['branch', 'main', 'main'], ['plan-stage-review', [], []],
+  ], { [projectKey('preflight', project)]: {} })
+  expect(compose().state).toMatchObject({
+    [projectKey('screens', project)]: screens,
+    [projectKey('notes', project)]: [{ id: '1', text: 'Durable note', time: '12:00' }],
+    [projectKey('preflight', project)]: {},
+    'tech-stack': approvedIntentInput.stack,
+  })
+  setBase('branch', 'another-tab')
+  expect(compose).toThrow(/Workspace changed.*Reload before exporting/)
+})
+
+test('R15 F5: backup refuses an unreadable persisted field even if not rendered', () => {
+  const { storage, project, template } = seedAcceptanceStorage()
+  storage.setItem(`${STORAGE_PREFIX}${projectKey('notes', project)}`, '{broken')
+  expect(() => composeCoherentBackup(storage, project, template, [], {})).toThrow(/Reload before exporting/)
 })
 
 test('S1 stale toggle rejects changed result identity and merge preserves matching provenance', () => {

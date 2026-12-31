@@ -167,6 +167,18 @@ function isProjectKey(key: string, project: string): boolean {
   return canonicalStateKey(key, project) !== null
 }
 
+/** Enumerate exportable keys without repairing or parsing their values. */
+export function storedProjectStateKeys(storage: StorageLike, project: string): string[] {
+  const keys = new Set<string>()
+  for (let i = 0; i < storage.length; i++) {
+    const full = storage.key(i)
+    if (!full?.startsWith(PREFIX)) continue
+    const canonical = canonicalStateKey(full.slice(PREFIX.length), project)
+    if (canonical !== null) keys.add(canonical)
+  }
+  return [...keys]
+}
+
 /**
  * Every (base, project) pair a legacy key could belong to. Overlapping
  * bases make some legacy keys ambiguous: `branch-snapshots-demo` is
@@ -1043,6 +1055,13 @@ export function parseProjectSnapshot(text: string): ProjectSnapshot {
   }
 }
 
+/** Cache hydration treats the stored bridge pin as historical evidence. */
+export function restoredEvidencePin(pin: unknown): unknown {
+  if (!isRecord(pin)) return pin
+  const { pathVerification: _dropped, ...rest } = pin
+  return { ...rest, binding: 'partial' }
+}
+
 /**
  * Write a validated snapshot into storage and register the project.
  * Existing entries for the same project are replaced wholesale so stale
@@ -1079,12 +1098,7 @@ export function applyProjectSnapshot(
   // records and GitHub observations are session-only and are never
   // in a snapshot at all, so they cannot resurrect either.
   const pinKey = projectKey('evidence-pin', name)
-  const restoredPin = state[pinKey]
-  if (restoredPin && typeof restoredPin === 'object' && !Array.isArray(restoredPin)) {
-    const { pathVerification: _dropped, ...pinRest } =
-      restoredPin as Record<string, unknown>
-    state[pinKey] = { ...pinRest, binding: 'partial' }
-  }
+  if (Object.prototype.hasOwnProperty.call(state, pinKey)) state[pinKey] = restoredEvidencePin(state[pinKey])
   // Deletion markers (Dot P2-02): an omitted entry whose legacy copy is
   // retained for another colliding claimant would otherwise resurrect
   // through migration/fallback/collect. Record a tombstone for it

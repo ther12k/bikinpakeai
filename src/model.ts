@@ -3,6 +3,8 @@ import {
   STORAGE_PREFIX,
   legacyFallbackKey,
   parseProjectKey,
+  pendingSyncKey,
+  storedWriteProject,
   tombstoneKeyFor,
 } from './storage-keys'
 // project-snapshot imports only the ProjectTemplate *type* from this
@@ -120,10 +122,9 @@ export const nowTime = () =>
  * Session store of the latest value for every useStored key, shared across
  * components. Storage writes can fail silently (quota/private browsing),
  * so the newest value may exist only in memory — in whichever component
- * edited it (e.g. tech-stack/environment-vars in WorkflowStages, not the
- * Workspace). Export reads this store so child-component changes are
- * never silently replaced by stale persisted values, and a remounting
- * component re-reads the session value instead of stale storage.
+ * edited it (e.g. environment variables in WorkflowStages). A remounting
+ * component re-reads the session value instead of stale storage. Durable
+ * backups read storage directly rather than mixing saved and unsaved data.
  */
 const sessionStore = new Map<string, unknown>()
 const storedSubscribers = new Map<string, Set<() => void>>()
@@ -330,26 +331,53 @@ export function updateStoredValue<T>(key: string, initial: T, update: SetStateAc
 
 export function commitSharedEvidenceBatch(writes: Array<() => boolean>, keys: string[], storage: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): boolean {
   const before = new Map<string, string | null>()
+  const remember = (key: string) => {
+    if (!before.has(key)) before.set(key, storage.getItem(key))
+  }
+  const sessionBefore = keys.map((key) => ({
+    key,
+    hasValue: sessionStore.has(key),
+    value: sessionStore.get(key),
+    raw: sharedStoredRaw.get(key),
+    unsaved: unsavedSharedKeys.has(key),
+  }))
   try {
-    for (const key of keys) before.set(`${STORAGE_PREFIX}${key}`, storage.getItem(`${STORAGE_PREFIX}${key}`))
+    for (const key of keys) {
+      remember(`${STORAGE_PREFIX}${key}`)
+      const tombstone = tombstoneKeyFor(key)
+      if (tombstone) remember(`${STORAGE_PREFIX}${tombstone}`)
+      const project = storedWriteProject(key, storage)
+      if (project) remember(pendingSyncKey(project))
+    }
   } catch { return false }
   for (const write of writes) {
     let committed = false
     try { committed = write() } catch { committed = false }
     if (committed) continue
-    let restored = true
-    // Release space first, then restore larger prior entries. This is vital
-    // when the failed batch expanded provenance while shortening tasks.
-    const ordered = [...before].sort(([, a], [, b]) => (a?.length ?? 0) - (b?.length ?? 0))
-    for (const [key] of ordered) {
-      try { storage.removeItem(key) } catch { restored = false }
+    const matches = (key: string, raw: string | null) => {
+      try { return storage.getItem(key) === raw } catch { return false }
     }
-    for (const [key, raw] of [...ordered].reverse()) {
+    // Release space before restoring prior entries. Leave unchanged keys
+    // alone, including a key whose failed write never changed its value.
+    // Journals were captured with the batch and must settle before notifying.
+    const changed = [...before].filter(([key, raw]) => !matches(key, raw))
+    for (const [key] of changed) {
+      try { storage.removeItem(key) } catch { /* verified below */ }
+    }
+    for (const [key, raw] of changed) {
       if (raw === null) continue
-      try { storage.setItem(key, raw) } catch { restored = false }
+      try { storage.setItem(key, raw) } catch { /* verified below */ }
     }
-    if (restored) for (const key of keys) unsavedSharedKeys.delete(key)
-    else for (const key of keys) unsavedSharedKeys.add(key)
+    const restored = [...before].every(([key, raw]) => matches(key, raw))
+    for (const { key, hasValue, value, raw, unsaved } of sessionBefore) {
+      if (hasValue) sessionStore.set(key, value)
+      else sessionStore.delete(key)
+      if (restored && raw !== undefined) sharedStoredRaw.set(key, raw)
+      else sharedStoredRaw.delete(key)
+      if (!restored || unsaved) unsavedSharedKeys.add(key)
+      else unsavedSharedKeys.delete(key)
+    }
+    for (const key of keys) storedSubscribers.get(key)?.forEach((notify) => notify())
     return false
   }
   return true
@@ -397,7 +425,7 @@ export function useStored<T>(key: string, initial: T) {
  * The useStored setter itself, extracted so it can be regression-tested
  * under a throwing setItem (quota/private browsing): state, the latest
  * ref, and the shared session store must still advance to the newest
- * value even when persistence fails, so export carries the newest value.
+ * value even when persistence fails, unless the caller requires durable writes.
  */
 export function createStoredSetter<T>(
   key: string,
