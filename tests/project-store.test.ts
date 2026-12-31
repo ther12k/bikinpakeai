@@ -36,8 +36,8 @@ import {
   implementationCompletion, resultAttestationKey, resultExpiryMessage, resultScopeOf,
   type ImportedResult, type TaskSourceRecord,
 } from '../src/result-import'
-import { exportedRunStatus, recordExportedRun, type ExportedRunHistory } from '../src/run-contract'
-import { answersExportedRun, evidenceLabel, expectedBindingFromRecord, matchResultToRepo } from '../src/bridge-evidence'
+import { exportedRunStatus, exportSettlesHold, recordExportedRun, type ExportedRunHistory } from '../src/run-contract'
+import { answersExportedRun, evidenceLabel, expectedBindingFromRecord, matchResultToRepo, nextStrictRecord, strictRecordFor, strictRequired, type StrictEvidence } from '../src/bridge-evidence'
 import { deployReadiness } from '../src/stage-readiness'
 import { approvedIntentInput, resultForHandoff } from './fixtures/approved-intent'
 
@@ -820,6 +820,7 @@ test.each(['no-run', 'wrong-repo', 'older-run', 'successor'] as const)('Astra B4
       ...exportedRunRecordOf(handoff),
       repositoryId: mode === 'wrong-repo' ? 'repo-other' : hold.repositoryId,
       exportGeneration: mode === 'older-run' ? 1 : 3,
+      settlement: 'repo-write',
     }
   }
   await importV2CrossStore(storage, store, backup, 'replace')
@@ -836,6 +837,161 @@ test.each(['no-run', 'wrong-repo', 'older-run', 'successor'] as const)('Astra B4
     await importV2CrossStore(storage, store, backup, 'replace')
     expect((await store.load(established.projectId))?.state['handoff-write-holds']).toEqual([])
   }
+})
+
+test('Astra C1: restoring an old strict A backup keeps reconnected B protected after reopen', async () => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  const { project, template } = approvedIntentInput
+  seedV1(storage, project)
+  const a = buildHandoff({ ...approvedIntentInput, repositoryId: 'repo' })
+  const b = buildHandoff({ ...approvedIntentInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+  const oldRun = { ...exportedRunRecordOf(a), exportGeneration: 1 }
+  const newRun = { ...exportedRunRecordOf(b), exportGeneration: 2 }
+  const resultB = { ...resultForHandoff(b), importedAt: b.exportedAt }
+  const strictA = strictRecordFor(project, { ...resultForHandoff(a), importedAt: a.exportedAt })
+  const strictB = nextStrictRecord({ project, strict: strictA, result: resultB, activeRun: newRun })
+  const set = (base: string, value: unknown) => storage.setItem(`studio-v1:${projectKey(base, project)}`, JSON.stringify(value))
+  // Old backup already contains accepted B, but predates its reconnect.
+  expect(strictRequired(strictA, project, resultB, newRun)).toBe(false)
+  set('handoff-run', newRun)
+  set('imported-result', resultB)
+  set('evidence-strict', strictA)
+  const record = await syncProjectToStore(storage, project, template, store)
+  const old = await store.export(record.projectId, 'private-backup')
+  set('evidence-strict', strictB)
+  await syncProjectToStore(storage, project, template, store)
+  await importV2CrossStore(storage, store, old, 'replace')
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
+  const cache = recordFromV1(collectProjectSnapshot(storage, project, template), record.projectId)
+  for (const state of [cache.state, (await store.load(record.projectId))!.state]) {
+    const strict = state['evidence-strict'] as StrictEvidence
+    expect(strict?.priorExecutionIds).toContain(strictA?.executionId)
+    expect(strictRequired(strict, project, state['imported-result'] as ImportedResult, newRun)).toBe(true)
+    expect(strictRequired(strict, project, { ...resultForHandoff(a), importedAt: a.exportedAt }, oldRun)).toBe(true)
+  }
+})
+
+test.each(['download-repo-hold', 'repo-write', 'download-clipboard-hold', 'legacy'] as const)(
+  'Astra C2: live and restored holds require confirmed transport (%s)', async (mode) => {
+    const storage = new MemoryStorage()
+    const store = newStore()
+    const { project, template } = approvedIntentInput
+    seedV1(storage, project)
+    const handoff = buildHandoff({ ...approvedIntentInput, repositoryId: 'repo-target' })
+    const hold = {
+      attemptId: 'run-00000000-0000-4000-8000-000000000041', ctxId: handoff.ctxId,
+      specDigest: handoff.run.specDigest, repositoryId: mode === 'download-clipboard-hold' ? null : 'repo-target', exportGeneration: 2,
+    }
+    const run = { ...exportedRunRecordOf(handoff), exportGeneration: 3,
+      ...(mode !== 'legacy' && { settlement: mode === 'repo-write' ? 'repo-write' as const : 'download' as const }) }
+    const record = await syncProjectToStore(storage, project, template, store)
+    const holdKey = `studio-v1:${projectKey('handoff-write-holds', project)}`
+    const backup = await store.export(record.projectId, 'private-backup')
+    const clears = mode === 'repo-write' || mode === 'download-clipboard-hold'
+    expect(exportSettlesHold(run, hold)).toBe(clears)
+    if (mode === 'download-clipboard-hold') {
+      // Restore an old backup containing the now-settled clipboard hold.
+      backup.state['handoff-write-holds'] = [hold]
+      storage.setItem(`studio-v1:${projectKey('handoff-run', project)}`, JSON.stringify(run))
+      await syncProjectToStore(storage, project, template, store)
+    } else {
+      backup.state['handoff-run'] = run
+      storage.setItem(holdKey, JSON.stringify([hold]))
+      await syncProjectToStore(storage, project, template, store)
+    }
+    await importV2CrossStore(storage, store, backup, 'replace')
+    expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
+    expect(JSON.parse(storage.getItem(holdKey)!)).toEqual(clears ? [] : [hold])
+    expect((await store.load(record.projectId))?.state['handoff-write-holds']).toEqual(clears ? [] : [hold])
+  },
+)
+
+test.each([false, true])('Astra C3: empty cache prefers newer cleared globals and never writes old values back (legacy=%s)', async (legacy) => {
+  const store = newStore()
+  const olderCache = new MemoryStorage()
+  const newerCache = new MemoryStorage()
+  seedV1(olderCache, 'A')
+  seedV1(newerCache, 'B')
+  olderCache.setItem('studio-v1:environment-vars', '[{"key":"OLD","value":"stale"}]')
+  newerCache.setItem('studio-v1:environment-vars', '[]')
+  newerCache.setItem('studio-v1:tech-stack', '["Current stack"]')
+  if (legacy) {
+    const old = recordFromV1(collectProjectSnapshot(olderCache, 'A', 'blank'))
+    const next = recordFromV1(collectProjectSnapshot(newerCache, 'B', 'blank'))
+    await store.save({ ...old, updatedAt: '2026-01-01T00:00:00Z' })
+    await store.save({ ...next, updatedAt: '2026-02-01T00:00:00Z' })
+  } else {
+    await syncProjectToStore(olderCache, 'A', 'blank', store)
+    await syncProjectToStore(newerCache, 'B', 'blank', store)
+    // A later project-only save using its previously stamped cache cannot
+    // make its old global snapshot authoritative again.
+    olderCache.setItem(`studio-v1:${projectKey('stage-v2', 'A')}`, '4')
+    expect((await syncProjectToStore(olderCache, 'A', 'blank', store)).globals['environment-vars']).toEqual([])
+  }
+  const empty = new MemoryStorage()
+  expect(await reconcileStoreToCache(empty, store)).toMatchObject({ hydrated: ['A', 'B'], failed: [] })
+  expect(empty.getItem('studio-v1:environment-vars')).toBe('[]')
+  expect(empty.getItem('studio-v1:tech-stack')).toBe('["Current stack"]')
+  empty.setItem(`studio-v1:${projectKey('stage-v2', 'B')}`, '4')
+  const saved = await syncProjectToStore(empty, 'B', 'blank', store)
+  expect(saved.globals['environment-vars']).toEqual([])
+  const reopened = new MemoryStorage()
+  expect(await reconcileStoreToCache(reopened, store)).toMatchObject({ failed: [] })
+  expect(reopened.getItem('studio-v1:environment-vars')).toBe('[]')
+})
+
+test('Astra C4: an unrelated supersession preserves a backup result whose own binding still wins', async () => {
+  const storage = new MemoryStorage()
+  const store = newStore()
+  const { project, template } = approvedIntentInput
+  seedV1(storage, project)
+  const a = buildHandoff(approvedIntentInput)
+  const b = buildHandoff({ ...approvedIntentInput, runId: 'run-00000000-0000-4000-8000-000000000031' })
+  const c = buildHandoff({ ...approvedIntentInput, branch: 'other', runId: 'run-00000000-0000-4000-8000-000000000032' })
+  const aRun = { ...exportedRunRecordOf(a), exportGeneration: 1 }
+  const bRun = { ...exportedRunRecordOf(b), exportGeneration: 3 }
+  const cRun = { ...exportedRunRecordOf(c), exportGeneration: 2 }
+  const set = (base: string, value: unknown) => storage.setItem(`studio-v1:${projectKey(base, project)}`, JSON.stringify(value))
+  set('handoff-run', { ...bRun, priorSpecs: [cRun] })
+  set('imported-result', { ...resultForHandoff(b), importedAt: b.exportedAt })
+  const record = await syncProjectToStore(storage, project, template, store)
+  const backup = await store.export(record.projectId, 'private-backup')
+  const resultC = { ...resultForHandoff(c), importedAt: c.exportedAt }
+  Object.assign(backup.state, { 'handoff-run': { ...aRun, priorSpecs: [cRun] }, 'imported-result': resultC, branch: 'other' })
+  await importV2CrossStore(storage, store, backup, 'replace')
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [] })
+  const cache = recordFromV1(collectProjectSnapshot(storage, project, template), record.projectId)
+  for (const state of [cache.state, (await store.load(record.projectId))!.state]) {
+    const history = state['handoff-run'] as ExportedRunHistory
+    expect(activeExportedRun(history, a.ctxId, a.run.specDigest)?.runId).toBe(b.run.runId)
+    expect(currentResult(state['imported-result'] as ImportedResult, c.ctxId, history, c.run.specDigest)).toEqual(resultC)
+  }
+})
+
+test('Astra C5: differently named UUID replacement is refused without writes or later migration resurrection', async () => {
+  const storage = new MarkerFailStorage()
+  const store = newStore()
+  seedV1(storage, 'original')
+  const prior = await syncProjectToStore(storage, 'original', 'blank', store)
+  const backup = await store.export(prior.projectId, 'private-backup')
+  backup.project.name = 'renamed'
+  markPendingSync(storage, 'original')
+  storage.setItem(`studio-v1:${projectKey('stage-v2', 'original')}`, '4')
+  const before = storageDump(storage)
+  const registry = await store.registry()
+  for (const fail of [false, true]) {
+    storage.failMarker = fail
+    await expect(importV2CrossStore(storage, store, backup, 'replace')).rejects.toThrow(/differently named backup.*separate copy/)
+    expect(storageDump(storage)).toEqual(before)
+    expect(await store.registry()).toEqual(registry)
+    expect(await store.load(prior.projectId)).toEqual(prior)
+  }
+  storage.failMarker = false
+  expect((await migrateV1Projects(storage, store)).migrated).toEqual([])
+  expect(await reconcileStoreToCache(storage, store)).toMatchObject({ failed: [], hydrated: [], recovered: ['original'] })
+  expect(await store.list()).toEqual([expect.objectContaining({ name: 'original', projectId: prior.projectId })])
+  expect((await store.load(prior.projectId))?.state['stage-v2']).toBe(4)
 })
 
 test('already-restored requires template + globals identical too', async () => {

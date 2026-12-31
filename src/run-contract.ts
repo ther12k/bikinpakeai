@@ -69,6 +69,8 @@ export type ExportedRunRecord = {
    * byte-identically, so the next export mints a fresh run once. */
   createdAt?: string
   exportGeneration?: number
+  /** Confirmed delivery mechanism; absent on legacy bindings. */
+  settlement?: 'repo-write' | 'download' | 'clipboard'
 }
 
 /** `handoff-run` keeps the latest export at the top level for legacy
@@ -83,6 +85,16 @@ export type HandoffWriteHold = Pick<ExportedRunRecord, 'ctxId' | 'specDigest'> &
   attemptId: string
   repositoryId: string | null
   exportGeneration?: number
+}
+
+/** A prior attempt is resolved only by a confirmed newer delivery for
+ * its spec and transport. A connected download is not a repository write. */
+export function exportSettlesHold(run: ExportedRunRecord, hold: HandoffWriteHold): boolean {
+  if (run.ctxId !== hold.ctxId || run.specDigest !== hold.specDigest ||
+    !isExportGeneration(run.exportGeneration) || run.exportGeneration <= (hold.exportGeneration ?? 0)) return false
+  return hold.repositoryId === null
+    ? run.settlement === 'download' || run.settlement === 'clipboard'
+    : run.settlement === 'repo-write' && run.repositoryId === hold.repositoryId
 }
 
 export const hasHandoffWriteHold = (
@@ -320,6 +332,10 @@ export function isExportedRunRecord(
     isDigest(record.handoffDigest) &&
     isNullableCommit(record.baseCommit) &&
     (record.exportGeneration === undefined || isExportGeneration(record.exportGeneration)) &&
+    (record.settlement === undefined || (isExportGeneration(record.exportGeneration) && (
+      record.settlement === 'download' || record.settlement === 'clipboard' ||
+      (record.settlement === 'repo-write' && typeof record.repositoryId === 'string' && record.repositoryId.trim().length > 0)
+    ))) &&
     // Optional for records written before repositoryId was persisted;
     // when present it must be explicit null or a non-empty identity.
     (record.repositoryId === undefined ||
